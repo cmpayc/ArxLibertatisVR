@@ -1710,6 +1710,13 @@ Vec3f getHeldItemAxis(const EERIE_3DOBJ & object, VertexId attach) {
 	return (glm::length(extent) > 0.001f) ? glm::normalize(extent) : Vec3f(0.f);
 }
 
+/*!
+ * The long axis of the torch model, as for getHeldItemAxis. Everything the game lights like a torch (specialfx torch:
+ * torches, candles, lamps) is held with this axis in the hand, but the models lie along different axes: the candle is
+ * a quarter turn from the torch. Aiming the hand by the axis of the model itself bent the wrist that much (user).
+ */
+const Vec3f g_torchHoldAxis = glm::normalize(Vec3f(2.55f, -0.79f, -49.07f));
+
 //! Length of the item held in a hand of the player model from the hand (its blade), 0 if the hand is empty
 float getHeldItemReach(const EERIE_3DOBJ & object, VRHand hand) {
 	VertexId vertex = getHoldVertex(object, hand);
@@ -1754,10 +1761,12 @@ void alignHeldItem(Skeleton & skeleton, const EERIE_3DOBJ & object, const ArmBon
 		return;
 	}
 	
-	Vec3f axis = getHeldItemAxis(*held->obj, held->lidx2);
+	// Torch-like items are turned onto this axis in the hand (see adjustVRLinkedTransform)
+	bool torch = player.torch && held->io == player.torch;
+	Vec3f axis = torch ? g_torchHoldAxis : getHeldItemAxis(*held->obj, held->lidx2);
 	Vec3f gripPosition;
 	glm::quat gripOrientation;
-	if(axis == Vec3f(0.f) || !trackingPoseToWorld(grip.position, grip.orientation, gripPosition, gripOrientation)) {
+	if(axis == Vec3f(0.f) ||!trackingPoseToWorld(grip.position, grip.orientation, gripPosition, gripOrientation)) {
 		return;
 	}
 	
@@ -1767,7 +1776,7 @@ void alignHeldItem(Skeleton & skeleton, const EERIE_3DOBJ & object, const ArmBon
 	}
 	Vec3f current = skeleton.bones[held->lgroup].anim.quat * axis;
 	// A torch is held up and forwards (y is down), weapons point through the fist
-	Vec3f direction = (player.torch && held->io == player.torch) ? Vec3f(0.f, -1.f, 1.f) : Vec3f(0.f, 0.f, 1.f);
+	Vec3f direction = torch ? Vec3f(0.f, -1.f, 1.f) : Vec3f(0.f, 0.f, 1.f);
 	Vec3f wanted = gripOrientation * glm::normalize(direction);
 	glm::quat change = rotationBetween(glm::normalize(current), glm::normalize(wanted));
 	
@@ -2074,6 +2083,11 @@ void adjustVRLinkedTransform(const Entity & entity, const EERIE_LINKED & link, T
 	}
 	
 	if(player.torch && link.io == player.torch && link.obj) {
+		// Turned around its attach point so that it lies in the hand like the torch (see g_torchHoldAxis)
+		Vec3f axis = getHeldItemAxis(*link.obj, link.lidx2);
+		if(axis != Vec3f(0.f)) {
+			transform.rotation = glm::normalize(transform.rotation * rotationBetween(axis, g_torchHoldAxis));
+		}
 		/*
 		 * The torch is attached at the end of its handle, so the hand held it by the very end (user): it is moved down
 		 * through the hand, away from its flame, so that the hand holds it a little further up (30% was too far)
