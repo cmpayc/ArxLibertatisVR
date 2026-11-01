@@ -31,6 +31,7 @@
 #include "graphics/Math.h"
 #include "graphics/Raycast.h"
 #include "graphics/StereoView.h"
+#include "io/log/Logger.h"
 #include "vr/VRBodyTracking.h"
 #include "vr/VRControls.h"
 #include "vr/VRMath.h"
@@ -58,6 +59,7 @@ Vec2f g_consumedOffset(0.f); // horizontal head offset already converted into pl
 bool g_physicallyCrouching = false;
 bool g_standingHeightValid = false;
 float g_standingHeight = 0.f; // OpenXR stage space, meters
+bool g_seated = false; // The user plays sitting down, see prepareVRCamera
 vr::BodyTracking g_bodyTracking;
 bool g_bodyTrackingNeedsReset = true;
 bool g_bodyHeadingLost = true; // the body was not followed: it turns to where the user faces at the next reset
@@ -196,6 +198,19 @@ bool prepareVRCamera(Camera & cam, const Rect & viewport) {
 		g_standingHeightValid = true;
 	} else {
 		g_standingHeight = std::max(g_standingHeight - 0.002f * g_vr->getFrameDuration(), headStage.y);
+	}
+	/*
+	 * Seated play: the standing height is too low for a standing adult (eyes at 1.44 m for 1.55 m tall). It follows the
+	 * head up at once and down slowly, so standing up counts at once and sitting back down after a few minutes.
+	 * The player model's minimum size says nothing here: anyone up to 1.70 m tall has that. Near zero the runtime
+	 * reports no real floor height.
+	 */
+	const float SeatedEyeHeight = 1.4f; // m
+	const float StandingEyeHeight = 1.45f; // m
+	bool seated = g_standingHeight > 0.5f && g_standingHeight < (g_seated ? StandingEyeHeight : SeatedEyeHeight);
+	if(seated != g_seated) {
+		g_seated = seated;
+		LogInfo << "VR: " << (seated ? "seated" : "standing") << " play, eye height " << g_standingHeight << " m";
 	}
 	// The user's height does not adapt to sitting down: the player model keeps its size
 	if(!g_userEyeHeightValid || headStage.y > g_userEyeHeight) {
@@ -552,6 +567,10 @@ bool isVRPlayerView() {
 
 bool isVRPhysicallyCrouching() {
 	return g_physicallyCrouching;
+}
+
+bool isVRSeated() {
+	return g_seated;
 }
 
 float getVRBodyScale() {

@@ -57,6 +57,12 @@ bool getVRForearm(VRHand hand, Vec3f & elbow, Vec3f & wrist);
 //! The hip joint of the posed player model on the given side, in the world, in the last frame
 bool getVRHipPosition(VRHand side, Vec3f & position);
 
+/*!
+ * \return how far a wrist is from a place at the hip, in the world. Playing seated (see isVRSeated) the place extends
+ *         forwards and upwards, as the chair is in the way of the hip itself.
+ */
+[[nodiscard]] float getVRBeltDistance(const Vec3f & position, const Vec3f & wrist);
+
 //! \return true while the item held in a hand of the player model (weapon) is stopped by a wall
 bool isVRWeaponInWall(VRHand hand);
 

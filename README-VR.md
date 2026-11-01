@@ -69,7 +69,7 @@ trigger to take the string, pull back and let go.
 draw the next one, then tap the trigger to cast. Hold the right grip while drawing to precast. The runes drawn show
 on your right wrist. VR settings → Improved rune drawing (experimental) steadies the strokes.
 
-**Torch.** A lit torch is held in the off hand. Bring it to your hip to hang it on the belt, grab it there to take it back.
+**Torch.** A lit torch is held in the off hand. Bring it to your hip to hang it on the belt, grab it there to take it back. Playing seated, the game notices and also accepts your hand in front of and above the hip, as the chair is in the way.
 
 **Book and notes** are held in your hands; point with the other hand and use the trigger. Naming a saved game shows a
 keyboard next to the menu.

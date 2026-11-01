@@ -680,7 +680,7 @@ void updateBeltTorch() {
 		Vec3f wrist;
 		glm::quat orientation;
 		if(!g_vr->getInput().getHand(hand).wasPressed(VRButtonGrip) || (weaponDrawn && getVRWeaponHand() == hand)
-		   || !getVRWristPose(hand, wrist, orientation) || glm::distance(wrist, g_beltCentre) > BeltTakeRadius) {
+		   || !getVRWristPose(hand, wrist, orientation) || getVRBeltDistance(g_beltCentre, wrist) > BeltTakeRadius) {
 			continue;
 		}
 		setOnBelt(*torch, 0);
@@ -808,8 +808,9 @@ void updateTorch(Entity & io) {
 	Vec3f hip;
 	glm::quat orientation;
 	if(getVRWristPose(hand, wrist, orientation) && getVRHipPosition(hand, hip)) {
-		float distance = glm::distance(wrist, hip);
-		if(distance > TorchStowRadius + 15.f) {
+		float distance = getVRBeltDistance(hip, wrist);
+		// Seated the place at the hip is larger (see getVRBeltDistance): a smaller distance is enough, the arm is short
+		if(distance > TorchStowRadius + (isVRSeated() ? 8.f : 15.f)) {
 			g_torchStowArmed = true;
 		} else if(g_torchStowArmed && distance < TorchStowRadius) {
 			hangTorchOnBelt(*torch, hand);
@@ -895,7 +896,7 @@ bool isVRHandAtBeltTorch(VRHand hand) {
 	Vec3f wrist;
 	glm::quat orientation;
 	return g_beltCentreValid && !player.torch && entities.get(g_beltTorch) && getVRWristPose(hand, wrist, orientation)
-	       && glm::distance(wrist, g_beltCentre) < BeltTakeRadius;
+	       && getVRBeltDistance(g_beltCentre, wrist) < BeltTakeRadius;
 }
 
 bool getVRTorchLight(Vec3f & position) {

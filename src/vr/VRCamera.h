@@ -58,6 +58,9 @@ Vec3f takeVRRoomScaleMovement();
 //! \return true while the user physically crouches (head well below the height at the last recenter)
 bool isVRPhysicallyCrouching();
 
+//! \return true if the user plays sitting down: the head has not been at the height of a standing adult recently
+[[nodiscard]] bool isVRSeated();
+
 //! \return the current world position between the eyes, using the synchronized player transform
 bool getVREyeCenter(Vec3f & position);
 

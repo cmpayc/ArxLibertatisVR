@@ -1983,6 +1983,28 @@ bool getVRHipPosition(VRHand side, Vec3f & position) {
 	return true;
 }
 
+float getVRBeltDistance(const Vec3f & position, const Vec3f & wrist) {
+
+	Vec3f offset = wrist - position;
+	Vec3f across = g_hipPositions[VRHandRight] - g_hipPositions[VRHandLeft];
+	across.y = 0.f;
+	if(!isVRSeated() || !g_hipsValid || glm::length(across) < 1.f) {
+		return glm::length(offset);
+	}
+
+	/*
+	 * Seated, the chair is in the way of the hips (user): the place also reaches forwards over the thigh and upwards,
+	 * but no further to the back or the outside. Up is -y, forward is along x right cross y down.
+	 */
+	const float Forward = 20.f * getVRBodyScale();
+	const float Up = 15.f * getVRBodyScale();
+	const Vec3f forward = glm::normalize(glm::cross(across, Vec3f(0.f, 1.f, 0.f)));
+	const Vec3f up(0.f, -1.f, 0.f);
+	offset -= forward * glm::clamp(glm::dot(offset, forward), 0.f, Forward);
+	offset -= up * glm::clamp(glm::dot(offset, up), 0.f, Up);
+	return glm::length(offset);
+}
+
 bool getVRSheathHilt(VRHand hand, Vec3f & hilt) {
 	
 	// Where the game shows the sheathed weapon (on the back, seen in third person): its grip is at this vertex
