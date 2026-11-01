@@ -2747,6 +2747,11 @@ void VRSystem::updatePointer() {
 		m_magicDrawing = false;
 		m_magicStroke = false;
 	}
+	if(hand.isPressed(VRButtonGrip) && hand.isPressed(VRButtonTrigger) && !onUI && isVRHandOnItem(pointing)) {
+		// Grip and trigger take the whole stack of the item (see VRGrab): the trigger was no tap
+		m_magicDrawing = false;
+		m_triggerOnItem = false;
+	}
 	if(m_magicDrawing && hand.isPressed(VRButtonTrigger)) {
 		// A rune is drawn once the hand moves or the trigger is held, so that taps (toggling the mode) draw nothing
 		m_magicPressTime += getFrameDuration();
@@ -2816,7 +2821,8 @@ void VRSystem::updatePointer() {
 	 * In the character creation and the book, the grip is the right click (user request): the trigger raises
 	 * attributes and skills, the grip lowers them, like the mouse buttons
 	 */
-	bool gripRightClick = onUI && (ARXmenu.mode() == Mode_CharacterCreation || m_bookOpen);
+	bool gripRightClick = onUI && (ARXmenu.mode() == Mode_CharacterCreation || m_bookOpen)
+	                      && !hand.isPressed(VRButtonTrigger); // With the trigger: takes a whole stack (see VRGrab)
 	bool gripPressed = hand.isPressed(VRButtonGrip) && m_gripIsClick && !fist;
 	bool clickPressed = (gripPressed && !gripRightClick) || m_clickByTrigger;
 	bool clickStarted = clickPressed && !m_clickWasPressed;
@@ -2849,6 +2855,9 @@ void VRSystem::updatePointer() {
 	 * three frames (a key release only counts after two) and released, with the cursor kept on the item - a right
 	 * click would also toggle free look, which closes the inventory.
 	 */
+	if(hand.isPressed(VRButtonGrip) && hand.isPressed(VRButtonTrigger)) {
+		m_clickUseOnTap = false; // Grip and trigger drag the whole stack at once (see VRGrab), nothing is used
+	}
 	bool tapClick = m_clickByTrigger || (clickEnded && m_clickUseOnTap);
 	bool tapPending = m_clickUseOnTap && tapClick && m_triggerHoldTime < ClickDuration;
 	if(m_useTapFrames > 0) {

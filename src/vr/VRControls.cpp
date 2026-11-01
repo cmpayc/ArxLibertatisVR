@@ -390,7 +390,8 @@ void updateSpellWheel() {
 	              && !BLOCK_PLAYER_CONTROLS && !isVRArcheryActive() && !isVRGrabbing() && !g_vr->isBookInHand();
 
 	if(!g_spellWheelOpen) {
-		if(fist && usable && !g_vr->isPointingAtUI()
+		// On an item the fist takes its whole stack instead (see VRGrab)
+		if(fist && usable && !g_vr->isPointingAtUI() && !isVRHandOnItem(hand)
 		   && (state.wasPressed(VRButtonGrip) || state.wasPressed(VRButtonTrigger))) {
 			g_spellWheelOpen = true;
 			g_spellWheelCenter = state.grip.position;
@@ -456,7 +457,8 @@ void updateItemWheel() {
 	              && !isVRArcheryActive() && !weaponInHand && !g_vr->isBookInHand();
 
 	if(!g_wheelOpen) {
-		if(trigger && usable && state.wasPressed(VRButtonTrigger) && !g_vr->isPointingAtUI()) {
+		// On an item the trigger may be the start of grip and trigger taking its whole stack (see VRGrab)
+		if(trigger && usable && state.wasPressed(VRButtonTrigger) && !g_vr->isPointingAtUI() && !isVRHandOnItem(hand)) {
 			g_wheelOpen = true;
 			g_wheelCenter = state.grip.position;
 			g_wheelSelected = -1;
@@ -831,7 +833,8 @@ void updateVRControls() {
 	// A fist (grip and trigger) punches instead (see VRCombat)
 	// In the world the off trigger opens the potion wheel instead (see updateItemWheel)
 	press(CONTROLS_CUST_USE, (off.isPressed(VRButtonTrigger) && !isVROffHandGrabbing() && !isVRFist(offHand())
-	                          && !g_wheelOpen && !isVRArcheryActive() && !g_vr->isBookInHand())
+	                          && !g_wheelOpen && !isVRArcheryActive() && !g_vr->isBookInHand()
+	                          && (g_vr->isPointingAtUI() || !isVRHandOnItem(offHand())))
 	                         || g_vr->isUseTapPressed());
 	// While holding an object the trigger stores it instead (see VRGrab)
 	/*

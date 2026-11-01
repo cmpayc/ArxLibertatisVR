@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 #include <glm/gtc/quaternion.hpp>
 
@@ -84,6 +85,7 @@ struct GrabHand {
 	EntityHandle pressed;
 	float pressTime = 0.f;
 	float gripTime = 0.f; //!< Since the grip was pressed (to catch objects)
+	bool stackTaken = false; //!< Grip and trigger took a stack: the trigger is not used for anything else until released
 
 	// Eating a held item at the mouth
 	float mouthTime = 0.f; //!< Since the held item reached the mouth
@@ -245,6 +247,41 @@ bool storeEntity(VRHand handId, Entity & entity, bool dragged) {
 	g_vr->getInput().vibrate(handId, 0.4f, 0.05f);
 	g_hands[handId].resetGrab();
 	return true;
+}
+
+bool canGrab(const Entity & entity);
+
+/*!
+ * Put an item into the player inventory with the same items lying with it, like the game's shift click takes
+ * everything under the cursor. A stack in the world is one entity, but items placed by the level are separate ones.
+ */
+void storeStack(VRHand handId, Entity & item) {
+
+	const float StackDistance = 30.f; // cm between the centers of the items
+
+	std::vector<EntityHandle> others;
+	if(item.obj && (item.ioflags & IO_ITEM) && item._itemdata->playerstacksize > 1) {
+		const Vec3f center = item.pos + getEntityCenterOffset(item);
+		for(Entity & other : entities) {
+			if(&other != &item && canGrab(other) && canStore(other) && IsSameObject(&item, &other)
+			   && closerThan(center, other.pos + getEntityCenterOffset(other), StackDistance)) {
+				others.push_back(other.index());
+			}
+		}
+	}
+
+	if(!storeEntity(handId, item, false)) {
+		return;
+	}
+
+	// Storing may destroy the entities (added to a stack in the inventory)
+	for(EntityHandle handle : others) {
+		Entity * other = entities.get(handle);
+		if(!other || !storeEntity(handId, *other, false)) {
+			return; // If there is no space, leave the items where they are
+		}
+	}
+
 }
 
 //! \return true if an item is eaten or drunk when used: food, drinks and potions (see their scripts)
@@ -519,6 +556,33 @@ bool updateVRDraggedEntity(Entity & entity) {
 
 namespace {
 
+/*!
+ * Grip and trigger together on a stack in an inventory take all of it, like the stealth key in the game's drag. One
+ * button drags a single item at once (the grip) or soon (the trigger), before the other can be pressed. So the rest of
+ * the stack joins the item already on the cursor, whichever button came first.
+ */
+void takeRestOfDraggedStack() {
+
+	VRHand handId = g_vr->getPointerHand();
+	Entity * dragged = g_draggedEntity;
+	if(!dragged || !(dragged->ioflags & IO_ITEM) || !g_vr->isPointingAtUI() || !isVRFist(handId)) {
+		return;
+	}
+
+	// Shops sell one at a time: the game charged for the item being dragged only
+	InventoryPos pos = g_draggedItemPreviousPosition;
+	if(!pos || !pos.container->inventory || (pos.container->ioflags & IO_SHOP)) {
+		return;
+	}
+
+	Entity * stack = pos.container->inventory->get(Vec3s(pos.x, pos.y, pos.bag)).entity;
+	if(stack && stack != dragged && (stack->ioflags & IO_ITEM) && (stack->gameFlags & GFLAG_INTERACTIVITY)
+	   && combineItemStacks(dragged, stack)) {
+		g_vr->getInput().vibrate(handId, 0.5f, 0.08f);
+	}
+
+}
+
 //! \return true if a hand may touch and grab objects directly (instead of the game's cursor and drag)
 bool canGrabDirectly(VRHand handId) {
 
@@ -556,6 +620,14 @@ void updateDirectGrab(VRHand handId) {
 	} else if(input.isPressed(VRButtonGrip)) {
 		hand.gripTime += g_vr->getFrameDuration();
 	}
+	if(!input.isPressed(VRButtonTrigger)) {
+		hand.stackTaken = false;
+	}
+
+	// Grip and trigger together take a whole stack. Not with a drawn weapon or fists: there they punch (see VRCombat).
+	bool takeStack = !(player.Interface & INTER_COMBATMODE) && canPointToGrab(handId)
+	                 && input.isPressed(VRButtonGrip) && input.isPressed(VRButtonTrigger)
+	                 && (input.wasPressed(VRButtonGrip) || input.wasPressed(VRButtonTrigger));
 
 	// A held object follows the hand
 	if(hand.state != GrabNone) {
@@ -566,6 +638,10 @@ void updateDirectGrab(VRHand handId) {
 		Entity * entity = entities.get(hand.entity);
 		if(!entity || !entity->obj || !hand.valid) {
 			hand.resetGrab();
+		} else if(takeStack && hand.state == GrabHeld && hand.gripTime < HoldDuration) {
+			// The grip was pressed just before the trigger and already grabbed the touched item
+			hand.stackTaken = true;
+			storeStack(handId, *entity);
 		} else {
 			updateGrab(handId, *entity, !input.isPressed(VRButtonGrip), input.wasPressed(VRButtonTrigger), false);
 		}
@@ -594,6 +670,18 @@ void updateDirectGrab(VRHand handId) {
 	}
 	hand.target = targetHandle;
 	hand.targetTouched = touching;
+
+	if(takeStack) {
+		// The grip may have been pressed just before the trigger on an item pointed at
+		Entity * item = entities.get(hand.pressed);
+		item = (item && canGrab(*item)) ? item : target;
+		if(item) {
+			hand.pressed = hand.target = EntityHandle();
+			hand.stackTaken = true;
+			storeStack(handId, *item);
+			return;
+		}
+	}
 
 	/*
 	 * Grip: a touched object is grabbed at once, for a pointed one a short press takes it and holding grabs it.
@@ -639,7 +727,8 @@ void updateVRHandGrabs() {
 	if(!isVRMotionControlled() || !g_vr) {
 		return;
 	}
-	
+
+	takeRestOfDraggedStack();
 	updateDirectGrab(grabMainHand());
 	updateDirectGrab(grabOffHand());
 }
@@ -662,6 +751,15 @@ bool isVRGripGrabbing() {
 	// The target is from the last game frame: also check for an object that has just reached the hand
 	return g_vr && hand.valid && hand.state == GrabNone && ARXmenu.mode() == Mode_InGame
 	       && canGrabDirectly(grabMainHand()) && findTouchedEntity(hand);
+}
+
+bool isVRHandOnItem(VRHand handId) {
+	if(player.Interface & INTER_COMBATMODE) {
+		return false;
+	}
+	const GrabHand & hand = g_hands[handId];
+	return hand.stackTaken || hand.pressed != EntityHandle()
+	       || (hand.target != EntityHandle() && (hand.targetTouched || canPointToGrab(handId)));
 }
 
 bool isVRGrabbingDirectly() {

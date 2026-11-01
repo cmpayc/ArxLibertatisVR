@@ -56,7 +56,7 @@ The right hand is the main hand (Options → VR settings → Main hand switches 
 | Grip on an object | Take it (short press), or hold to grab, carry and throw it; far objects fly to your hand when you flick it |
 | Trigger while holding an object | Put it into the inventory |
 | Left trigger | Potion wheel: move the hand towards a potion and let go to drink it |
-| Grip and trigger | Make a fist to punch |
+| Grip and trigger | Make a fist to punch; on an item (out of combat), take the whole stack, in the world or in an inventory |
 
 **Weapons.** Reach over a shoulder and press the grip to draw your weapon into that hand; bring it back over the
 shoulder, blade pointing back, to put it away. Swing to strike: faster, wider swings hit harder. A shield held up

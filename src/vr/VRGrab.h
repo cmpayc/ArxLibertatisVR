@@ -20,6 +20,8 @@
 #ifndef ARX_VR_VRGRAB_H
 #define ARX_VR_VRGRAB_H
 
+#include "vr/VRInput.h"
+
 class Entity;
 
 /*!
@@ -30,7 +32,9 @@ class Entity;
  *  - holding it grabs: objects within reach are attached to the hand, distant objects stay selected until
  *    the hand is flicked towards the player, then fly to the hand,
  *  - releasing the grip lets go of the object with the velocity of the hand (dropping or throwing it),
- *  - pressing the trigger while holding puts the object into the inventory.
+ *  - pressing the trigger while holding puts the object into the inventory,
+ *  - grip and trigger together put the whole stack into the inventory, like the game's shift click: also the same
+ *    items lying with it. On a stack in an inventory they drag all of it.
  * Items dragged out of an inventory use the game's drag (g_draggedEntity) and are then held by the main hand
  * the same way. While pointing at an interface panel (inventory, book) the game's normal drag and drop is used.
  */
@@ -61,6 +65,12 @@ bool isVRGrabTarget(const Entity & entity);
  *         The grip is then not a game click.
  */
 bool isVRGripGrabbing();
+
+/*!
+ * \return true if grip and trigger of a hand take the item it touches or points at (or just did) instead of opening a
+ *         wheel. Not in the combat mode, where they punch.
+ */
+[[nodiscard]] bool isVRHandOnItem(VRHand hand);
 
 //! \return true while the main hand holds, selects or pulls an object it grabbed directly (not the game drag)
 bool isVRGrabbingDirectly();
