@@ -59,6 +59,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "game/NPC.h"
 #include "game/Player.h"
 #include "graphics/Math.h"
+#include "physics/ItemPhysics.h"
 #include "platform/profiler/Profiler.h"
 #include "scene/Interactive.h"
 #include "scene/Tiles.h"
@@ -512,6 +513,48 @@ static void handlePropCollision(Entity & source, Entity & target, bool & dealt) 
 	
 }
 
+/*!
+ * A large item (physics::isMovementObstacle) in the way of an NPC or the player: it blocks like a wall as high as
+ * the character, so that it does not step onto it. Its vertices are placed from its position and rotation: the world
+ * positions of the model are only updated while it is drawn.
+ *
+ * An item that already overlaps the character where it stands (it landed there) does not block it, so that it can
+ * walk out.
+ */
+static void CheckAnythingInCylinder_Obstacle(const Cylinder & cylinder, const Entity & source, const Entity & item,
+                                             float & anything) {
+
+	const float radius = 20.f;
+	const float reach = physics::getItemRadius(item) + radius;
+
+	if(fartherThan(getXZ(item.pos), getXZ(cylinder.origin), cylinder.radius + reach)) {
+		return;
+	}
+
+	const Cylinder current = (&source == entities.player()) ? player.physics.cyl : getEntityCylinder(source);
+	const bool checkCurrent = closerThan(getXZ(item.pos), getXZ(current.origin), current.radius + reach);
+
+	Anglef angle = item.angle;
+	angle.setYaw(MAKEANGLE(270.f - angle.getYaw()));
+	TransformInfo transform(item.pos, toQuaternion(angle), item.scale);
+
+	bool blocks = false;
+	const auto & vertices = item.obj->vertexlist;
+	size_t step = std::max<size_t>(1, vertices.size() / 150);
+	for(size_t i = 0; i < vertices.size(); i += step) {
+		Sphere sphere(transform(vertices[VertexId(i)].v), radius);
+		if(checkCurrent && SphereInCylinder(current, sphere)) {
+			return; // Already inside: let it out
+		}
+		blocks = blocks || SphereInCylinder(cylinder, sphere);
+	}
+
+	if(blocks) {
+		anything = std::min(anything, cylinder.origin.y + cylinder.height);
+	}
+
+}
+
 static void CheckAnythingInCylinder_Inner(const Cylinder & cylinder, Entity * source, CollisionFlags flags,
                                           Entity * target, float & anything) {
 	
@@ -547,6 +590,12 @@ static void CheckAnythingInCylinder_Inner(const Cylinder & cylinder, Entity * so
 		return;
 	}
 	
+	if((target->ioflags & IO_ITEM) && source && ((source->ioflags & IO_NPC) || source == entities.player())
+	   && physics::isMovementObstacle(*target)) {
+		CheckAnythingInCylinder_Obstacle(cylinder, *source, *target, anything);
+		return;
+	}
+
 	if(!(target->ioflags & IO_FIX) ||
 	   target->bbox3D.max.y <= cylinder.origin.y + cylinder.height ||
 	   target->bbox3D.min.y >= cylinder.origin.y ||

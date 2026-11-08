@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <unordered_map>
 #include <vector>
 
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
@@ -41,6 +42,7 @@
 #include "game/EntityManager.h"
 #include "game/NPC.h"
 #include "graphics/GraphicsTypes.h"
+#include "gui/Dragging.h"
 #include "graphics/Math.h"
 #include "graphics/data/Mesh.h"
 #include "io/log/Logger.h"
@@ -50,6 +52,10 @@
 #include "scene/GameSound.h"
 #include "scene/Interactive.h"
 #include "scene/Tiles.h"
+
+#if ARX_HAVE_OPENXR
+#include "vr/VRGrab.h"
+#endif
 
 namespace physics {
 
@@ -73,6 +79,20 @@ std::vector<ItemBody> g_items;
 
 //! When each NPC was last staggered by an item
 std::vector<std::pair<EntityHandle, GameInstant>> g_staggered;
+
+//! The size of an item model, computed once
+struct ItemSize {
+
+	const Entity * entity = nullptr;
+	EntityHandle handle;
+	const EERIE_3DOBJ * object = nullptr;
+	float scale = 0.f;
+	float mass = 0.f; // kg
+	float radius = 0.f; // game units
+
+};
+
+std::unordered_map<const Entity *, ItemSize> g_itemSizes;
 
 /*!
  * The standard physics runs 0.11 time units per 0.18 / 0.0055 ms, faster with the rubber of the item (see
@@ -161,6 +181,37 @@ JPH::RefConst<JPH::Shape> createItemShape(const EERIE_3DOBJ & object, float scal
 	return result.IsValid() ? result.Get() : nullptr;
 }
 
+//! The mass of the body of an item with this shape
+[[nodiscard]] float itemMass(const JPH::Shape & shape) {
+	return glm::clamp(shape.GetMassProperties().mMass * DensityFactor, MinMass, MaxMass);
+}
+
+//! The mass and radius of an item (cached until its model or scale changes)
+[[nodiscard]] const ItemSize & getItemSize(const Entity & entity) {
+
+	auto it = g_itemSizes.find(&entity);
+	if(it != g_itemSizes.end() && it->second.handle == entity.index() && it->second.object == entity.obj
+	   && it->second.scale == entity.scale) {
+		return it->second;
+	}
+
+	ItemSize size;
+	size.entity = &entity;
+	size.handle = entity.index();
+	size.object = entity.obj;
+	size.scale = entity.scale;
+	if(entity.obj) {
+		if(JPH::RefConst<JPH::Shape> shape = createItemShape(*entity.obj, entity.scale)) {
+			size.mass = itemMass(*shape);
+		}
+		for(const EERIE_VERTEX & vertex : entity.obj->vertexlist) {
+			size.radius = std::max(size.radius, glm::length(vertex.v) * entity.scale);
+		}
+	}
+
+	return g_itemSizes[&entity] = size;
+}
+
 //! Start the body of an item from the state of its physics box (just launched)
 bool createItemBody(Entity & entity) {
 
@@ -179,8 +230,7 @@ bool createItemBody(Entity & entity) {
 	settings.mLinearDamping = 0.05f;
 	settings.mAngularDamping = 0.3f;
 	settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
-	settings.mMassPropertiesOverride.mMass = glm::clamp(shape->GetMassProperties().mMass * DensityFactor,
-	                                                    MinMass, MaxMass);
+	settings.mMassPropertiesOverride.mMass = itemMass(*shape);
 	settings.mUserData = bodyUserData(BodyKind::Item, entity.index());
 
 	// The launch velocity of the physics box
@@ -456,7 +506,31 @@ void clearItemBodies() {
 	}
 	g_items.clear();
 	g_staggered.clear();
+	g_itemSizes.clear();
 
+}
+
+bool isMovementObstacle(const Entity & item) {
+
+	if(!config.misc.joltItemPhysics || !isPhysicsWorldReady() || !(item.ioflags & IO_ITEM) || !item.obj) {
+		return false;
+	}
+
+	// Flying (it hits characters as a body), carried
+	if((item.obj->pbox && item.obj->pbox->active == 1) || &item == g_draggedEntity) {
+		return false;
+	}
+	#if ARX_HAVE_OPENXR
+	if(isVRHeldEntity(item)) {
+		return false;
+	}
+	#endif
+
+	return getItemSize(item).mass >= StaggerMass;
+}
+
+float getItemRadius(const Entity & item) {
+	return getItemSize(item).radius;
 }
 
 } // namespace physics
@@ -472,6 +546,14 @@ bool updateItemPhysics(Entity & /* item */) {
 void updateItemBodies() { }
 
 void clearItemBodies() { }
+
+bool isMovementObstacle(const Entity & /* item */) {
+	return false;
+}
+
+float getItemRadius(const Entity & /* item */) {
+	return 0.f;
+}
 
 } // namespace physics
 

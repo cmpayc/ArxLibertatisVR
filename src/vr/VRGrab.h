@@ -60,6 +60,9 @@ void updateVRHandGrabs();
 //! \return true if a hand points at an entity to grab it (to highlight it)
 bool isVRGrabTarget(const Entity & entity);
 
+//! \return true if a hand holds or pulls this entity
+[[nodiscard]] bool isVRHeldEntity(const Entity & entity);
+
 /*!
  * \return true if the main hand grip is used to grab directly: pointing at a grabbable object, or holding one.
  *         The grip is then not a game click.

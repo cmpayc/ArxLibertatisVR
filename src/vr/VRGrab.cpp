@@ -769,6 +769,15 @@ void updateVRHandGrabs() {
 	updateDirectGrab(grabOffHand());
 }
 
+bool isVRHeldEntity(const Entity & entity) {
+	for(const GrabHand & hand : g_hands) {
+		if(hand.state != GrabNone && hand.entity == entity.index()) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool isVRGrabTarget(const Entity & entity) {
 	for(const GrabHand & hand : g_hands) {
 		if(hand.state == GrabNone && hand.target == entity.index()) {

@@ -47,6 +47,17 @@ void updateItemBodies();
 //! Remove all item bodies (the level is unloaded)
 void clearItemBodies();
 
+/*!
+ * Large items (a stool, a chair: see StaggerMass in ItemPhysics.cpp) block the way of NPCs and the player like fixed
+ * entities, while they lie somewhere: not while flying, dragged or held in a VR hand
+ *
+ * \return true if this item blocks now (and jolt item physics are enabled)
+ */
+[[nodiscard]] bool isMovementObstacle(const Entity & item);
+
+//! The distance from the origin of an item to its farthest vertex (game units, scaled)
+[[nodiscard]] float getItemRadius(const Entity & item);
+
 } // namespace physics
 
 #endif // ARX_PHYSICS_ITEMPHYSICS_H
