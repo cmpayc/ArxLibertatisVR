@@ -137,6 +137,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "math/Vector.h"
 
 #include "physics/Attractors.h"
+#include "physics/PhysicsWorld.h"
 
 #include "io/fs/FilePath.h"
 #include "io/fs/Filesystem.h"
@@ -795,6 +796,8 @@ bool ArxGame::initGame()
 	LogDebug("Timer Init");
 	ARX_FOGS_Clear();
 	LogDebug("Fogs Init");
+
+	physics::initPhysicsWorld();
 	
 	EERIE_LIGHT_GlobalInit();
 	LogDebug("Lights Init");
@@ -1037,9 +1040,11 @@ void ArxGame::shutdownGame() {
 	spellDataRelease();
 	
 	g_particleManager.Clear();
-	
+
+	physics::shutdownPhysicsWorld();
+
 	ARX_SOUND_Release();
-	
+
 	ARX_PATH_ReleaseAllPath();
 	
 	ReleaseSystemObjects();
@@ -1907,6 +1912,7 @@ void ArxGame::updateLevel() {
 	
 	PrepareIOTreatZone();
 	ARX_PHYSICS_Apply();
+	physics::updatePhysicsWorld(g_gameTime.lastFrameDuration());
 	
 	PrecalcIOLighting(g_camera->m_pos, g_camera->cdepth * 0.6f);
 	

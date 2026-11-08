@@ -62,6 +62,9 @@
 // VR backend
 #cmakedefine01 ARX_HAVE_OPENXR
 
+// Rigid body physics
+#cmakedefine01 ARX_HAVE_JOLT
+
 // Audio backend
 #cmakedefine01 ARX_HAVE_OPENAL
 #cmakedefine01 ARX_HAVE_OPENAL_EFX

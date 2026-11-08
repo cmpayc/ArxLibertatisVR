@@ -73,6 +73,7 @@ option(INSTALL_SCRIPTS "Install the data install script" ON)
 option(USE_OPENAL "Build the OpenAL audio backend" ON)
 option(USE_OPENGL "Build the OpenGL renderer backend" ON)
 option(USE_OPENXR "Build VR support using OpenXR" ON)
+option(USE_JOLT "Build rigid body physics using Jolt Physics" ON)
 option(USE_D3D11 "Build the Direct3D 11 renderer backend (Windows only)" ON)
 option(USE_VULKAN "Build the Vulkan renderer backend (needs the Vulkan headers, volk and VMA)" ON)
 option(USE_DLSS "Build NVIDIA DLSS support for the Direct3D 11 renderer (needs the DLSS SDK)" ON)
@@ -452,6 +453,14 @@ if(USE_OPENXR AND ((ARX_HAVE_EPOXY AND WIN32) OR ANDROID))
 	find_package(OpenXR ${OPTIONAL_DEPENDENCY})
 	if(OPENXR_FOUND)
 		set(ARX_HAVE_OPENXR 1)
+	endif()
+endif()
+
+# Jolt Physics (static library with its CMake package, see build-jolt.ps1)
+if(USE_JOLT)
+	find_package(Jolt CONFIG ${OPTIONAL_DEPENDENCY})
+	if(TARGET Jolt::Jolt)
+		set(ARX_HAVE_JOLT 1)
 	endif()
 endif()
 
@@ -1199,6 +1208,7 @@ set(PHYSICS_SOURCES
 	src/physics/CollisionShapes.cpp
 	src/physics/Projectile.cpp
 	src/physics/Physics.cpp
+	src/physics/PhysicsWorld.cpp
 )
 
 # Basic platform abstraction sources
@@ -1420,6 +1430,22 @@ if(USE_VULKAN AND ARX_HAVE_SDL2)
 		spirv_shader(dsModelPatch ModelPatch.hlsl dsModelPatch ds_6_0)
 		spirv_shader_target()
 	endif()
+endif()
+
+# Physics
+if(ARX_HAVE_JOLT)
+	# Only PhysicsWorld.cpp includes Jolt. Its compile definitions must match the library (checked at startup with
+	# VerifyJoltVersionID): take the ones of the package that do not depend on the configuration.
+	get_target_property(JOLT_INCLUDE_DIRS Jolt::Jolt INTERFACE_INCLUDE_DIRECTORIES)
+	get_target_property(JOLT_DEFINITIONS Jolt::Jolt INTERFACE_COMPILE_DEFINITIONS)
+	list(FILTER JOLT_DEFINITIONS EXCLUDE REGEX "^\\$<")
+	set_source_files_properties(src/physics/PhysicsWorld.cpp PROPERTIES
+		ARX_SEPARATE_UNIT 1
+		INCLUDE_DIRECTORIES "${JOLT_INCLUDE_DIRS}"
+		COMPILE_DEFINITIONS "${JOLT_DEFINITIONS}"
+	)
+	get_target_property(JOLT_LIBRARY Jolt::Jolt IMPORTED_LOCATION_RELEASE)
+	list(APPEND ARX_LIBRARIES ${JOLT_LIBRARY})
 endif()
 
 # VR
@@ -2160,6 +2186,7 @@ print_configuration("Features"
 	ARX_HAVE_CRASHHANDLER_WINDOWS "Win32 crash handler"
 	BUILD_PROFILER_INSTRUMENT     "profiler instrumentation"
 	ARX_HAVE_OPENXR               "VR (OpenXR)"
+	ARX_HAVE_JOLT                 "physics (Jolt)"
 )
 print_configuration("Tools"
 	BUILD_TOOLS            "savetool"
