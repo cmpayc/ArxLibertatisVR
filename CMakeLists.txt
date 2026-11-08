@@ -1207,6 +1207,7 @@ set(PHYSICS_SOURCES
 	src/physics/Collisions.cpp
 	src/physics/CollisionShapes.cpp
 	src/physics/Projectile.cpp
+	src/physics/ItemPhysics.cpp
 	src/physics/Physics.cpp
 	src/physics/PhysicsWorld.cpp
 	src/physics/Ragdoll.cpp
@@ -1438,7 +1439,7 @@ if(ARX_HAVE_JOLT)
 	# Only these sources include Jolt (through physics/JoltWorld.h). The compile definitions must match the library
 	# (checked at startup with VerifyJoltVersionID): take the ones of the package that do not depend on the
 	# configuration.
-	set(JOLT_SOURCES src/physics/PhysicsWorld.cpp src/physics/Ragdoll.cpp)
+	set(JOLT_SOURCES src/physics/ItemPhysics.cpp src/physics/PhysicsWorld.cpp src/physics/Ragdoll.cpp)
 	get_target_property(JOLT_INCLUDE_DIRS Jolt::Jolt INTERFACE_INCLUDE_DIRECTORIES)
 	get_target_property(JOLT_DEFINITIONS Jolt::Jolt INTERFACE_COMPILE_DEFINITIONS)
 	list(FILTER JOLT_DEFINITIONS EXCLUDE REGEX "^\\$<")

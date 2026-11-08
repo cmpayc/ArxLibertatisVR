@@ -104,6 +104,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 #include "physics/CollisionShapes.h"
 #include "physics/Collisions.h"
+#include "physics/ItemPhysics.h"
 #include "physics/Physics.h"
 
 #include "platform/Platform.h"
@@ -900,6 +901,11 @@ void ARX_PHYSICS_Apply() {
 			PHYSICS_BOX_DATA & pbox = *io->obj->pbox;
 			
 			if(pbox.active == 1) {
+				
+				if(physics::updateItemPhysics(*io)) {
+					continue; // Moved by its rigid body
+				}
+				
 				ARX_PHYSICS_BOX_ApplyModel(pbox, g_framedelay, io->rubber, *io);
 				
 				if(io->soundcount > 12) {

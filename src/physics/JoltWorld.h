@@ -33,8 +33,11 @@
 #include <Jolt/Jolt.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 
+#include <vector>
+
 #include <glm/gtc/quaternion.hpp>
 
+#include "game/GameTypes.h"
 #include "math/Types.h"
 #include "physics/PhysicsWorld.h"
 
@@ -49,6 +52,47 @@ namespace Layers {
 
 //! The physics system, only valid while isPhysicsWorldReady()
 [[nodiscard]] JPH::PhysicsSystem & system();
+
+//! What a body belongs to, stored in its user data with the entity index
+enum class BodyKind : JPH::uint64 {
+	None = 0,
+	Level = 1,      // Level geometry (the entity index is unused)
+	StaticEntity = 2, // A fixed entity: table, door, ...
+	Ragdoll = 3,
+	Item = 4,
+};
+
+[[nodiscard]] inline JPH::uint64 bodyUserData(BodyKind kind, EntityHandle entity) noexcept {
+	return (JPH::uint64(kind) << 32) | JPH::uint64(JPH::uint32(size_t(entity)));
+}
+
+[[nodiscard]] inline BodyKind bodyKind(JPH::uint64 userData) noexcept {
+	return BodyKind(userData >> 32);
+}
+
+[[nodiscard]] inline EntityHandle bodyEntity(JPH::uint64 userData) noexcept {
+	return EntityHandle(size_t(JPH::uint32(userData)));
+}
+
+//! A contact that started during the last update (for sounds), see takeContactEvents()
+struct ContactEvent {
+
+	JPH::uint64 userData[2];
+	Material material[2]; //!< Of the part that was hit (level surface, entity material), MATERIAL_NONE if unknown
+	float speed;          //!< Approach speed along the contact normal (m/s)
+	Vec3f position;       //!< Game units
+
+};
+
+//! The contacts that started since the last call (collected on the physics threads)
+[[nodiscard]] std::vector<ContactEvent> takeContactEvents();
+
+/*!
+ * Make sure that the fixed entities (tables, doors, ...) around a position (game units) are in the physics world
+ *
+ * Each one is a static mesh, rebuilt when the entity moves or turns and removed when it goes away.
+ */
+void ensureEntityCollision(const Vec3f & position, float radius);
 
 /*!
  * Make sure that the level geometry around a position (game units) is in the physics world

@@ -143,6 +143,7 @@ constexpr const bool
 	autoDescription = true,
 	forceToggle = false,
 	ragdolls = true,
+	joltItemPhysics = true,
 	rawMouseInput = true,
 	borderTurning = true,
 	useAltRuneRecognition = true,
@@ -440,6 +441,7 @@ constexpr const std::string_view actions[NUM_ACTION_KEY] = {
 constexpr const std::string_view
 	forceToggle = "forcetoggle",
 	ragdolls = "ragdolls",
+	joltItemPhysics = "jolt_item_physics",
 	migration = "migration",
 	quicksaveSlots = "quicksave_slots",
 	debugLevels = "debug",
@@ -717,6 +719,7 @@ bool Config::save() {
 	writer.beginSection(Section::Misc);
 	writer.writeKey(Key::forceToggle, misc.forceToggle);
 	writer.writeKey(Key::ragdolls, misc.ragdolls);
+	writer.writeKey(Key::joltItemPhysics, misc.joltItemPhysics);
 	writer.writeKey(Key::migration, misc.migration);
 	writer.writeKey(Key::quicksaveSlots, misc.quicksaveSlots);
 	writer.writeKey(Key::debugLevels, misc.debug);
@@ -918,6 +921,7 @@ bool Config::init(const fs::path & file) {
 	// Get miscellaneous settings
 	misc.forceToggle = reader.getKey(Section::Misc, Key::forceToggle, Default::forceToggle);
 	misc.ragdolls = reader.getKey(Section::Misc, Key::ragdolls, Default::ragdolls);
+	misc.joltItemPhysics = reader.getKey(Section::Misc, Key::joltItemPhysics, Default::joltItemPhysics);
 	misc.migration = MigrationStatus(reader.getKey(Section::Misc, Key::migration, Default::migration));
 	misc.quicksaveSlots = std::max(reader.getKey(Section::Misc, Key::quicksaveSlots, Default::quicksaveSlots), 1);
 	misc.debug = reader.getKey(Section::Misc, Key::debugLevels, Default::debugLevels);

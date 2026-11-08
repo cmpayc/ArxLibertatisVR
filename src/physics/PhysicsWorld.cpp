@@ -26,10 +26,12 @@
 #include "physics/JoltWorld.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -37,22 +39,27 @@
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Collision/ContactListener.h>
+#include <Jolt/Physics/Collision/PhysicsMaterial.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/RegisterTypes.h>
 
+#include "game/Entity.h"
+#include "game/EntityManager.h"
 #include "graphics/GraphicsTypes.h"
+#include "graphics/Math.h"
 #include "io/log/Logger.h"
+#include "math/Vector.h"
+#include "physics/ItemPhysics.h"
 #include "physics/Ragdoll.h"
 #include "scene/Tiles.h"
 
 namespace physics {
 
 namespace detail { namespace {
-
-using namespace detail;
 
 namespace BroadPhaseLayers {
 	constexpr JPH::BroadPhaseLayer Static(0);
@@ -114,11 +121,78 @@ constexpr JPH::uint MaxContactConstraints = 2048;
 //! The level geometry is added in square chunks of this many tiles (1 m each)
 constexpr short ChunkTiles = 8;
 
+//! A Jolt material that knows the game material (for collision sounds)
+class GameMaterial final : public JPH::PhysicsMaterial {
+
+public:
+
+	Material material = MATERIAL_NONE;
+
+};
+
+using GameMaterials = std::array<JPH::Ref<GameMaterial>, MAX_MATERIALS>;
+
+//! Collects the contacts that start, on the physics threads
+class ContactCollector final : public JPH::ContactListener {
+
+public:
+
+	std::mutex mutex;
+	std::vector<ContactEvent> events;
+	const GameMaterials * materials = nullptr;
+
+	Material toMaterial(const JPH::PhysicsMaterial * material) const {
+		for(const JPH::Ref<GameMaterial> & candidate : *materials) {
+			if(candidate.GetPtr() == material) {
+				return candidate->material;
+			}
+		}
+		return MATERIAL_NONE;
+	}
+
+	void OnContactAdded(const JPH::Body & body1, const JPH::Body & body2, const JPH::ContactManifold & manifold,
+	                    JPH::ContactSettings & /* settings */) override {
+
+		JPH::RVec3 point = manifold.GetWorldSpaceContactPointOn1(0);
+		JPH::Vec3 velocity = body2.GetPointVelocity(point) - body1.GetPointVelocity(point);
+		float speed = -velocity.Dot(manifold.mWorldSpaceNormal);
+		if(speed < 0.3f) {
+			return;
+		}
+
+		ContactEvent event;
+		event.userData[0] = body1.GetUserData();
+		event.userData[1] = body2.GetUserData();
+		event.material[0] = toMaterial(body1.GetShape()->GetMaterial(manifold.mSubShapeID1));
+		event.material[1] = toMaterial(body2.GetShape()->GetMaterial(manifold.mSubShapeID2));
+		event.speed = speed;
+		event.position = fromJolt(JPH::Vec3(point));
+
+		std::scoped_lock lock(mutex);
+		if(events.size() < 256) {
+			events.push_back(event);
+		}
+	}
+
+};
+
+//! A fixed entity in the physics world, as it was when its body was built
+struct EntityCollision {
+
+	EntityHandle handle;
+	JPH::BodyID body;
+	Vec3f position = Vec3f(0.f);
+	Anglef angle;
+	float scale = 1.f;
+
+};
+
 struct World {
 
 	BroadPhaseLayerMap broadPhaseLayers;
 	ObjectVsBroadPhaseFilter objectVsBroadPhase;
 	ObjectPairFilter objectPairs;
+	ContactCollector contacts;
 
 	std::unique_ptr<JPH::TempAllocatorImpl> tempAllocator;
 	std::unique_ptr<JPH::JobSystemThreadPool> jobSystem;
@@ -126,8 +200,14 @@ struct World {
 
 	float accumulator = 0.f;
 
+	//! One Jolt material for each game material
+	GameMaterials materials;
+
 	//! Level chunks already built, an invalid body for chunks without collision geometry
 	std::map<std::pair<short, short>, JPH::BodyID> levelChunks;
+
+	//! Fixed entities in the world
+	std::map<const Entity *, EntityCollision> entityBodies;
 
 };
 
@@ -185,26 +265,86 @@ bool selfTest(World & world) {
 		LogError << "Physics self test failed: the ball ended at y = " << y << " m instead of about -0.1 m";
 	}
 
+	world.contacts.events.clear();
+
 	return ok;
 }
+
+//! The sound material of a level polygon, like the standard item physics
+Material polygonMaterial(const EERIEPOLY & polygon) {
+	if(polygon.type & POLY_METAL) {
+		return MATERIAL_METAL;
+	}
+	if(polygon.type & POLY_WOOD) {
+		return MATERIAL_WOOD;
+	}
+	if(polygon.type & POLY_GRAVEL) {
+		return MATERIAL_GRAVEL;
+	}
+	if(polygon.type & POLY_EARTH) {
+		return MATERIAL_EARTH;
+	}
+	return MATERIAL_STONE;
+}
+
+//! Collects triangles for a static mesh, both windings: Jolt collides with the front side of triangles only and
+//! the winding of the game geometry is not consistent
+struct MeshBuilder {
+
+	JPH::VertexList vertices;
+	JPH::IndexedTriangleList triangles;
+	JPH::PhysicsMaterialList materials;
+
+	JPH::uint32 addVertex(const Vec3f & position) {
+		Vec3f p = toPhysics(position);
+		vertices.push_back(JPH::Float3(p.x, p.y, p.z));
+		return JPH::uint32(vertices.size() - 1);
+	}
+
+	JPH::uint32 materialIndex(World & world, Material material) {
+		const JPH::PhysicsMaterial * wanted = world.materials[size_t(material)].GetPtr();
+		for(size_t i = 0; i < materials.size(); i++) {
+			if(materials[i].GetPtr() == wanted) {
+				return JPH::uint32(i);
+			}
+		}
+		materials.push_back(wanted);
+		return JPH::uint32(materials.size() - 1);
+	}
+
+	void addTriangle(JPH::uint32 a, JPH::uint32 b, JPH::uint32 c, JPH::uint32 material) {
+		triangles.push_back(JPH::IndexedTriangle(a, b, c, material));
+		triangles.push_back(JPH::IndexedTriangle(a, c, b, material));
+	}
+
+	//! A static body of the mesh, an invalid body if it is empty or broken
+	JPH::BodyID createBody(World & world, JPH::uint64 userData) {
+
+		if(triangles.empty()) {
+			return JPH::BodyID();
+		}
+
+		JPH::MeshShapeSettings settings(std::move(vertices), std::move(triangles), std::move(materials));
+		JPH::ShapeSettings::ShapeResult shape = settings.Create();
+		if(shape.HasError()) {
+			LogWarning << "Physics: static mesh: " << shape.GetError().c_str();
+			return JPH::BodyID();
+		}
+
+		JPH::BodyCreationSettings body(shape.Get(), JPH::RVec3::sZero(), JPH::Quat::sIdentity(),
+		                               JPH::EMotionType::Static, Layers::Static);
+		body.mFriction = 0.8f;
+		body.mUserData = userData;
+
+		return world.system.GetBodyInterface().CreateAndAddBody(body, JPH::EActivation::DontActivate);
+	}
+
+};
 
 //! A static mesh body from the collidable level polygons of one chunk, an invalid body if there are none
 JPH::BodyID buildLevelChunk(World & world, short chunkX, short chunkZ) {
 
-	JPH::VertexList vertices;
-	JPH::IndexedTriangleList triangles;
-
-	auto addVertex = [&](const Vec3f & position) {
-		Vec3f p = toPhysics(position);
-		vertices.push_back(JPH::Float3(p.x, p.y, p.z));
-		return JPH::uint32(vertices.size() - 1);
-	};
-
-	// Jolt collides with the front side of triangles only and the winding of the level is not consistent: add both
-	auto addTriangle = [&](JPH::uint32 a, JPH::uint32 b, JPH::uint32 c) {
-		triangles.push_back(JPH::IndexedTriangle(a, b, c));
-		triangles.push_back(JPH::IndexedTriangle(a, c, b));
-	};
+	MeshBuilder mesh;
 
 	Vec2s begin(chunkX * ChunkTiles, chunkZ * ChunkTiles);
 	Vec2s end(std::min<short>(begin.x + ChunkTiles, TileData::m_size.x),
@@ -215,33 +355,67 @@ JPH::BodyID buildLevelChunk(World & world, short chunkX, short chunkZ) {
 			if(polygon.type & (POLY_WATER | POLY_TRANS | POLY_NOCOL)) {
 				continue;
 			}
-			JPH::uint32 v0 = addVertex(polygon.v[0].p);
-			JPH::uint32 v1 = addVertex(polygon.v[1].p);
-			JPH::uint32 v2 = addVertex(polygon.v[2].p);
-			addTriangle(v0, v1, v2);
+			JPH::uint32 material = mesh.materialIndex(world, polygonMaterial(polygon));
+			JPH::uint32 v0 = mesh.addVertex(polygon.v[0].p);
+			JPH::uint32 v1 = mesh.addVertex(polygon.v[1].p);
+			JPH::uint32 v2 = mesh.addVertex(polygon.v[2].p);
+			mesh.addTriangle(v0, v1, v2, material);
 			if(polygon.type & POLY_QUAD) {
-				JPH::uint32 v3 = addVertex(polygon.v[3].p);
-				addTriangle(v1, v3, v2);
+				JPH::uint32 v3 = mesh.addVertex(polygon.v[3].p);
+				mesh.addTriangle(v1, v3, v2, material);
 			}
 		}
 	}
 
-	if(triangles.empty()) {
-		return JPH::BodyID();
+	return mesh.createBody(world, bodyUserData(BodyKind::Level, EntityHandle()));
+}
+
+//! The game rotation of an entity model, as items and fixed entities are drawn
+glm::quat modelRotation(const Anglef & angle) {
+	Anglef rotation = angle;
+	rotation.setYaw(MAKEANGLE(270.f - rotation.getYaw()));
+	return toQuaternion(rotation);
+}
+
+//! A static mesh body of a fixed entity in its current place
+JPH::BodyID buildEntityCollision(World & world, const Entity & entity) {
+
+	const EERIE_3DOBJ & object = *entity.obj;
+	glm::quat rotation = modelRotation(entity.angle);
+
+	MeshBuilder mesh;
+	JPH::uint32 material = mesh.materialIndex(world, entity.material);
+
+	std::vector<JPH::uint32> vertices;
+	vertices.reserve(object.vertexlist.size());
+	for(const EERIE_VERTEX & vertex : object.vertexlist) {
+		vertices.push_back(mesh.addVertex(entity.pos + rotation * (vertex.v * entity.scale)));
 	}
 
-	JPH::MeshShapeSettings settings(std::move(vertices), std::move(triangles));
-	JPH::ShapeSettings::ShapeResult shape = settings.Create();
-	if(shape.HasError()) {
-		LogWarning << "Physics: level chunk " << chunkX << ' ' << chunkZ << ": " << shape.GetError().c_str();
-		return JPH::BodyID();
+	for(const EERIE_FACE & face : object.facelist) {
+		if(face.facetype & POLY_HIDE) {
+			continue;
+		}
+		mesh.addTriangle(vertices[size_t(face.vid[0])], vertices[size_t(face.vid[1])], vertices[size_t(face.vid[2])],
+		                 material);
 	}
 
-	JPH::BodyCreationSettings body(shape.Get(), JPH::RVec3::sZero(), JPH::Quat::sIdentity(),
-	                               JPH::EMotionType::Static, Layers::Static);
-	body.mFriction = 0.8f;
+	return mesh.createBody(world, bodyUserData(BodyKind::StaticEntity, entity.index()));
+}
 
-	return world.system.GetBodyInterface().CreateAndAddBody(body, JPH::EActivation::DontActivate);
+//! Fixed entities that block bodies: still, solid, with a model
+bool isSolidFixedEntity(const Entity & entity) {
+	return (entity.ioflags & IO_FIX) && !(entity.ioflags & (IO_CAMERA | IO_MARKER | IO_NO_COLLISIONS))
+	       && entity.show == SHOW_FLAG_IN_SCENE && entity.obj && !entity.obj->facelist.empty()
+	       && !entity.usepath && !entity.animlayer[0].cur_anim;
+}
+
+void removeBody(World & world, JPH::BodyID body) {
+	if(!body.IsInvalid()) {
+		JPH::BodyInterface & bodies = world.system.GetBodyInterface();
+		bodies.RemoveBody(body);
+		bodies.DestroyBody(body);
+	}
 }
 
 } } // namespace detail::(anonymous)
@@ -249,6 +423,17 @@ JPH::BodyID buildLevelChunk(World & world, short chunkX, short chunkZ) {
 JPH::PhysicsSystem & detail::system() {
 	arx_assert(g_world);
 	return g_world->system;
+}
+
+std::vector<detail::ContactEvent> detail::takeContactEvents() {
+
+	std::vector<ContactEvent> events;
+	if(g_world) {
+		std::scoped_lock lock(g_world->contacts.mutex);
+		events.swap(g_world->contacts.events);
+	}
+
+	return events;
 }
 
 void detail::ensureLevelCollision(const Vec3f & position, float radius) {
@@ -275,20 +460,65 @@ void detail::ensureLevelCollision(const Vec3f & position, float radius) {
 
 }
 
+void detail::ensureEntityCollision(const Vec3f & position, float radius) {
+
+	if(!g_world) {
+		return;
+	}
+
+	World & world = *g_world;
+
+	// Forget the entities that went away, moved or turned (rebuilt below if still near)
+	for(auto it = world.entityBodies.begin(); it != world.entityBodies.end();) {
+		const EntityCollision & collision = it->second;
+		const Entity * entity = it->first;
+		if(entities.get(collision.handle) != entity || !isSolidFixedEntity(*entity)
+		   || entity->pos != collision.position || entity->angle != collision.angle
+		   || entity->scale != collision.scale) {
+			removeBody(world, collision.body);
+			it = world.entityBodies.erase(it);
+		} else {
+			++it;
+		}
+	}
+
+	for(Entity & entity : entities(IO_FIX)) {
+		if(!isSolidFixedEntity(entity) || world.entityBodies.find(&entity) != world.entityBodies.end()) {
+			continue;
+		}
+		// The origin of large entities can be far from their parts
+		float extent = glm::distance(entity.bbox3D.min, entity.bbox3D.max);
+		if(!closerThan(entity.pos, position, radius + std::max(extent, 200.f))) {
+			continue;
+		}
+		EntityCollision collision;
+		collision.handle = entity.index();
+		collision.body = buildEntityCollision(world, entity);
+		collision.position = entity.pos;
+		collision.angle = entity.angle;
+		collision.scale = entity.scale;
+		world.entityBodies[&entity] = collision;
+	}
+
+}
+
 void detail::clearLevelCollision() {
 
 	if(!g_world) {
 		return;
 	}
 
-	JPH::BodyInterface & bodies = g_world->system.GetBodyInterface();
 	for(const auto & chunk : g_world->levelChunks) {
-		if(!chunk.second.IsInvalid()) {
-			bodies.RemoveBody(chunk.second);
-			bodies.DestroyBody(chunk.second);
-		}
+		removeBody(*g_world, chunk.second);
 	}
 	g_world->levelChunks.clear();
+
+	for(const auto & entity : g_world->entityBodies) {
+		removeBody(*g_world, entity.second.body);
+	}
+	g_world->entityBodies.clear();
+
+	(void)takeContactEvents();
 
 }
 
@@ -314,6 +544,12 @@ bool initPhysicsWorld() {
 
 	auto world = std::make_unique<detail::World>();
 
+	for(size_t i = 0; i < world->materials.size(); i++) {
+		world->materials[i] = new detail::GameMaterial;
+		world->materials[i]->material = Material(i);
+	}
+	world->contacts.materials = &world->materials;
+
 	world->tempAllocator = std::make_unique<JPH::TempAllocatorImpl>(8 * 1024 * 1024);
 
 	// A few workers: the game thread does most of the work, the rest of the CPU is for rendering and audio
@@ -323,6 +559,7 @@ bool initPhysicsWorld() {
 
 	world->system.Init(detail::MaxBodies, 0, detail::MaxBodyPairs, detail::MaxContactConstraints,
 	                   world->broadPhaseLayers, world->objectVsBroadPhase, world->objectPairs);
+	world->system.SetContactListener(&world->contacts);
 
 	// The game Y axis points down
 	world->system.SetGravity(JPH::Vec3(0.f, 9.81f, 0.f));
@@ -368,6 +605,7 @@ void clearPhysicsLevel() {
 		return;
 	}
 
+	clearItemBodies();
 	clearRagdolls();
 	detail::clearLevelCollision();
 	detail::g_world->accumulator = 0.f;
@@ -405,6 +643,7 @@ void updatePhysicsWorld(GameDuration frameDuration) {
 	}
 
 	updateRagdolls();
+	updateItemBodies();
 }
 
 } // namespace physics

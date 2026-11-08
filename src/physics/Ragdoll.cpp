@@ -390,8 +390,10 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 	settings->DisableParentChildCollisions(matrices.data(), 0.02f);
 
 	ensureLevelCollision(entity.pos, LevelRadius);
+	ensureEntityCollision(entity.pos, LevelRadius);
 
-	JPH::Ragdoll * ragdoll = settings->CreateRagdoll(g_nextGroup++, JPH::uint64(size_t(entity.index())), &system());
+	JPH::Ragdoll * ragdoll = settings->CreateRagdoll(g_nextGroup++, bodyUserData(BodyKind::Ragdoll, entity.index()),
+	                                                  &system());
 	if(!ragdoll) {
 		LogWarning << "Physics: no room for the ragdoll of " << entity.idString();
 		return false;
@@ -500,6 +502,7 @@ void updateRagdolls() {
 		instance.entity->requestRoomUpdate = true;
 
 		ensureLevelCollision(root, LevelRadius);
+		ensureEntityCollision(root, LevelRadius);
 
 		if(!instance.ragdoll->IsActive() || g_gameTime.now() - instance.start > MaxSimulationTime) {
 			stopSimulation(instance);

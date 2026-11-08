@@ -328,6 +328,8 @@ public:
 		bool forceToggle; // should be in input?
 
 		bool ragdolls; //!< Dead NPCs fall as physics ragdolls (needs ARX_HAVE_JOLT)
+		
+		bool joltItemPhysics; //!< Thrown and dropped items are Jolt rigid bodies, else the standard physics boxes
 
 		MigrationStatus migration;
 		
