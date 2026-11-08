@@ -34,10 +34,12 @@
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 
+#include "animation/Animation.h"
 #include "core/Config.h"
 #include "core/GameTime.h"
 #include "game/Entity.h"
 #include "game/EntityManager.h"
+#include "game/NPC.h"
 #include "graphics/GraphicsTypes.h"
 #include "graphics/Math.h"
 #include "graphics/data/Mesh.h"
@@ -46,6 +48,7 @@
 #include "math/Vector.h"
 #include "physics/Physics.h"
 #include "scene/GameSound.h"
+#include "scene/Interactive.h"
 #include "scene/Tiles.h"
 
 namespace physics {
@@ -61,10 +64,15 @@ struct ItemBody {
 	JPH::BodyID body;
 	GameInstant start;
 	Vec3f lastValidPosition = Vec3f(0.f);
+	float mass = 0.f; // kg
+	bool staggered = false; //!< Already staggered an NPC (once per flight)
 
 };
 
 std::vector<ItemBody> g_items;
+
+//! When each NPC was last staggered by an item
+std::vector<std::pair<EntityHandle, GameInstant>> g_staggered;
 
 /*!
  * The standard physics runs 0.11 time units per 0.18 / 0.0055 ms, faster with the rubber of the item (see
@@ -85,6 +93,18 @@ constexpr GameDuration MaxFlightTime = 20s;
 constexpr float DensityFactor = 0.4f;
 constexpr float MinMass = 0.05f; // kg
 constexpr float MaxMass = 20.f;
+
+/*!
+ * Items at least this heavy stagger the NPC they hit at least this fast (a real throw, not a toss or a drop)
+ *
+ * The mass comes from the volume of the model: the furniture (stools, benches, chairs) reaches the maximum, the
+ * largest other items (a leek, a book, a tower shield) stay below 10 kg.
+ */
+constexpr float StaggerMass = 15.f; // kg
+constexpr float StaggerSpeed = 4.f; // m/s
+
+//! An NPC is staggered at most once in this time
+constexpr GameDuration StaggerCooldown = 1500ms;
 
 [[nodiscard]] ItemBody * findItem(const Entity & entity) {
 	for(ItemBody & item : g_items) {
@@ -196,6 +216,7 @@ bool createItemBody(Entity & entity) {
 	item.body = body;
 	item.start = g_gameTime.now();
 	item.lastValidPosition = entity.pos;
+	item.mass = settings.mMassPropertiesOverride.mMass;
 	g_items.push_back(item);
 
 	return true;
@@ -243,8 +264,49 @@ void placeParticles(Entity & entity) {
 	}
 }
 
-//! Collision sounds of the items, like the standard physics: at most one every 100 ms per item
-void playCollisionSounds() {
+/*!
+ * A heavy item hit an NPC: it plays its hit animation, during which it stands still (see ARX_NPC_Manage_Anims), as
+ * when a script plays it ("forceanim hit")
+ */
+void staggerNpc(Entity & npc) {
+	
+	if(!(npc.ioflags & IO_NPC) || &npc == entities.player() || IsDeadNPC(npc)) {
+		return;
+	}
+	
+	GameInstant now = g_gameTime.now();
+	for(const auto & staggered : g_staggered) {
+		if(staggered.first == npc.index() && now - staggered.second < StaggerCooldown) {
+			return;
+		}
+	}
+	
+	ANIM_HANDLE * hit = npc.anims[ANIM_HIT1] ? npc.anims[ANIM_HIT1] : npc.anims[ANIM_HIT_SHORT];
+	AnimLayer & layer0 = npc.animlayer[0];
+	if(!hit || (layer0.cur_anim && layer0.cur_anim == npc.anims[ANIM_DIE])) {
+		return;
+	}
+	
+	if(layer0.cur_anim && layer0.cur_anim != npc.anims[ANIM_HIT1]) {
+		AcquireLastAnim(&npc);
+	}
+	FinishAnim(&npc, layer0.cur_anim);
+	npc.lastmove = Vec3f(0.f);
+	ANIM_Set(layer0, hit);
+	layer0.flags |= EA_FORCEPLAY;
+	CheckSetAnimOutOfTreatZone(&npc, layer0);
+	
+	g_staggered.erase(std::remove_if(g_staggered.begin(), g_staggered.end(), [&](const auto & staggered) {
+		return staggered.first == npc.index() || now - staggered.second >= StaggerCooldown;
+	}), g_staggered.end());
+	g_staggered.emplace_back(npc.index(), now);
+}
+
+/*!
+ * What the items hit: collision sounds like the standard physics (at most one every 100 ms per item), heavy items
+ * thrown hard stagger the NPC they hit
+ */
+void handleContacts() {
 
 	std::vector<ContactEvent> events = takeContactEvents();
 
@@ -255,11 +317,21 @@ void playCollisionSounds() {
 				continue;
 			}
 			Entity * entity = entities.get(bodyEntity(event.userData[side]));
-			if(!entity || !findItem(*entity)) {
+			ItemBody * item = entity ? findItem(*entity) : nullptr;
+			if(!item) {
 				continue;
 			}
 
 			JPH::uint64 other = event.userData[1 - side];
+
+			if(bodyKind(other) == BodyKind::Npc && !item->staggered && item->mass >= StaggerMass
+			   && event.speed >= StaggerSpeed) {
+				if(Entity * npc = entities.get(bodyEntity(other))) {
+					staggerNpc(*npc);
+					item->staggered = true;
+				}
+			}
+
 			Material otherMaterial = event.material[1 - side];
 			switch(bodyKind(other)) {
 				case BodyKind::Ragdoll:
@@ -314,7 +386,7 @@ void updateItemBodies() {
 		return;
 	}
 
-	playCollisionSounds();
+	handleContacts();
 
 	JPH::BodyInterface & bodies = system().GetBodyInterface();
 
@@ -383,6 +455,7 @@ void clearItemBodies() {
 		removeItemBody(item);
 	}
 	g_items.clear();
+	g_staggered.clear();
 
 }
 
