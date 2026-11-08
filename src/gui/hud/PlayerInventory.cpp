@@ -358,6 +358,19 @@ void PlayerInventoryHud::draw() {
 	
 }
 
+bool PlayerInventoryHud::isOnBagArrow(Vec2f pos) const {
+
+	if(!(player.Interface & INTER_INVENTORY) || !entities.player() || !entities.player()->inventory) {
+		return false;
+	}
+
+	// Like in draw()
+	Rectf up = Rectf(m_arrowsAnchor, 32.f * m_scale, 32.f * m_scale);
+	Rectf down = Rectf(m_arrowsAnchor + Vec2f(0.f, 32.f + 5.f) * m_scale, 32.f * m_scale, 32.f * m_scale);
+	return (m_currentBag > 0 && up.contains(pos))
+	       || (size_t(m_currentBag) < entities.player()->inventory->bags() - 1 && down.contains(pos));
+}
+
 void PlayerInventoryHud::nextBag() {
 	
 	size_t bags = entities.player()->inventory->bags();

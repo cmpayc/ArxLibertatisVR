@@ -64,6 +64,12 @@ struct VRHudAreas {
 //! \return the gold purse above the open inventory while there is gold (tapped to select gold to give), else empty
 [[nodiscard]] Rect getVRPurseArea();
 
+/*!
+ * \return true if an item held in the hand can be dropped at this interface position: the open player inventory, an
+ *         open container or shop, or the book (equipment)
+ */
+[[nodiscard]] bool isVRItemDropArea(Vec2s pos);
+
 //! \return the icon of the purse, shown at the end of the pointer while gold is selected to give
 [[nodiscard]] TextureContainer * getVRGoldIcon();
 

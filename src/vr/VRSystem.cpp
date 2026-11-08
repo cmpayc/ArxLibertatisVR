@@ -72,6 +72,7 @@
 #include "gui/Dragging.h"
 #include "gui/Interface.h"
 #include "gui/Text.h"
+#include "gui/hud/PlayerInventory.h"
 #include "input/Input.h"
 #include "input/Mouse.h"
 #include "io/log/Logger.h"
@@ -550,6 +551,7 @@ VRSystem::VRSystem()
 	, m_uiPose{ { 0.f, 0.f, 0.f, 1.f }, { 0.f, 0.f, 0.f } }
 	, m_uiExtent{ 1.f, 1.f }
 	, m_pointerOnUI(false)
+	, m_pointerOnDropArea(false)
 	, m_lastFrameStereo(false)
 	, m_imageRectFromTop(false)
 	, m_triggerHoldTime(0.f)
@@ -1679,8 +1681,8 @@ void VRSystem::updateGamePanels() {
 
 	/*
 	 * In-game the HUD is attached to the wrists and only the open interface (book, notes, containers) is shown
-	 * in front, see VRHud. While holding an object the panel in front is hidden, so that the object does not
-	 * switch to inventory drag and drop.
+	 * in front, see VRHud. It stays while holding an object: pointing at its slots drops the object there, e.g. to
+	 * sell it to a shop (user request; it was hidden, which looked like the shop closing).
 	 */
 	VRHudAreas areas = getVRHudAreas();
 	m_otherInventoryArea = areas.otherInventory;
@@ -1704,7 +1706,7 @@ void VRSystem::updateGamePanels() {
 	if(m_bookOpen) {
 		return; // Otherwise only the book while it is open (user request)
 	}
-	if(!areas.screen.empty() && !isVRGrabbing()) {
+	if(!areas.screen.empty()) {
 		updateUIPlacement(true);
 		// Only an open container in the game: twice as big, its items were too small to pick (user request)
 		const float ContainerScale = 2.f;
@@ -2599,6 +2601,14 @@ void VRSystem::drawPanelsToWindow(const Vec2i & windowSize) {
 
 }
 
+void VRSystem::takeGripAsClick() {
+	// Already pressed: no new button press (a click on the slot), only the release drops the object
+	m_gripIsClick = true;
+	m_clickWasPressed = true;
+	m_clickOnTarget = false; // The cursor follows the hand at once
+	m_clickUseOnTap = false;
+}
+
 void VRSystem::updatePointer() {
 
 	if(!GInput) {
@@ -2618,8 +2628,12 @@ void VRSystem::updatePointer() {
 	 */
 	bool inGame = m_lastFrameStereo;
 	clearVRPointerBeam();
-	// While holding an object, panels are ignored so that the object does not switch to inventory drag and drop
-	bool panelsActive = !inGame || !isVRGrabbing();
+	/*
+	 * While holding an object only the inventory slots and the book are pointed at (see below): there the object
+	 * switches to the game's drag and drop, to put it into a slot or sell it (user request), and elsewhere it stays in
+	 * the hand
+	 */
+	bool holding = inGame && isVRGrabbing();
 
 	// Intersect the pointing hand's aim ray with the panels shown in the last frame, the nearest hit wins
 	bool onUI = false;
@@ -2629,7 +2643,7 @@ void VRSystem::updatePointer() {
 	float nearest = std::numeric_limits<float>::max();
 	for(const UIPanel & panel : m_visiblePanels) {
 
-		if(!panelsActive || !hand.aim.valid) {
+		if(!hand.aim.valid) {
 			break;
 		}
 		if(!panel.interactive) {
@@ -2663,6 +2677,11 @@ void VRSystem::updatePointer() {
 		mouse = Vec2s(s16(float(panel.area.left) + u * float(panel.area.width() - 1)),
 		              s16(float(panel.area.top) + v * float(panel.area.height() - 1)));
 
+	}
+	m_pointerOnDropArea = onUI && inGame && isVRItemDropArea(mouse);
+	if(holding && !m_pointerOnDropArea) {
+		onUI = false;
+		noBeam = false;
 	}
 	// No beam to the panels at the wrists, the book and other inventories (user request), the cursor is enough
 	if(onUI && m_otherInventoryArea.contains(Vec2i(mouse))) {
@@ -2700,7 +2719,9 @@ void VRSystem::updatePointer() {
 		// While an item is selected to combine, the trigger clicks everywhere: on the target, or elsewhere to cancel
 		m_clickByTrigger = onUI || ((COMBINE || COMBINEGOLD || spellTargetValid) && onWorld && !isVRGrabbing());
 		// A tap uses the item under it, unless an item is on the cursor: then it is a click that drops it there
-		m_clickUseOnTap = onUI && useOnTap && !COMBINE && !COMBINEGOLD && !g_draggedEntity;
+		// The arrows switching bags are clicked by the trigger too, like by the grip (user request)
+		m_clickUseOnTap = onUI && useOnTap && !COMBINE && !COMBINEGOLD && !g_draggedEntity
+		                  && !g_playerInventoryHud.isOnBagArrow(Vec2f(mouse));
 		if(m_clickUseOnTap && m_useTapDelay >= 0.f) {
 			m_secondTap = true; // A double tap: select instead of using
 			m_useTapDelay = -1.f;

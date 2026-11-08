@@ -83,6 +83,21 @@ Rect getVRPurseArea() {
 	return toPixels(g_hudRoot.purseArea());
 }
 
+bool isVRItemDropArea(Vec2s pos) {
+
+	if(ARXmenu.mode() != Mode_InGame) {
+		return false;
+	}
+
+	if(g_secondaryInventoryHud.containsPos(pos)) {
+		return true;
+	}
+	if((player.Interface & (INTER_INVENTORY | INTER_INVENTORYALL)) && g_playerInventoryHud.containsPos(pos)) {
+		return true;
+	}
+	return (player.Interface & INTER_PLAYERBOOK) && g_playerBook.getArea().contains(Vec2f(pos));
+}
+
 TextureContainer * getVRGoldIcon() {
 	return g_hudRoot.purseTexture();
 }

@@ -203,7 +203,16 @@ public:
 	
 	//! \return true if the laser pointer currently points at the virtual screen
 	[[nodiscard]] bool isPointingAtUI() const { return m_pointerOnUI; }
-	
+
+	//! \return true if the laser pointer points at an inventory slot or the book, where a held item can be dropped
+	[[nodiscard]] bool isPointingAtItemDropArea() const { return m_pointerOnDropArea; }
+
+	/*!
+	 * The grip of the pointing hand, held on an object grabbed directly, becomes the held left button: the object
+	 * switched to the game's drag over an inventory (see VRGrab), releasing the grip drops it there
+	 */
+	void takeGripAsClick();
+
 	//! \return true while a trigger tap in the inventory uses the item (the game's use action, like a right click)
 	[[nodiscard]] bool isUseTapPressed() const { return m_useTapFrames > 2; }
 
@@ -370,6 +379,7 @@ private:
 	// Controllers and the laser pointer (dominant hand) emulating the mouse on the virtual screen
 	VRInput m_input;
 	bool m_pointerOnUI;
+	bool m_pointerOnDropArea; //!< On an inventory slot or the book (see isPointingAtItemDropArea)
 	Rect m_otherInventoryArea; //!< Container or loot inventory in the last frame: pointed at without a beam
 
 	//! The canvas of a rune stroke with the improved rune drawing (tracking space), see getImprovedRunePoint

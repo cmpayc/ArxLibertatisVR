@@ -77,7 +77,10 @@ public:
 	void nextBag();
 	void previousBag();
 	void setCurrentBag(short bag);
-	
+
+	//! \return true if the position is on an arrow switching to the previous or next bag (shown with one bag)
+	[[nodiscard]] bool isOnBagArrow(Vec2f pos) const;
+
 	bool containsPos(const Vec2s & pos);
 	Entity * getObj(const Vec2s & pos);
 	

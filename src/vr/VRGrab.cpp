@@ -35,7 +35,9 @@
 #include "game/Player.h"
 #include "graphics/GraphicsTypes.h"
 #include "graphics/Math.h"
+#include "graphics/data/TextureContainer.h"
 #include "gui/Dragging.h"
+#include "gui/Hud.h"
 #include "gui/Interface.h"
 #include "gui/Menu.h"
 #include "input/Input.h"
@@ -206,6 +208,11 @@ void releaseEntity(GrabHand & hand, Entity & entity, const Vec3f & velocity, boo
 	}
 
 	hand.resetGrab();
+}
+
+//! Show the icon of the dragged entity centered on the cursor (where the game looks for the inventory slot)
+void centerDraggedIcon(const Entity & entity) {
+	g_draggedIconOffset = entity.m_icon ? Vec2f(entity.m_icon->m_size) * (-0.5f * g_hudRoot.getScale()) : Vec2f(0.f);
 }
 
 //! \return true if an entity can be put into the player inventory
@@ -530,11 +537,29 @@ bool updateVRDraggedEntity(Entity & entity) {
 	/*
 	 * Items dragged out of an inventory or the equipment use the normal drag and drop while pointing at an interface.
 	 * Leaving it they go into the hand: also an unequipped weapon, which is in the scene but still at the place where
-	 * it was picked up.
+	 * it was picked up. Pointing at an inventory slot or the book again they are dragged there, to put them into a slot
+	 * or sell them (user request).
 	 */
 	static EntityHandle s_draggedFromInterface;
 	static unsigned long s_draggedFromInterfaceFrame = 0;
+	// A new drag: the icon centered on the cursor (see below)
+	static EntityHandle s_draggedEntity;
+	static unsigned long s_draggedEntityFrame = 0;
+	if(s_draggedEntity != entity.index() || s_draggedEntityFrame + 2 < g_frame) {
+		centerDraggedIcon(entity);
+	}
+	s_draggedEntity = entity.index();
+	s_draggedEntityFrame = g_frame;
 	bool newGrab = (hand.entity != entity.index() || hand.state == GrabNone || hand.lastFrame + 2 < g_frame);
+	if(!newGrab && !hand.direct && g_vr->isPointingAtItemDropArea()) {
+		hand.resetGrab(); // Back to the cursor
+		/*
+		 * Centered on the cursor: the slot is found at the icon, and the offset from where it was taken (e.g. out of a
+		 * shop, after the pointer moved to start the drag) put it outside the inventory, so it could not be dropped
+		 */
+		centerDraggedIcon(entity);
+		newGrab = true;
+	}
 	if(newGrab && g_vr->isPointingAtUI()) {
 		s_draggedFromInterface = entity.index();
 		s_draggedFromInterfaceFrame = g_frame;
@@ -642,6 +667,17 @@ void updateDirectGrab(VRHand handId) {
 			// The grip was pressed just before the trigger and already grabbed the touched item
 			hand.stackTaken = true;
 			storeStack(handId, *entity);
+		} else if(handId == grabMainHand() && hand.state == GrabHeld && input.isPressed(VRButtonGrip)
+		          && canStore(*entity) && !g_draggedEntity && g_vr->isPointingAtItemDropArea()) {
+			/*
+			 * Pointing at an inventory slot or the book: the game's drag and drop with the grip as its held button,
+			 * releasing it puts the item there (user request). Leaving the slots puts it back into the hand (see
+			 * updateVRDraggedEntity).
+			 */
+			hand.resetGrab();
+			setDraggedEntity(entity);
+			centerDraggedIcon(*entity);
+			g_vr->takeGripAsClick();
 		} else {
 			updateGrab(handId, *entity, !input.isPressed(VRButtonGrip), input.wasPressed(VRButtonTrigger), false);
 		}
