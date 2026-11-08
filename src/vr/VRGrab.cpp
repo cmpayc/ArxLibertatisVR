@@ -203,12 +203,45 @@ Vec3f getModelCenter(const Entity & entity) {
 	return (bbox.min + bbox.max) * 0.5f;
 }
 
+//! Where a ray hits a triangle, from both sides (Moeller-Trumbore), false if it misses
+bool intersectRayTriangle(const Vec3f & origin, const Vec3f & direction, const Vec3f & a, const Vec3f & b,
+                          const Vec3f & c, float & distance) {
+	Vec3f ab = b - a;
+	Vec3f ac = c - a;
+	Vec3f p = glm::cross(direction, ac);
+	float determinant = glm::dot(ab, p);
+	if(glm::abs(determinant) < 1e-8f) {
+		return false;
+	}
+	float inverse = 1.f / determinant;
+	Vec3f t = origin - a;
+	float u = glm::dot(t, p) * inverse;
+	if(u < 0.f || u > 1.f) {
+		return false;
+	}
+	Vec3f q = glm::cross(t, ab);
+	float v = glm::dot(direction, q) * inverse;
+	if(v < 0.f || u + v > 1.f) {
+		return false;
+	}
+	distance = glm::dot(ac, q) * inverse;
+	return true;
+}
+
 /*!
- * Where a hand grasps an object: the point of its surface closest to the hand (not its center), in model space
+ * Where a hand holds an object, in model space: next to the point of its surface closest to the hand (not at its
+ * center), so that the hand does not go into the object
+ *
+ * A thin part (a handle, a blade, the neck of a bottle) is held through its middle in the fist. A thick part (a stone,
+ * the seat of a stool) is held with the palm on its surface: the hand stays outside, the object is moved away from
+ * the center of the hand along the surface normal.
  *
  * Without faces: the center of its bounding box.
  */
 Vec3f getGraspPoint(const Entity & entity, const Vec3f & handPosition) {
+
+	const float FistWidth = 6.f; // cm: parts up to this thick are held in the fist
+	const float PalmClearance = 3.5f; // cm from the center of the hand to the palm surface
 
 	const EERIE_3DOBJ & object = *entity.obj;
 	Vec3f center = getModelCenter(entity);
@@ -221,21 +254,54 @@ Vec3f getGraspPoint(const Entity & entity, const Vec3f & handPosition) {
 	Vec3f hand = glm::inverse(getEntityRotation(entity)) * (handPosition - entity.pos) / entity.scale;
 
 	Vec3f nearest = center;
+	Vec3f normal(0.f);
 	float nearestDistance = std::numeric_limits<float>::max();
 	for(const EERIE_FACE & face : object.facelist) {
 		if(face.facetype & POLY_HIDE) {
 			continue;
 		}
-		Vec3f point = closestPointOnTriangle(hand, object.vertexlist[face.vid[0]].v, object.vertexlist[face.vid[1]].v,
-		                                     object.vertexlist[face.vid[2]].v);
+		const Vec3f & a = object.vertexlist[face.vid[0]].v;
+		const Vec3f & b = object.vertexlist[face.vid[1]].v;
+		const Vec3f & c = object.vertexlist[face.vid[2]].v;
+		Vec3f point = closestPointOnTriangle(hand, a, b, c);
 		float distance = arx::distance2(point, hand);
 		if(distance < nearestDistance) {
 			nearestDistance = distance;
 			nearest = point;
+			normal = glm::cross(b - a, c - a);
 		}
 	}
 
-	return nearest;
+	if(glm::length(normal) < 1e-6f) {
+		return nearest;
+	}
+	normal = glm::normalize(normal);
+	// Pointing out of the object: away from its center (the winding of the models is not reliable)
+	if(glm::dot(normal, nearest - center) < 0.f) {
+		normal = -normal;
+	}
+
+	// How thick the object is there: to the first surface behind the grasp point
+	const float start = 0.05f; // Not the triangle of the grasp point itself
+	float thickness = std::numeric_limits<float>::max();
+	for(const EERIE_FACE & face : object.facelist) {
+		if(face.facetype & POLY_HIDE) {
+			continue;
+		}
+		float distance;
+		if(intersectRayTriangle(nearest - normal * start, -normal, object.vertexlist[face.vid[0]].v,
+		                        object.vertexlist[face.vid[1]].v, object.vertexlist[face.vid[2]].v, distance)
+		   && distance > 0.f) {
+			thickness = std::min(thickness, distance + start);
+		}
+	}
+	thickness *= entity.scale;
+
+	if(thickness <= FistWidth) {
+		return nearest - normal * (thickness * 0.5f / entity.scale);
+	}
+
+	return nearest + normal * (PalmClearance / entity.scale);
 }
 
 //! The grasp point of the hand relative to the position of the entity, in world space

@@ -104,6 +104,10 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 #include "util/Range.h"
 
+#if ARX_HAVE_OPENXR
+#include "vr/VRControls.h"
+#endif
+
 
 extern bool EXTERNALVIEW; // *sigh*
 
@@ -1632,7 +1636,13 @@ void ARX_SCENE_Render() {
 	if(entities.player()->animlayer[0].cur_anim) {
 		float invisibility = std::min(0.9f, entities.player()->invisibility);
 		AnimatedEntityRender(entities.player(), invisibility);
-		if(!EXTERNALVIEW) {
+		bool playerOnTop = !EXTERNALVIEW;
+		#if ARX_HAVE_OPENXR
+		// Not in VR: the whole body is visible and would show through everything (held items, NPCs), the hands and
+		// weapons are stopped at walls instead (see VRBody)
+		playerOnTop = playerOnTop && !isVRActive();
+		#endif
+		if(playerOnTop) {
 			// In first person mode, always render the player over other objects
 			// in order to avoid clipping the player and weapon with walls.
 			PopAllTriangleListOpaque(render3D().depthTest(false), /*clear=*/false);

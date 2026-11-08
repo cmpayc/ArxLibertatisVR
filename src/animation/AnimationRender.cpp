@@ -49,6 +49,8 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include <algorithm>
 #include <utility>
 
+#include "Configure.h"
+
 #include "animation/Animation.h"
 #include "animation/MeshSmoothing.h"
 
@@ -100,6 +102,10 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "scene/Scene.h"
 #include "scene/Interactive.h"
 #include "scene/Tiles.h"
+
+#if ARX_HAVE_OPENXR
+#include "vr/VRControls.h"
+#endif
 
 // List of TO-TREAT vertex for MIPMESHING
 
@@ -253,7 +259,12 @@ float Cedric_GetInvisibility(Entity * io) {
 		}
 	}
 	
-	if(io == g_draggedEntity && g_dragStatus != EntityDragStatus_OnGround) {
+	// The dragged entity is drawn faded (it hangs under the cursor), except in VR: it is solid in the hand
+	bool fadeDragged = true;
+	#if ARX_HAVE_OPENXR
+	fadeDragged = !isVRActive();
+	#endif
+	if(io == g_draggedEntity && g_dragStatus != EntityDragStatus_OnGround && fadeDragged) {
 		invisibility = glm::clamp(invisibility + 0.5f, 0.1f, 1.f);
 	}
 	
