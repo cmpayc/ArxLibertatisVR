@@ -20,6 +20,10 @@
 #ifndef ARX_PHYSICS_ITEMPHYSICS_H
 #define ARX_PHYSICS_ITEMPHYSICS_H
 
+#include <glm/gtc/quaternion.hpp>
+
+#include "math/Types.h"
+
 class Entity;
 
 /*!
@@ -57,6 +61,21 @@ void clearItemBodies();
 
 //! The distance from the origin of an item to its farthest vertex (game units, scaled)
 [[nodiscard]] float getItemRadius(const Entity & item);
+
+/*!
+ * Move an item held in a VR hand from where it is towards where the hand wants it: it stops at walls, fixed entities
+ * (tables, doors) and NPCs, sliding along them, and a rotation that would turn it into them is not done. Items lying
+ * in its way are pushed away, flying items and ragdolls are pushed by its body. Once per game frame while held.
+ *
+ * \param position Where the hand wants the item (its origin), set to where it can be
+ * \param rotation The rotation of its model the hand wants, set to the one it can have
+ * \param seconds  The duration of the frame, for the velocity of the pushes
+ * \return true if it was stopped (the hands holding it stay with it)
+ */
+bool constrainHeldItem(Entity & item, Vec3f & position, glm::quat & rotation, float seconds);
+
+//! The item is no longer held (dropped or thrown: its own body replaces the one of the hand at once)
+void releaseHeldItem(const Entity & item);
 
 } // namespace physics
 

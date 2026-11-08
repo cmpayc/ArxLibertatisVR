@@ -34,6 +34,11 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
+#include <Jolt/Physics/Collision/CollideShape.h>
+#include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/ShapeCast.h>
 
 #include "animation/Animation.h"
 #include "core/Config.h"
@@ -89,6 +94,7 @@ struct ItemSize {
 	float scale = 0.f;
 	float mass = 0.f; // kg
 	float radius = 0.f; // game units
+	JPH::RefConst<JPH::Shape> shape; //!< Null if the model has none
 
 };
 
@@ -201,8 +207,9 @@ JPH::RefConst<JPH::Shape> createItemShape(const EERIE_3DOBJ & object, float scal
 	size.object = entity.obj;
 	size.scale = entity.scale;
 	if(entity.obj) {
-		if(JPH::RefConst<JPH::Shape> shape = createItemShape(*entity.obj, entity.scale)) {
-			size.mass = itemMass(*shape);
+		size.shape = createItemShape(*entity.obj, entity.scale);
+		if(size.shape) {
+			size.mass = itemMass(*size.shape);
 		}
 		for(const EERIE_VERTEX & vertex : entity.obj->vertexlist) {
 			size.radius = std::max(size.radius, glm::length(vertex.v) * entity.scale);
@@ -212,10 +219,63 @@ JPH::RefConst<JPH::Shape> createItemShape(const EERIE_3DOBJ & object, float scal
 	return g_itemSizes[&entity] = size;
 }
 
+//! A body of an item held in a VR hand (kinematic: moved by the hand) or lying near one (static, pushed when hit)
+struct ExtraBody {
+
+	EntityHandle handle;
+	JPH::BodyID body;
+	Vec3f position = Vec3f(0.f);
+	Anglef angle;
+	unsigned long frame = 0; //!< The last update that needed it
+
+};
+
+std::unordered_map<const Entity *, ExtraBody> g_heldBodies;
+std::unordered_map<const Entity *, ExtraBody> g_restingBodies;
+
+//! Counts the updates (see updateItemBodies), to remove the extra bodies no longer needed
+unsigned long g_updateCount = 0;
+
+//! Items lying this far (units) from a held item get a body
+constexpr float RestingRadius = 150.f;
+
+//! A held item farther than this (units) from the hand (behind a wall) follows it again
+constexpr float HeldReleaseDistance = 60.f;
+
+void removeBody(JPH::BodyID body) {
+	JPH::BodyInterface & bodies = system().GetBodyInterface();
+	bodies.RemoveBody(body);
+	bodies.DestroyBody(body);
+}
+
+void removeExtraBody(std::unordered_map<const Entity *, ExtraBody> & map, const Entity & entity) {
+	auto it = map.find(&entity);
+	if(it != map.end()) {
+		removeBody(it->second.body);
+		map.erase(it);
+	}
+}
+
+//! Remove the extra bodies that were not needed in the last updates or whose entity went away
+void removeOldExtraBodies(std::unordered_map<const Entity *, ExtraBody> & map) {
+	for(auto it = map.begin(); it != map.end();) {
+		if(entities.get(it->second.handle) != it->first || it->second.frame + 2 < g_updateCount) {
+			removeBody(it->second.body);
+			it = map.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
 //! Start the body of an item from the state of its physics box (just launched)
 bool createItemBody(Entity & entity) {
 
 	PHYSICS_BOX_DATA & pbox = *entity.obj->pbox;
+
+	// Its own body replaces the ones it had while held or lying near a held item
+	removeExtraBody(g_heldBodies, entity);
+	removeExtraBody(g_restingBodies, entity);
 
 	JPH::RefConst<JPH::Shape> shape = createItemShape(*entity.obj, entity.scale);
 	if(!shape) {
@@ -412,6 +472,161 @@ void handleContacts() {
 
 }
 
+//! What stops a held item: the level, fixed entities, NPCs and the items lying near it (those are pushed instead)
+class HeldItemFilter final : public JPH::BodyFilter {
+
+public:
+
+	JPH::BodyID ignored; //!< The body of the held item itself
+
+	bool ShouldCollideLocked(const JPH::Body & body) const override {
+		if(body.GetID() == ignored) {
+			return false;
+		}
+		BodyKind kind = bodyKind(body.GetUserData());
+		return kind == BodyKind::Level || kind == BodyKind::StaticEntity || kind == BodyKind::Npc
+		       || kind == BodyKind::RestingItem;
+	}
+
+};
+
+[[nodiscard]] JPH::RMat44 getJoltTransform(const Vec3f & position, const glm::quat & rotation) {
+	return JPH::RMat44::sRotationTranslation(toJolt(rotation).Normalized(), toJolt(position));
+}
+
+//! \return true if a shape placed there goes into what stops held items (more than a touch)
+bool isPenetrating(const JPH::Shape & shape, const Vec3f & position, const glm::quat & rotation,
+                   const HeldItemFilter & filter) {
+	const float Tolerance = 0.005f; // m
+	JPH::RMat44 transform = getJoltTransform(position, rotation)
+	                        * JPH::Mat44::sTranslation(shape.GetCenterOfMass());
+	JPH::CollideShapeSettings settings;
+	JPH::AllHitCollisionCollector<JPH::CollideShapeCollector> collector;
+	system().GetNarrowPhaseQuery().CollideShape(&shape, JPH::Vec3::sReplicate(1.f), transform, settings,
+	                                            JPH::RVec3::sZero(), collector, { }, { }, filter);
+	for(const JPH::CollideShapeResult & hit : collector.mHits) {
+		BodyKind kind = bodyKind(system().GetBodyInterface().GetUserData(hit.mBodyID2));
+		if(kind != BodyKind::RestingItem && hit.mPenetrationDepth > Tolerance) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/*!
+ * Push an item lying in the way of a held item: it flies off with this velocity (units per second), as a launched
+ * item (see createItemBody)
+ */
+void pushRestingItem(Entity & entity, const Vec3f & velocity) {
+
+	removeExtraBody(g_restingBodies, entity);
+	if(!entity.obj || !entity.obj->pbox) {
+		return;
+	}
+
+	EERIE_PHYSICS_BOX_Launch(entity.obj, entity.pos, entity.angle, Vec3f(0.f));
+	// The launch velocity in the units of the standard physics, converted back by createItemBody
+	Vec3f standard = velocity / (StandardTimeScale * std::max(entity.rubber, 0.01f));
+	for(PhysicsParticle & particle : entity.obj->pbox->vert) {
+		particle.velocity = standard;
+	}
+	entity.soundtime = 0;
+	entity.soundcount = 0;
+	entity.gameFlags &= ~GFLAG_NOCOMPUTATION;
+}
+
+/*!
+ * Sweep a held item: where it stops on the way from position by motion (the fraction of the motion), and the normal
+ * of what stops it (pointing back towards the item). The items lying on the way are pushed.
+ *
+ * \return false if nothing stops it
+ */
+bool castHeldItem(const JPH::Shape & shape, const Vec3f & position, const glm::quat & rotation, const Vec3f & motion,
+                  float seconds, const HeldItemFilter & filter, float & fraction, Vec3f & normal) {
+
+	JPH::RShapeCast cast = JPH::RShapeCast::sFromWorldTransform(&shape, JPH::Vec3::sReplicate(1.f),
+	                                                            getJoltTransform(position, rotation), toJolt(motion));
+	JPH::ShapeCastSettings settings;
+	settings.mUseShrunkenShapeAndConvexRadius = true;
+	settings.mReturnDeepestPoint = true;
+	JPH::AllHitCollisionCollector<JPH::CastShapeCollector> collector;
+	system().GetNarrowPhaseQuery().CastShape(cast, settings, JPH::RVec3::sZero(), collector, { }, { }, filter);
+
+	JPH::Vec3 direction = toJolt(motion).NormalizedOr(JPH::Vec3::sZero());
+	bool stopped = false;
+	fraction = 1.f;
+	for(const JPH::ShapeCastResult & hit : collector.mHits) {
+		// The axis points from the held item into what it hits: only when moving towards it (not out of it)
+		JPH::Vec3 axis = hit.mPenetrationAxis.NormalizedOr(JPH::Vec3::sZero());
+		if(axis.Dot(direction) <= 0.f) {
+			continue;
+		}
+		JPH::uint64 userData = system().GetBodyInterface().GetUserData(hit.mBodyID2);
+		if(bodyKind(userData) == BodyKind::RestingItem) {
+			if(Entity * item = entities.get(bodyEntity(userData))) {
+				// Pushed at least a little, more when hit faster
+				Vec3f push = motion / std::max(seconds, 0.001f);
+				float speed = glm::length(push);
+				if(speed < 50.f) {
+					push = (speed > 0.001f) ? push * (50.f / speed) : Vec3f(0.f, -50.f, 0.f);
+				}
+				pushRestingItem(*item, push);
+			}
+			continue;
+		}
+		if(hit.mFraction < fraction) {
+			fraction = hit.mFraction;
+			normal = Vec3f(-axis.GetX(), -axis.GetY(), -axis.GetZ());
+			stopped = true;
+		}
+	}
+
+	return stopped;
+}
+
+//! The items lying near a held item get static bodies, rebuilt when they move, so that it can hit and push them
+void ensureRestingItemBodies(const Entity & held, const Vec3f & position) {
+
+	for(Entity & entity : entities(IO_ITEM)) {
+
+		if(&entity == &held || entity.show != SHOW_FLAG_IN_SCENE || !entity.obj || !entity.obj->pbox
+		   || entity.obj->pbox->active == 1 || &entity == g_draggedEntity
+		   || g_heldBodies.find(&entity) != g_heldBodies.end()) {
+			removeExtraBody(g_restingBodies, entity);
+			continue;
+		}
+		const ItemSize & size = getItemSize(entity);
+		if(!size.shape || !closerThan(entity.pos, position, RestingRadius + size.radius)) {
+			continue;
+		}
+
+		auto it = g_restingBodies.find(&entity);
+		if(it != g_restingBodies.end() && (it->second.position != entity.pos || it->second.angle != entity.angle)) {
+			removeBody(it->second.body);
+			g_restingBodies.erase(it);
+			it = g_restingBodies.end();
+		}
+		if(it == g_restingBodies.end()) {
+			JPH::BodyCreationSettings settings(size.shape, toJolt(entity.pos),
+			                                   toJolt(getModelRotation(entity)).Normalized(), JPH::EMotionType::Static,
+			                                   Layers::Static);
+			settings.mUserData = bodyUserData(BodyKind::RestingItem, entity.index());
+			ExtraBody body;
+			body.handle = entity.index();
+			body.body = system().GetBodyInterface().CreateAndAddBody(settings, JPH::EActivation::DontActivate);
+			body.position = entity.pos;
+			body.angle = entity.angle;
+			if(body.body.IsInvalid()) {
+				continue;
+			}
+			it = g_restingBodies.emplace(&entity, body).first;
+		}
+		it->second.frame = g_updateCount;
+
+	}
+
+}
+
 } // anonymous namespace
 
 bool updateItemPhysics(Entity & item) {
@@ -430,6 +645,10 @@ bool updateItemPhysics(Entity & item) {
 }
 
 void updateItemBodies() {
+
+	g_updateCount++;
+	removeOldExtraBodies(g_heldBodies);
+	removeOldExtraBodies(g_restingBodies);
 
 	if(g_items.empty()) {
 		(void)takeContactEvents();
@@ -505,6 +724,14 @@ void clearItemBodies() {
 		removeItemBody(item);
 	}
 	g_items.clear();
+	for(const auto & extra : g_heldBodies) {
+		removeBody(extra.second.body);
+	}
+	g_heldBodies.clear();
+	for(const auto & extra : g_restingBodies) {
+		removeBody(extra.second.body);
+	}
+	g_restingBodies.clear();
 	g_staggered.clear();
 	g_itemSizes.clear();
 
@@ -533,6 +760,97 @@ float getItemRadius(const Entity & item) {
 	return getItemSize(item).radius;
 }
 
+bool constrainHeldItem(Entity & item, Vec3f & position, glm::quat & rotation, float seconds) {
+
+	if(!config.misc.joltItemPhysics || !isPhysicsWorldReady() || !(item.ioflags & IO_ITEM) || !item.obj) {
+		return false;
+	}
+	const ItemSize & size = getItemSize(item);
+	if(!size.shape) {
+		return false;
+	}
+	const JPH::Shape & shape = *size.shape;
+
+	// Where it is now: where it was held in the last frame
+	const Vec3f start = item.pos;
+	const glm::quat startRotation = getModelRotation(item);
+
+	ensureLevelCollision(start, CollisionRadius);
+	ensureEntityCollision(start, CollisionRadius);
+	ensureNpcCollision(start, CollisionRadius);
+	ensureRestingItemBodies(item, start);
+
+	// Its kinematic body, moved with the hand: it pushes flying items and ragdolls
+	JPH::BodyInterface & bodies = system().GetBodyInterface();
+	auto it = g_heldBodies.find(&item);
+	if(it != g_heldBodies.end() && it->second.handle != item.index()) {
+		removeBody(it->second.body);
+		g_heldBodies.erase(it);
+		it = g_heldBodies.end();
+	}
+	if(it == g_heldBodies.end()) {
+		removeExtraBody(g_restingBodies, item);
+		JPH::BodyCreationSettings settings(size.shape, toJolt(start), toJolt(startRotation).Normalized(),
+		                                   JPH::EMotionType::Kinematic, Layers::Moving);
+		settings.mUserData = bodyUserData(BodyKind::HeldItem, item.index());
+		ExtraBody body;
+		body.handle = item.index();
+		body.body = bodies.CreateAndAddBody(settings, JPH::EActivation::Activate);
+		if(body.body.IsInvalid()) {
+			return false;
+		}
+		it = g_heldBodies.emplace(&item, body).first;
+	}
+	ExtraBody & held = it->second;
+	held.frame = g_updateCount;
+
+	HeldItemFilter filter;
+	filter.ignored = held.body;
+
+	bool stopped = false;
+
+	// Far from the hand (it went through a wall, or the player teleported): it follows the hand again
+	if(closerThan(start, position, HeldReleaseDistance)) {
+
+		// A rotation that turns it into something is not done
+		if(isPenetrating(shape, start, rotation, filter) && !isPenetrating(shape, start, startRotation, filter)) {
+			rotation = startRotation;
+			stopped = true;
+		}
+
+		// Moved until it touches something, then along it
+		Vec3f current = start;
+		Vec3f motion = position - start;
+		for(int i = 0; i < 3 && glm::length(motion) > 0.01f; i++) {
+			float fraction;
+			Vec3f normal;
+			if(!castHeldItem(shape, current, rotation, motion, seconds, filter, fraction, normal)) {
+				current += motion;
+				break;
+			}
+			stopped = true;
+			float length = glm::length(motion);
+			current += motion / length * std::max(fraction * length - 0.2f, 0.f); // 2 mm before the contact
+			Vec3f rest = motion * (1.f - fraction);
+			motion = rest - normal * glm::dot(rest, normal);
+		}
+		position = current;
+
+	}
+
+	bodies.SetPositionAndRotation(held.body, toJolt(position), toJolt(rotation).Normalized(),
+	                              JPH::EActivation::Activate);
+	bodies.SetLinearVelocity(held.body, toJolt((position - start) / std::max(seconds, 0.001f)));
+
+	return stopped;
+}
+
+void releaseHeldItem(const Entity & item) {
+	if(isPhysicsWorldReady()) {
+		removeExtraBody(g_heldBodies, item);
+	}
+}
+
 } // namespace physics
 
 #else // !ARX_HAVE_JOLT
@@ -554,6 +872,13 @@ bool isMovementObstacle(const Entity & /* item */) {
 float getItemRadius(const Entity & /* item */) {
 	return 0.f;
 }
+
+bool constrainHeldItem(Entity & /* item */, Vec3f & /* position */, glm::quat & /* rotation */,
+                       float /* seconds */) {
+	return false;
+}
+
+void releaseHeldItem(const Entity & /* item */) { }
 
 } // namespace physics
 

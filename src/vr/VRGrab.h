@@ -70,6 +70,12 @@ bool isVRGrabTarget(const Entity & entity);
 [[nodiscard]] Vec3f getVRHeldEntityPush(VRHand hand, const Vec3f & wrist, const Vec3f & fingers);
 
 /*!
+ * How far a hand must move to stay at its grasp point on the object it holds: the object was stopped by a wall, a
+ * fixed entity or an NPC (see physics::constrainHeldItem), or it is held with both hands. Zero if it holds nothing.
+ */
+[[nodiscard]] Vec3f getVRHeldHandCorrection(VRHand hand);
+
+/*!
  * \return true if the main hand grip is used to grab directly: pointing at a grabbable object, or holding one.
  *         The grip is then not a game click.
  */

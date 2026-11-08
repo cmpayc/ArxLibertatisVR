@@ -1993,6 +1993,10 @@ void applyVRBodyIK(Entity & entity, Skeleton & skeleton) {
 	}
 	Vec3f pushes[VRHandCount];
 	collideHandsWithWeapons(grips, weapons, pushes);
+	for(size_t hand = 0; hand < VRHandCount; hand++) {
+		// The hands stay with the object they hold where it stopped at a wall (see VRGrab)
+		pushes[hand] += getVRHeldHandCorrection(VRHand(hand));
+	}
 
 	for(size_t hand = 0; hand < VRHandCount; hand++) {
 		const ArmBones & arm = bones.arms[hand];

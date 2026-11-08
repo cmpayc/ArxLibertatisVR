@@ -41,6 +41,7 @@
 #include "gui/Interface.h"
 #include "gui/Menu.h"
 #include "input/Input.h"
+#include "physics/ItemPhysics.h"
 #include "physics/Physics.h"
 #include "scene/GameSound.h"
 #include "scene/Interactive.h"
@@ -80,6 +81,8 @@ struct GrabHand {
 	Vec3f graspPoint = Vec3f(0.f); //!< Where the object is held, in model space (see getGraspPoint)
 	//! Holds an object together with the other hand, which places it: this hand only turns it (see updateGrab)
 	bool secondary = false;
+	//! From the hand to its grasp point on the held object, when the object is stopped by something (see placeHeldEntity)
+	Vec3f correction = Vec3f(0.f);
 	Vec3f flightStart = Vec3f(0.f);
 	float flightTime = 0.f;
 
@@ -104,6 +107,7 @@ struct GrabHand {
 		positionOffset = Vec3f(0.f);
 		graspPoint = Vec3f(0.f);
 		secondary = false;
+		correction = Vec3f(0.f);
 		flightTime = 0.f;
 		mouthTime = 0.f;
 		mouthUsed = false;
@@ -429,15 +433,41 @@ glm::quat getRotationBetween(Vec3f from, Vec3f to) {
  * around it (by the shortest rotation from how the first hand alone holds it) so that the grasp point of the second
  * hand lies on the line to that hand
  */
-void placeWithBothHands(const GrabHand & hand, const GrabHand & second, Entity & entity) {
-	glm::quat rotation = hand.orientation * hand.rotationOffset;
+void getBothHandsPose(const GrabHand & hand, const GrabHand & second, const Entity & entity, Vec3f & position,
+                      glm::quat & rotation) {
+	rotation = hand.orientation * hand.rotationOffset;
 	Vec3f toSecond = rotation * ((second.graspPoint - hand.graspPoint) * entity.scale);
 	Vec3f wanted = second.position - hand.position;
 	if(glm::length(toSecond) > 1.f && glm::length(wanted) > 1.f) {
 		rotation = glm::normalize(getRotationBetween(toSecond, wanted) * rotation);
 	}
+	position = hand.position - rotation * (hand.graspPoint * entity.scale);
+}
+
+/*!
+ * Place a held entity where the hands want it, or where it stops at walls, fixed entities and NPCs (see
+ * physics::constrainHeldItem): the hands holding it then stay with it (see getVRHeldHandCorrection)
+ */
+void placeHeldEntity(GrabHand & hand, GrabHand * second, Entity & entity) {
+
+	Vec3f position;
+	glm::quat rotation;
+	if(second && second->valid) {
+		getBothHandsPose(hand, *second, entity, position, rotation);
+	} else {
+		rotation = hand.orientation * hand.rotationOffset;
+		position = hand.position + hand.orientation * hand.positionOffset;
+	}
+
+	physics::constrainHeldItem(entity, position, rotation, g_vr->getFrameDuration());
+
 	setEntityRotation(entity, rotation);
-	ARX_INTERACTIVE_Teleport(&entity, hand.position - rotation * (hand.graspPoint * entity.scale), true);
+	ARX_INTERACTIVE_Teleport(&entity, position, true);
+
+	hand.correction = position + rotation * (hand.graspPoint * entity.scale) - hand.position;
+	if(second) {
+		second->correction = position + rotation * (second->graspPoint * entity.scale) - second->position;
+	}
 }
 
 /*!
@@ -472,6 +502,7 @@ void startGrab(GrabHand & hand, Entity & entity, bool fromInterface = false) {
 //! Let go of an entity with a velocity (dropping or throwing it)
 void releaseEntity(GrabHand & hand, Entity & entity, const Vec3f & velocity, bool dragged) {
 
+	physics::releaseHeldItem(entity);
 	ARX_PLAYER_Remove_Invisibility();
 	entity.soundtime = 0;
 	entity.soundcount = 0;
@@ -703,12 +734,7 @@ void updateGrab(VRHand handId, Entity & entity, bool release, bool store, bool d
 
 		case GrabHeld: {
 			GrabHand * second = getSecondHand(hand);
-			if(second && second->valid) {
-				placeWithBothHands(hand, *second, entity);
-			} else {
-				setEntityRotation(entity, hand.orientation * hand.rotationOffset);
-				ARX_INTERACTIVE_Teleport(&entity, hand.position + hand.orientation * hand.positionOffset, true);
-			}
+			placeHeldEntity(hand, second, entity);
 			if(release) {
 				if(second) {
 					// The other hand keeps holding it
@@ -1162,6 +1188,11 @@ Vec3f getVRHeldEntityPush(VRHand handId, const Vec3f & wrist, const Vec3f & fing
 	}
 
 	return push;
+}
+
+Vec3f getVRHeldHandCorrection(VRHand handId) {
+	const GrabHand & hand = g_hands[handId];
+	return (hand.state == GrabHeld && hand.valid) ? hand.correction : Vec3f(0.f);
 }
 
 bool isVRHeldEntity(const Entity & entity) {
