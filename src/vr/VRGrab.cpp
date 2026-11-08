@@ -78,6 +78,8 @@ struct GrabHand {
 	glm::quat rotationOffset = glm::quat(1.f, 0.f, 0.f, 0.f); //!< Object rotation relative to the hand
 	Vec3f positionOffset = Vec3f(0.f); //!< Object position relative to the hand, in hand space
 	Vec3f graspPoint = Vec3f(0.f); //!< Where the object is held, in model space (see getGraspPoint)
+	//! Holds an object together with the other hand, which places it: this hand only turns it (see updateGrab)
+	bool secondary = false;
 	Vec3f flightStart = Vec3f(0.f);
 	float flightTime = 0.f;
 
@@ -101,6 +103,7 @@ struct GrabHand {
 		rotationOffset = glm::quat(1.f, 0.f, 0.f, 0.f);
 		positionOffset = Vec3f(0.f);
 		graspPoint = Vec3f(0.f);
+		secondary = false;
 		flightTime = 0.f;
 		mouthTime = 0.f;
 		mouthUsed = false;
@@ -112,6 +115,7 @@ GrabHand g_hands[VRHandCount];
 unsigned long g_frame = 0;
 
 const float ReachDistance = 60.f;   // cm: objects closer than this to the hand are grabbed directly
+const float TouchDistance = 8.f;    // cm from the box around a model to the controller: the hand touches it
 const float FlickSpeed = 100.f;     // cm/s towards the player or upwards to pull a selected object
 const float FlightDuration = 0.6f;  // s
 const float HoldDuration = 0.3f;    // s: holding the grip longer grabs, shorter takes into the inventory
@@ -229,6 +233,84 @@ bool intersectRayTriangle(const Vec3f & origin, const Vec3f & direction, const V
 }
 
 /*!
+ * The point of the surface of a model closest to a point, and the normal there pointing out of the model: away from
+ * its center (the winding of the models is not reliable). All in model space.
+ *
+ * \return false if the model has no faces
+ */
+bool findNearestSurface(const EERIE_3DOBJ & object, const Vec3f & center, const Vec3f & point, Vec3f & nearest,
+                        Vec3f & normal) {
+
+	float nearestDistance = std::numeric_limits<float>::max();
+	normal = Vec3f(0.f);
+	for(const EERIE_FACE & face : object.facelist) {
+		if(face.facetype & POLY_HIDE) {
+			continue;
+		}
+		const Vec3f & a = object.vertexlist[face.vid[0]].v;
+		const Vec3f & b = object.vertexlist[face.vid[1]].v;
+		const Vec3f & c = object.vertexlist[face.vid[2]].v;
+		Vec3f onFace = closestPointOnTriangle(point, a, b, c);
+		float distance = arx::distance2(onFace, point);
+		if(distance < nearestDistance) {
+			nearestDistance = distance;
+			nearest = onFace;
+			normal = glm::cross(b - a, c - a);
+		}
+	}
+
+	if(glm::length(normal) < 1e-6f) {
+		return false;
+	}
+	normal = glm::normalize(normal);
+	if(glm::dot(normal, nearest - center) < 0.f) {
+		normal = -normal;
+	}
+
+	return true;
+}
+
+/*!
+ * Whether a point is inside a model (model space): rays from it cross its surface an odd number of times. Three rays
+ * vote, so that one through an edge or a hole of the mesh does not decide.
+ */
+bool isInsideModel(const EERIE_3DOBJ & object, const Vec3f & point) {
+
+	EERIE_3D_BBOX bbox;
+	for(const EERIE_VERTEX & vertex : object.vertexlist) {
+		bbox.add(vertex.v);
+	}
+	if(glm::any(glm::lessThan(point, bbox.min)) || glm::any(glm::greaterThan(point, bbox.max))) {
+		return false;
+	}
+
+	// Not along the axes: the faces of the models often are
+	const Vec3f directions[] = {
+		glm::normalize(Vec3f(0.57f, 0.31f, 0.76f)),
+		glm::normalize(Vec3f(-0.43f, 0.82f, -0.38f)),
+		glm::normalize(Vec3f(0.29f, -0.66f, -0.69f)),
+	};
+
+	int votes = 0;
+	for(const Vec3f & direction : directions) {
+		int crossings = 0;
+		for(const EERIE_FACE & face : object.facelist) {
+			if(face.facetype & POLY_HIDE) {
+				continue;
+			}
+			float distance;
+			if(intersectRayTriangle(point, direction, object.vertexlist[face.vid[0]].v, object.vertexlist[face.vid[1]].v,
+			                        object.vertexlist[face.vid[2]].v, distance) && distance > 0.f) {
+				crossings++;
+			}
+		}
+		votes += crossings % 2;
+	}
+
+	return votes >= 2;
+}
+
+/*!
  * Where a hand holds an object, in model space: next to the point of its surface closest to the hand (not at its
  * center), so that the hand does not go into the object
  *
@@ -253,32 +335,10 @@ Vec3f getGraspPoint(const Entity & entity, const Vec3f & handPosition) {
 	// The hand in model space
 	Vec3f hand = glm::inverse(getEntityRotation(entity)) * (handPosition - entity.pos) / entity.scale;
 
-	Vec3f nearest = center;
-	Vec3f normal(0.f);
-	float nearestDistance = std::numeric_limits<float>::max();
-	for(const EERIE_FACE & face : object.facelist) {
-		if(face.facetype & POLY_HIDE) {
-			continue;
-		}
-		const Vec3f & a = object.vertexlist[face.vid[0]].v;
-		const Vec3f & b = object.vertexlist[face.vid[1]].v;
-		const Vec3f & c = object.vertexlist[face.vid[2]].v;
-		Vec3f point = closestPointOnTriangle(hand, a, b, c);
-		float distance = arx::distance2(point, hand);
-		if(distance < nearestDistance) {
-			nearestDistance = distance;
-			nearest = point;
-			normal = glm::cross(b - a, c - a);
-		}
-	}
-
-	if(glm::length(normal) < 1e-6f) {
-		return nearest;
-	}
-	normal = glm::normalize(normal);
-	// Pointing out of the object: away from its center (the winding of the models is not reliable)
-	if(glm::dot(normal, nearest - center) < 0.f) {
-		normal = -normal;
+	Vec3f nearest;
+	Vec3f normal;
+	if(!findNearestSurface(object, center, hand, nearest, normal)) {
+		return center;
 	}
 
 	// How thick the object is there: to the first surface behind the grasp point
@@ -315,6 +375,69 @@ void holdEntity(GrabHand & hand, Entity & entity) {
 	hand.positionOffset = toHand * -getGraspOffset(hand, entity);
 	hand.rotationOffset = toHand * getEntityRotation(entity);
 	hand.state = GrabHeld;
+}
+
+//! \return true if an entity is held in a hand by itself (not as the second hand): the other hand may grab it too
+bool isHeldByOneHand(const Entity & entity) {
+	for(const GrabHand & hand : g_hands) {
+		if(hand.state == GrabHeld && hand.direct && !hand.secondary && hand.entity == entity.index()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The other hand, if it holds the same entity as the second hand
+GrabHand * getSecondHand(const GrabHand & hand) {
+	for(GrabHand & other : g_hands) {
+		if(&other != &hand && other.state == GrabHeld && other.secondary && other.entity == hand.entity) {
+			return &other;
+		}
+	}
+	return nullptr;
+}
+
+//! Grab an entity held by the other hand as well, at the point of its surface closest to this hand
+void startSecondGrab(GrabHand & hand, const Entity & entity) {
+	hand.resetGrab();
+	hand.entity = entity.index();
+	hand.graspPoint = getGraspPoint(entity, hand.position);
+	hand.secondary = true;
+	hand.direct = true;
+	hand.state = GrabHeld;
+}
+
+//! The shortest rotation from one direction to another
+glm::quat getRotationBetween(Vec3f from, Vec3f to) {
+	from = glm::normalize(from);
+	to = glm::normalize(to);
+	float cosine = glm::dot(from, to);
+	if(cosine < -0.9999f) {
+		// Opposite: half a turn around any perpendicular axis
+		Vec3f axis = glm::cross(Vec3f(1.f, 0.f, 0.f), from);
+		if(glm::length(axis) < 0.01f) {
+			axis = glm::cross(Vec3f(0.f, 1.f, 0.f), from);
+		}
+		return glm::angleAxis(glm::pi<float>(), glm::normalize(axis));
+	}
+	Vec3f axis = glm::cross(from, to);
+	return glm::normalize(glm::quat(1.f + cosine, axis.x, axis.y, axis.z));
+}
+
+/*!
+ * Place an entity held with both hands: the grasp point of the first hand stays in that hand, and the entity turns
+ * around it (by the shortest rotation from how the first hand alone holds it) so that the grasp point of the second
+ * hand lies on the line to that hand
+ */
+void placeWithBothHands(const GrabHand & hand, const GrabHand & second, Entity & entity) {
+	glm::quat rotation = hand.orientation * hand.rotationOffset;
+	Vec3f toSecond = rotation * ((second.graspPoint - hand.graspPoint) * entity.scale);
+	Vec3f wanted = second.position - hand.position;
+	if(glm::length(toSecond) > 1.f && glm::length(wanted) > 1.f) {
+		rotation = glm::normalize(getRotationBetween(toSecond, wanted) * rotation);
+	}
+	setEntityRotation(entity, rotation);
+	ARX_INTERACTIVE_Teleport(&entity, hand.position - rotation * (hand.graspPoint * entity.scale), true);
 }
 
 /*!
@@ -423,7 +546,7 @@ bool storeEntity(VRHand handId, Entity & entity, bool dragged) {
 	return true;
 }
 
-bool canGrab(const Entity & entity);
+bool canGrab(const Entity & entity, bool secondHand = false);
 
 /*!
  * Put an item into the player inventory with the same items lying with it, like the game's shift click takes
@@ -579,9 +702,21 @@ void updateGrab(VRHand handId, Entity & entity, bool release, bool store, bool d
 		}
 
 		case GrabHeld: {
-			setEntityRotation(entity, hand.orientation * hand.rotationOffset);
-			ARX_INTERACTIVE_Teleport(&entity, hand.position + hand.orientation * hand.positionOffset, true);
+			GrabHand * second = getSecondHand(hand);
+			if(second && second->valid) {
+				placeWithBothHands(hand, *second, entity);
+			} else {
+				setEntityRotation(entity, hand.orientation * hand.rotationOffset);
+				ARX_INTERACTIVE_Teleport(&entity, hand.position + hand.orientation * hand.positionOffset, true);
+			}
 			if(release) {
+				if(second) {
+					// The other hand keeps holding it
+					second->secondary = false;
+					holdEntity(*second, entity);
+					hand.resetGrab();
+					return;
+				}
 				releaseEntity(hand, entity, hand.velocity, dragged);
 				return;
 			}
@@ -608,10 +743,15 @@ void updateGrab(VRHand handId, Entity & entity, bool release, bool store, bool d
 
 }
 
-//! \return true if a hand may grab an entity directly
-bool canGrab(const Entity & entity) {
+/*!
+ * \return true if a hand may grab an entity directly
+ *
+ * \param secondHand Also if the other hand holds it: touching it grabs it with both hands
+ */
+bool canGrab(const Entity & entity, bool secondHand) {
 	for(const GrabHand & hand : g_hands) {
-		if(hand.state != GrabNone && hand.entity == entity.index()) {
+		if(hand.state != GrabNone && hand.entity == entity.index()
+		   && !(secondHand && hand.state == GrabHeld && hand.direct && !hand.secondary)) {
 			return false; // Held by the other hand
 		}
 	}
@@ -626,16 +766,33 @@ Entity * findNearestEntity(const GrabHand & hand, float & nearest) {
 	Entity * result = nullptr;
 	nearest = std::numeric_limits<float>::max();
 	for(Entity & entity : entities) {
-		if(!canGrab(entity) || !closerThan(hand.position, entity.pos, 150.f)) {
+		if(!canGrab(entity, true) || !closerThan(hand.position, entity.pos, 150.f)) {
 			continue;
 		}
-		// Distance to the box around the model, in the model's own space (inside the box counts as touching)
-		EERIE_3D_BBOX bbox;
-		for(const EERIE_VERTEX & vertex : entity.obj->vertexlist) {
-			bbox.add(vertex.v);
-		}
 		Vec3f local = glm::inverse(getEntityRotation(entity)) * (hand.position - entity.pos);
-		float distance = glm::distance(local, glm::clamp(local, bbox.min, bbox.max));
+		float distance;
+		if(isHeldByOneHand(entity) && entity.scale > 0.f) {
+			/*
+			 * Held by the other hand: to its surface (the box around it is much larger, the hand would seem to touch
+			 * it far from it), touching closer than the other objects: the hand collides with it before
+			 */
+			const float HeldTouchDistance = 3.f; // cm
+			Vec3f nearestPoint;
+			Vec3f normal;
+			local /= entity.scale;
+			if(!findNearestSurface(*entity.obj, getModelCenter(entity), local, nearestPoint, normal)) {
+				continue;
+			}
+			distance = isInsideModel(*entity.obj, local) ? 0.f : glm::distance(local, nearestPoint) * entity.scale;
+			distance += TouchDistance - HeldTouchDistance;
+		} else {
+			// Distance to the box around the model, in the model's own space (inside the box counts as touching)
+			EERIE_3D_BBOX bbox;
+			for(const EERIE_VERTEX & vertex : entity.obj->vertexlist) {
+				bbox.add(vertex.v);
+			}
+			distance = glm::distance(local, glm::clamp(local, bbox.min, bbox.max));
+		}
 		if(distance <= nearest) {
 			nearest = distance;
 			result = &entity;
@@ -647,7 +804,6 @@ Entity * findNearestEntity(const GrabHand & hand, float & nearest) {
 
 //! \return the grabbable object closest to the hand, if the hand touches it
 Entity * findTouchedEntity(const GrabHand & hand) {
-	const float TouchDistance = 8.f; // cm from the box around the model to the controller
 	float distance;
 	Entity * entity = findNearestEntity(hand, distance);
 	return (distance <= TouchDistance) ? entity : nullptr;
@@ -830,6 +986,15 @@ void updateDirectGrab(VRHand handId) {
 		Entity * entity = entities.get(hand.entity);
 		if(!entity || !entity->obj || !hand.valid) {
 			hand.resetGrab();
+		} else if(hand.secondary) {
+			// Holding it with the other hand, which places it (see updateGrab)
+			if(!input.isPressed(VRButtonGrip) || entity->show != SHOW_FLAG_IN_SCENE) {
+				hand.resetGrab();
+			} else if(!isHeldByOneHand(*entity)) {
+				// The other hand let go of it in another way (stored, eaten, ...): this hand holds it alone
+				hand.secondary = false;
+				holdEntity(hand, *entity);
+			}
 		} else if(takeStack && hand.state == GrabHeld && hand.gripTime < HoldDuration) {
 			// The grip was pressed just before the trigger and already grabbed the touched item
 			hand.stackTaken = true;
@@ -868,7 +1033,8 @@ void updateDirectGrab(VRHand handId) {
 		getVRPointedEntity(input.aim, true); // Only for the debug ray
 	}
 	EntityHandle targetHandle = target ? target->index() : EntityHandle();
-	if(target && targetHandle != hand.target) {
+	// Not for an object in the other hand: the hand collides with it, which vibrates (see getVRHeldEntityPush)
+	if(target && targetHandle != hand.target && !isHeldByOneHand(*target)) {
 		g_vr->getInput().vibrate(handId, touching ? 0.3f : 0.15f, 0.02f);
 	}
 	hand.target = targetHandle;
@@ -878,6 +1044,9 @@ void updateDirectGrab(VRHand handId) {
 		// The grip may have been pressed just before the trigger on an item pointed at
 		Entity * item = entities.get(hand.pressed);
 		item = (item && canGrab(*item)) ? item : target;
+		if(item && isHeldByOneHand(*item)) {
+			item = nullptr; // Not out of the other hand
+		}
 		if(item) {
 			hand.pressed = hand.target = EntityHandle();
 			hand.stackTaken = true;
@@ -896,10 +1065,17 @@ void updateDirectGrab(VRHand handId) {
 	                && hand.pressed == EntityHandle() && !fist;
 	if((input.wasPressed(VRButtonGrip) && target && !fist) || catching) {
 		if(touching) {
-			startGrab(hand, *target);
-			hand.direct = true;
+			if(isHeldByOneHand(*target)) {
+				startSecondGrab(hand, *target); // Held with both hands
+			} else {
+				startGrab(hand, *target);
+				hand.direct = true;
+			}
 			hand.target = EntityHandle();
 			return;
+		}
+		if(isHeldByOneHand(*target)) {
+			return; // Only touching grabs it with the second hand
 		}
 		hand.pressed = targetHandle;
 		hand.pressTime = 0.f;
@@ -934,6 +1110,58 @@ void updateVRHandGrabs() {
 	takeRestOfDraggedStack();
 	updateDirectGrab(grabMainHand());
 	updateDirectGrab(grabOffHand());
+}
+
+Vec3f getVRHeldEntityPush(VRHand handId, const Vec3f & wrist, const Vec3f & fingers) {
+
+	/*
+	 * From the line from the wrist to the finger tips to the surface of the hand: the model's hand is thin there (with
+	 * 2.5 cm the hand stopped 2 cm away from the object, user)
+	 */
+	const float ContactDistance = 0.6f; // cm
+
+	Vec3f push(0.f);
+
+	const GrabHand & self = g_hands[handId];
+	for(const GrabHand & other : g_hands) {
+
+		if(&other == &self || other.state != GrabHeld
+		   || (self.state != GrabNone && self.entity == other.entity)) {
+			continue; // Not held, or held by this hand too
+		}
+		const Entity * entity = entities.get(other.entity);
+		if(!entity || !entity->obj || entity->scale <= 0.f) {
+			continue;
+		}
+
+		glm::quat rotation = getEntityRotation(*entity);
+		glm::quat toModel = glm::inverse(rotation);
+		Vec3f center = getModelCenter(*entity);
+
+		// The wrist, the middle of the hand and the finger tips, each pushed out of the surface in turn
+		for(float along : { 0.f, 0.5f, 1.f }) {
+			Vec3f point = glm::mix(wrist, fingers, along) + push;
+			Vec3f local = toModel * (point - entity->pos) / entity->scale;
+			Vec3f nearest;
+			Vec3f normal;
+			if(!findNearestSurface(*entity->obj, center, local, nearest, normal)) {
+				break;
+			}
+			// The real distance to the surface, inside or outside by counting surface crossings
+			Vec3f away = local - nearest;
+			float length = glm::length(away);
+			bool inside = isInsideModel(*entity->obj, local);
+			float distance = (inside ? -length : length) * entity->scale;
+			if(distance < ContactDistance) {
+				// Straight away from the nearest point of the surface, out through it from inside
+				Vec3f direction = (length > 0.0001f) ? (inside ? -away : away) / length : normal;
+				push += rotation * direction * (ContactDistance - distance);
+			}
+		}
+
+	}
+
+	return push;
 }
 
 bool isVRHeldEntity(const Entity & entity) {

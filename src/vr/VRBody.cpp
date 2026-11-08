@@ -45,6 +45,7 @@
 #include "scene/Object.h"
 #include "vr/VRCamera.h"
 #include "vr/VRControls.h"
+#include "vr/VRGrab.h"
 #include "vr/VRMath.h"
 #include "vr/VRSystem.h"
 
@@ -1171,8 +1172,12 @@ void collideHandsWithWeapons(const VRPose (& grips)[VRHandCount], const bool (& 
 		bool touching = false;
 		Vec3f wrist;
 		glm::quat orientation;
-		if(weapons[other] && g_weaponDrawn[other] && !weapons[hand] && getWristTarget(grips[hand], wrist, orientation)) {
-			Vec3f fingers = wrist + orientation * g_fingersFromWrist[hand];
+		if(!getWristTarget(grips[hand], wrist, orientation)) {
+			g_handOnWeapon[hand] = false;
+			continue;
+		}
+		Vec3f fingers = wrist + orientation * g_fingersFromWrist[hand];
+		if(weapons[other] && g_weaponDrawn[other] && !weapons[hand]) {
 			Vec3f onHand;
 			Vec3f onBlade;
 			closestPointsOfSegments(wrist, fingers, g_weaponBase[other], g_weaponTip[other], onHand, onBlade);
@@ -1184,6 +1189,11 @@ void collideHandsWithWeapons(const VRPose (& grips)[VRHandCount], const bool (& 
 				push[hand] = out * (ContactDistance - distance);
 				touching = true;
 			}
+		}
+		// An object grabbed in the other hand (see VRGrab): the hand does not go into it either
+		if(!touching) {
+			push[hand] = getVRHeldEntityPush(VRHand(hand), wrist, fingers);
+			touching = (push[hand] != Vec3f(0.f));
 		}
 		if(touching && !g_handOnWeapon[hand]) {
 			g_vr->getInput().vibrate(VRHand(hand), 0.3f, 0.04f);

@@ -64,6 +64,12 @@ bool isVRGrabTarget(const Entity & entity);
 [[nodiscard]] bool isVRHeldEntity(const Entity & entity);
 
 /*!
+ * A hand touches an object held in the other hand: how far its wrist must move out of the object (the hand reaches
+ * from the wrist to the finger tips), zero if it does not touch it. Not if this hand holds the object too.
+ */
+[[nodiscard]] Vec3f getVRHeldEntityPush(VRHand hand, const Vec3f & wrist, const Vec3f & fingers);
+
+/*!
  * \return true if the main hand grip is used to grab directly: pointing at a grabbable object, or holding one.
  *         The grip is then not a game click.
  */
