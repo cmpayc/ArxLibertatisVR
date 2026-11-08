@@ -90,6 +90,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "math/Vector.h"
 
 #include "physics/Collisions.h"
+#include "physics/Ragdoll.h"
 
 #include "platform/Platform.h"
 #include "platform/profiler/Profiler.h"
@@ -1669,6 +1670,10 @@ void EERIEDrawAnimQuatUpdate(EERIE_3DOBJ * eobj,
 	arx_assert(eobj->m_skeleton);
 	float drawScale = (io && io == entities.player() && !IN_BOOK_DRAW) ? scale * g_playerModelScale : scale;
 	animateSkeleton(eobj, animlayer, angle, pos, drawScale, ftr, io, *eobj->m_skeleton, io ? &io->animBlend : nullptr);
+
+	if(io && (io->ioflags & IO_NPC)) {
+		physics::applyRagdollPose(*io, *eobj->m_skeleton);
+	}
 
 	if(g_playerSkeletonHook && io && io == entities.player() && !IN_BOOK_DRAW) {
 		g_playerSkeletonHook(*io, *eobj->m_skeleton);

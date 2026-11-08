@@ -326,7 +326,9 @@ public:
 	struct {
 		
 		bool forceToggle; // should be in input?
-		
+
+		bool ragdolls; //!< Dead NPCs fall as physics ragdolls (needs ARX_HAVE_JOLT)
+
 		MigrationStatus migration;
 		
 		int quicksaveSlots;

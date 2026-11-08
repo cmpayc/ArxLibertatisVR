@@ -53,10 +53,14 @@ void shutdownPhysicsWorld();
 //! \return true if the physics world exists
 [[nodiscard]] bool isPhysicsWorldReady() noexcept;
 
+//! Remove everything that belongs to the level: ragdolls and the level geometry (the level is unloaded)
+void clearPhysicsLevel();
+
 /*!
- * Advance the simulation by the game time of this frame, in fixed steps (stays still while the game is paused)
+ * Advance the simulation by the game time of this frame, in fixed steps (stays still while the game is paused),
+ * then update the ragdolls from it
  *
- * Steps only while there are bodies in the world.
+ * Steps only while bodies are moving.
  */
 void updatePhysicsWorld(GameDuration frameDuration);
 

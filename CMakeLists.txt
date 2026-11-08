@@ -1209,6 +1209,7 @@ set(PHYSICS_SOURCES
 	src/physics/Projectile.cpp
 	src/physics/Physics.cpp
 	src/physics/PhysicsWorld.cpp
+	src/physics/Ragdoll.cpp
 )
 
 # Basic platform abstraction sources
@@ -1434,12 +1435,14 @@ endif()
 
 # Physics
 if(ARX_HAVE_JOLT)
-	# Only PhysicsWorld.cpp includes Jolt. Its compile definitions must match the library (checked at startup with
-	# VerifyJoltVersionID): take the ones of the package that do not depend on the configuration.
+	# Only these sources include Jolt (through physics/JoltWorld.h). The compile definitions must match the library
+	# (checked at startup with VerifyJoltVersionID): take the ones of the package that do not depend on the
+	# configuration.
+	set(JOLT_SOURCES src/physics/PhysicsWorld.cpp src/physics/Ragdoll.cpp)
 	get_target_property(JOLT_INCLUDE_DIRS Jolt::Jolt INTERFACE_INCLUDE_DIRECTORIES)
 	get_target_property(JOLT_DEFINITIONS Jolt::Jolt INTERFACE_COMPILE_DEFINITIONS)
 	list(FILTER JOLT_DEFINITIONS EXCLUDE REGEX "^\\$<")
-	set_source_files_properties(src/physics/PhysicsWorld.cpp PROPERTIES
+	set_source_files_properties(${JOLT_SOURCES} PROPERTIES
 		ARX_SEPARATE_UNIT 1
 		INCLUDE_DIRECTORIES "${JOLT_INCLUDE_DIRS}"
 		COMPILE_DEFINITIONS "${JOLT_DEFINITIONS}"

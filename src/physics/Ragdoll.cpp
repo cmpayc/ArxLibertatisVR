@@ -1,0 +1,540 @@
+/*
+ * Copyright 2026 Arx Libertatis VR contributors <kazakov.s.fl@gmail.com>
+ *
+ * This file is part of Arx Libertatis.
+ *
+ * Arx Libertatis is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * Arx Libertatis is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with Arx Libertatis.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "physics/Ragdoll.h"
+
+#include "Configure.h"
+
+#if ARX_HAVE_JOLT
+
+#include "physics/JoltWorld.h"
+
+#include <algorithm>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
+#include <Jolt/Physics/Ragdoll/Ragdoll.h>
+#include <Jolt/Skeleton/Skeleton.h>
+
+#include "animation/Skeleton.h"
+#include "core/Config.h"
+#include "core/GameTime.h"
+#include "game/Entity.h"
+#include "game/EntityManager.h"
+#include "game/NPC.h"
+#include "graphics/GraphicsTypes.h"
+#include "io/log/Logger.h"
+#include "math/Angle.h"
+#include "math/Vector.h"
+
+namespace physics {
+
+namespace {
+
+using namespace detail;
+
+//! A world transform (game units), like the bones: point = rotation * local + position
+struct Pose {
+
+	glm::quat rotation = quat_identity();
+	Vec3f position = Vec3f(0.f);
+
+};
+
+[[nodiscard]] Pose combine(const Pose & parent, const Pose & local) {
+	return { parent.rotation * local.rotation, parent.position + parent.rotation * local.position };
+}
+
+[[nodiscard]] Pose relative(const Pose & parent, const Pose & child) {
+	glm::quat inverse = glm::conjugate(parent.rotation);
+	return { inverse * child.rotation, inverse * (child.position - parent.position) };
+}
+
+struct RagdollInstance {
+
+	Entity * entity = nullptr;
+	EntityHandle handle;
+
+	//! The bone that holds the ragdoll together (the largest top level bone)
+	VertexGroupId root;
+
+	//! For each bone: its joint (body) in the ragdoll, -1 if the bone moves rigidly with its anchor
+	std::vector<int> bodyOfBone;
+
+	//! For each joint (body) of the ragdoll: its bone
+	std::vector<VertexGroupId> boneOfBody;
+
+	//! For each bone without a body: the nearest ancestor with a body and the pose relative to it
+	std::vector<VertexGroupId> anchorOfBone;
+	std::vector<Pose> anchorOffset;
+
+	//! The current world pose of each bone
+	std::vector<Pose> pose;
+
+	//! The simulated bodies, null once the ragdoll came to rest (the pose stays)
+	JPH::Ref<JPH::Ragdoll> ragdoll;
+
+	GameInstant start;
+	Vec3f startPosition = Vec3f(0.f);
+
+};
+
+std::vector<std::unique_ptr<RagdollInstance>> g_ragdolls;
+
+JPH::CollisionGroup::GroupID g_nextGroup = 0;
+
+//! Bones with fewer vertices or a smaller (second largest) extent than this move with their parent
+constexpr size_t MinBodyVertices = 8;
+constexpr float MinBodyExtent = 0.04f; // m
+
+//! Points of the convex hulls (the vertices are sampled down to this)
+constexpr size_t MaxHullPoints = 128;
+
+//! Bones heavier than this share of the whole body are part of the trunk: stiffer joints
+constexpr float TrunkMassShare = 0.2f;
+
+//! The simulation of a ragdoll stops after this time even if it did not come to rest
+constexpr GameDuration MaxSimulationTime = 12s;
+
+//! Level collision is needed this far (units) around the ragdoll
+constexpr float LevelRadius = 400.f;
+
+//! A ragdoll farther than this (units) from where it started exploded: it stops
+constexpr float MaxTravel = 2000.f;
+
+//! How fast the killing hit pushes the body away from the killer (m/s)
+constexpr float DeathPushSpeed = 1.2f;
+
+[[nodiscard]] RagdollInstance * findRagdoll(const Entity & entity) {
+	for(const auto & instance : g_ragdolls) {
+		if(instance->entity == &entity && instance->handle == entity.index()) {
+			return instance.get();
+		}
+	}
+	return nullptr;
+}
+
+[[nodiscard]] Pose bonePose(const Bone & bone) {
+	return { glm::normalize(bone.anim.quat), bone.anim.trans };
+}
+
+[[nodiscard]] JPH::Mat44 toJoltMatrix(const Pose & pose) {
+	return JPH::Mat44::sRotationTranslation(toJolt(pose.rotation).Normalized(), toJolt(pose.position));
+}
+
+//! The collision shape of a bone (in its local space, meters), null if it is too small for a body of its own
+JPH::RefConst<JPH::Shape> createBoneShape(const EERIE_3DOBJ & object, VertexGroupId bone, float scale) {
+
+	const std::vector<VertexId> & vertices = object.m_boneVertices[bone];
+	if(vertices.size() < MinBodyVertices) {
+		return nullptr;
+	}
+
+	JPH::Array<JPH::Vec3> points;
+	size_t stride = (vertices.size() + MaxHullPoints - 1) / MaxHullPoints;
+	Vec3f min(std::numeric_limits<float>::max());
+	Vec3f max(std::numeric_limits<float>::lowest());
+	for(size_t i = 0; i < vertices.size(); i += stride) {
+		Vec3f p = object.vertexlocal[vertices[i]] * scale / UnitsPerMeter;
+		points.push_back(JPH::Vec3(p.x, p.y, p.z));
+		min = glm::min(min, p);
+		max = glm::max(max, p);
+	}
+
+	Vec3f extent = max - min;
+	std::sort(&extent.x, &extent.x + 3);
+	if(extent[1] < MinBodyExtent) {
+		return nullptr;
+	}
+
+	JPH::ConvexHullShapeSettings settings(points, 0.01f);
+	JPH::ShapeSettings::ShapeResult result = settings.Create();
+	if(result.HasError()) {
+		return nullptr;
+	}
+
+	return result.Get();
+}
+
+void stopSimulation(RagdollInstance & instance) {
+	if(instance.ragdoll) {
+		instance.ragdoll->RemoveFromPhysicsSystem();
+		instance.ragdoll = nullptr;
+	}
+}
+
+} // anonymous namespace
+
+bool startRagdoll(Entity & entity, const Entity * killer) {
+
+	if(!config.misc.ragdolls || !isPhysicsWorldReady()) {
+		return false;
+	}
+
+	if(!(entity.ioflags & IO_NPC) || entity.show != SHOW_FLAG_IN_SCENE || !entity.obj
+	   || !entity.obj->m_skeleton || findRagdoll(entity)) {
+		return false;
+	}
+
+	const EERIE_3DOBJ & object = *entity.obj;
+	const Skeleton & skeleton = *object.m_skeleton;
+	const size_t count = skeleton.bones.size();
+	if(count < 2 || object.m_boneVertices.size() != count || object.grouplist.size() != count) {
+		return false;
+	}
+
+	// The bones are only animated while the entity is visible: the pose must be the one of the last frame
+	for(const Bone & bone : skeleton.bones) {
+		if(!isallfinite(bone.anim.trans) || fartherThan(bone.anim.trans, entity.pos, 500.f)) {
+			return false;
+		}
+	}
+
+	const float scale = entity.scale;
+
+	/*
+	 * Bone 0 is never a parent: the bones under it and bone 0 itself are all top level bones placed by the
+	 * animation. The ragdoll needs one tree: the top level bone with the most vertices below it becomes the root
+	 * and the other top level bones hang from it.
+	 */
+	std::vector<size_t> subtreeVertices(count, 0);
+	for(size_t i = count; i-- > 0;) {
+		VertexGroupId bone(i);
+		subtreeVertices[i] += object.m_boneVertices[bone].size();
+		if(VertexGroupId father = skeleton.bones[bone].father) {
+			subtreeVertices[size_t(father)] += subtreeVertices[i];
+		}
+	}
+	VertexGroupId root(0);
+	for(size_t i = 0; i < count; i++) {
+		if(!skeleton.bones[VertexGroupId(i)].father && subtreeVertices[i] > subtreeVertices[size_t(root)]) {
+			root = VertexGroupId(i);
+		}
+	}
+	auto parentOf = [&](VertexGroupId bone) -> VertexGroupId {
+		if(VertexGroupId father = skeleton.bones[bone].father) {
+			return father;
+		}
+		return bone == root ? VertexGroupId() : root;
+	};
+
+	// Children lists to visit parents before their children
+	std::vector<std::vector<VertexGroupId>> children(count);
+	for(size_t i = 0; i < count; i++) {
+		VertexGroupId bone(i);
+		if(bone != root) {
+			children[size_t(parentOf(bone))].push_back(bone);
+		}
+	}
+	std::vector<VertexGroupId> order;
+	order.reserve(count);
+	order.push_back(root);
+	for(size_t i = 0; i < order.size(); i++) {
+		for(VertexGroupId child : children[size_t(order[i])]) {
+			order.push_back(child);
+		}
+	}
+	if(order.size() != count) {
+		return false; // Not a tree
+	}
+
+	auto instance = std::make_unique<RagdollInstance>();
+	instance->entity = &entity;
+	instance->handle = entity.index();
+	instance->root = root;
+	instance->bodyOfBone.assign(count, -1);
+	instance->anchorOfBone.assign(count, VertexGroupId());
+	instance->anchorOffset.resize(count);
+	instance->pose.resize(count);
+	for(size_t i = 0; i < count; i++) {
+		instance->pose[i] = bonePose(skeleton.bones[VertexGroupId(i)]);
+	}
+
+	// Rest pose in model space (meters): the joint of each bone is its origin vertex
+	auto restPosition = [&](VertexGroupId bone) {
+		Vec3f p = object.vertexlist[object.grouplist[bone].origin].v * scale / UnitsPerMeter;
+		return JPH::Vec3(p.x, p.y, p.z);
+	};
+
+	JPH::Ref<JPH::Skeleton> joltSkeleton = new JPH::Skeleton;
+	JPH::Ref<JPH::RagdollSettings> settings = new JPH::RagdollSettings;
+	settings->mSkeleton = joltSkeleton;
+	std::vector<float> bodyMass;
+	float totalMass = 0.f;
+
+	for(VertexGroupId bone : order) {
+
+		JPH::RefConst<JPH::Shape> shape = createBoneShape(object, bone, scale);
+		if(!shape && bone == root) {
+			// The root holds everything together: it always has a body
+			shape = new JPH::BoxShape(JPH::Vec3::sReplicate(0.05f * scale));
+		}
+
+		if(!shape) {
+			// Moves with the nearest ancestor that has a body (the root has one)
+			VertexGroupId anchor = parentOf(bone);
+			while(instance->bodyOfBone[size_t(anchor)] < 0) {
+				anchor = parentOf(anchor);
+			}
+			instance->anchorOfBone[size_t(bone)] = anchor;
+			instance->anchorOffset[size_t(bone)] = relative(instance->pose[size_t(anchor)],
+			                                                instance->pose[size_t(bone)]);
+			continue;
+		}
+
+		int parentBody = -1;
+		if(bone != root) {
+			VertexGroupId parent = parentOf(bone);
+			while(instance->bodyOfBone[size_t(parent)] < 0) {
+				parent = parentOf(parent);
+			}
+			parentBody = instance->bodyOfBone[size_t(parent)];
+		}
+
+		int body = int(joltSkeleton->AddJoint(std::to_string(size_t(bone)), parentBody));
+		instance->bodyOfBone[size_t(bone)] = body;
+		instance->boneOfBody.push_back(bone);
+
+		JPH::RagdollSettings::Part & part = settings->mParts.emplace_back();
+		part.SetShape(shape);
+		part.mPosition = JPH::RVec3(restPosition(bone));
+		part.mRotation = JPH::Quat::sIdentity();
+		part.mMotionType = JPH::EMotionType::Dynamic;
+		part.mObjectLayer = Layers::Moving;
+		part.mMotionQuality = JPH::EMotionQuality::LinearCast;
+		part.mFriction = 0.8f;
+		part.mRestitution = 0.f;
+		part.mLinearDamping = 0.1f;
+		part.mAngularDamping = 0.6f;
+
+		float mass = shape->GetMassProperties().mMass;
+		bodyMass.push_back(mass);
+		totalMass += mass;
+
+	}
+
+	if(instance->boneOfBody.size() < 2) {
+		return false;
+	}
+
+	// The joints, now that all masses are known
+	for(size_t body = 1; body < instance->boneOfBody.size(); body++) {
+
+		VertexGroupId bone = instance->boneOfBody[body];
+		int parentBody = joltSkeleton->GetJoint(int(body)).mParentJointIndex;
+		VertexGroupId parent = instance->boneOfBody[size_t(parentBody)];
+
+		JPH::Vec3 pivot = restPosition(bone);
+
+		// Twist around the line from the joint to the center of the part
+		JPH::Vec3 axis = settings->mParts[body].GetShape()->GetCenterOfMass();
+		if(axis.Length() < 0.01f) {
+			axis = pivot - restPosition(parent);
+		}
+		axis = axis.Length() < 0.001f ? JPH::Vec3::sAxisY() : axis.Normalized();
+		JPH::Vec3 plane = axis.GetNormalizedPerpendicular();
+
+		JPH::Ref<JPH::SwingTwistConstraintSettings> joint = new JPH::SwingTwistConstraintSettings;
+		joint->mSpace = JPH::EConstraintSpace::WorldSpace;
+		joint->mPosition1 = joint->mPosition2 = JPH::RVec3(pivot);
+		joint->mTwistAxis1 = joint->mTwistAxis2 = axis;
+		joint->mPlaneAxis1 = joint->mPlaneAxis2 = plane;
+
+		// The limits are around the rest pose of the model
+		bool trunk = bodyMass[body] > TrunkMassShare * totalMass;
+		float cone = glm::radians(trunk ? 35.f : 75.f);
+		float twist = glm::radians(trunk ? 20.f : 35.f);
+		joint->mNormalHalfConeAngle = cone;
+		joint->mPlaneHalfConeAngle = cone;
+		joint->mTwistMinAngle = -twist;
+		joint->mTwistMaxAngle = twist;
+
+		// Some friction so that the limbs do not swing like on a rope
+		joint->mMaxFrictionTorque = 0.5f * bodyMass[body];
+
+		settings->mParts[body].mToParent = joint;
+
+	}
+
+	// The pose of the last frame
+	std::vector<JPH::Mat44> matrices;
+	matrices.reserve(instance->boneOfBody.size());
+	for(VertexGroupId bone : instance->boneOfBody) {
+		matrices.push_back(toJoltMatrix(instance->pose[size_t(bone)]));
+	}
+
+	settings->Stabilize();
+	// Parts that already touch in this pose (an arm along the body) never collide
+	settings->DisableParentChildCollisions(matrices.data(), 0.02f);
+
+	ensureLevelCollision(entity.pos, LevelRadius);
+
+	JPH::Ragdoll * ragdoll = settings->CreateRagdoll(g_nextGroup++, JPH::uint64(size_t(entity.index())), &system());
+	if(!ragdoll) {
+		LogWarning << "Physics: no room for the ragdoll of " << entity.idString();
+		return false;
+	}
+	instance->ragdoll = ragdoll;
+	ragdoll->SetPose(JPH::RVec3::sZero(), matrices.data());
+	ragdoll->AddToPhysicsSystem(JPH::EActivation::Activate);
+
+	if(killer && killer != &entity) {
+		Vec3f push = entity.pos - killer->pos;
+		push.y = 0.f;
+		if(glm::length(push) > 1.f) {
+			push = glm::normalize(push) * DeathPushSpeed;
+			ragdoll->AddLinearVelocity(JPH::Vec3(push.x, push.y, push.z));
+		}
+	}
+
+	instance->start = g_gameTime.now();
+	instance->startPosition = entity.pos;
+
+	LogDebug("ragdoll for " << entity.idString() << ": " << instance->boneOfBody.size() << " bodies, "
+	         << count << " bones, " << totalMass << " kg");
+
+	g_ragdolls.push_back(std::move(instance));
+
+	return true;
+}
+
+void applyRagdollPose(Entity & entity, Skeleton & skeleton) {
+
+	if(g_ragdolls.empty()) {
+		return;
+	}
+
+	RagdollInstance * instance = findRagdoll(entity);
+	if(!instance || skeleton.bones.size() != instance->pose.size() || !IsDeadNPC(entity)) {
+		return;
+	}
+
+	for(size_t i = 0; i < instance->pose.size(); i++) {
+		Bone & bone = skeleton.bones[VertexGroupId(i)];
+		bone.anim.quat = instance->pose[i].rotation;
+		bone.anim.trans = instance->pose[i].position;
+	}
+
+}
+
+void updateRagdolls() {
+
+	std::vector<JPH::Mat44> matrices;
+
+	for(auto it = g_ragdolls.begin(); it != g_ragdolls.end();) {
+
+		RagdollInstance & instance = **it;
+
+		// Deleted, or alive again
+		if(entities.get(instance.handle) != instance.entity || !IsDeadNPC(*instance.entity)) {
+			stopSimulation(instance);
+			it = g_ragdolls.erase(it);
+			continue;
+		}
+
+		if(!instance.ragdoll) {
+			++it;
+			continue;
+		}
+
+		JPH::RVec3 offset;
+		matrices.resize(instance.boneOfBody.size());
+		instance.ragdoll->GetPose(offset, matrices.data());
+
+		bool exploded = false;
+		std::vector<Pose> bodies(instance.boneOfBody.size());
+		for(size_t body = 0; body < bodies.size(); body++) {
+			bodies[body].rotation = glm::normalize(fromJolt(matrices[body].GetQuaternion()));
+			bodies[body].position = fromJolt(JPH::Vec3(offset) + matrices[body].GetTranslation());
+			if(!isallfinite(bodies[body].position) || !isallfinite(Vec4f(bodies[body].rotation.x, bodies[body].rotation.y,
+			                                                         bodies[body].rotation.z, bodies[body].rotation.w))
+			   || fartherThan(bodies[body].position, instance.startPosition, MaxTravel)) {
+				exploded = true;
+			}
+		}
+		if(exploded) {
+			LogWarning << "Physics: the ragdoll of " << instance.entity->idString() << " exploded, stopped";
+			stopSimulation(instance);
+			++it;
+			continue;
+		}
+
+		for(size_t body = 0; body < bodies.size(); body++) {
+			instance.pose[size_t(instance.boneOfBody[body])] = bodies[body];
+		}
+		for(size_t i = 0; i < instance.pose.size(); i++) {
+			if(instance.bodyOfBone[i] < 0) {
+				instance.pose[i] = combine(instance.pose[size_t(instance.anchorOfBone[i])], instance.anchorOffset[i]);
+			}
+		}
+
+		// The entity follows its body: what is near it (lighting, culling, rooms, searching the corpse)
+		Vec3f root = instance.pose[size_t(instance.root)].position;
+		float lowest = root.y;
+		for(const Pose & body : bodies) {
+			lowest = std::max(lowest, body.position.y); // Y points down
+		}
+		instance.entity->pos = Vec3f(root.x, lowest, root.z);
+		instance.entity->requestRoomUpdate = true;
+
+		ensureLevelCollision(root, LevelRadius);
+
+		if(!instance.ragdoll->IsActive() || g_gameTime.now() - instance.start > MaxSimulationTime) {
+			stopSimulation(instance);
+		}
+
+		++it;
+	}
+
+}
+
+void clearRagdolls() {
+
+	for(const auto & instance : g_ragdolls) {
+		stopSimulation(*instance);
+	}
+	g_ragdolls.clear();
+
+}
+
+} // namespace physics
+
+#else // !ARX_HAVE_JOLT
+
+namespace physics {
+
+bool startRagdoll(Entity & /* entity */, const Entity * /* killer */) {
+	return false;
+}
+
+void applyRagdollPose(Entity & /* entity */, Skeleton & /* skeleton */) { }
+
+void updateRagdolls() { }
+
+void clearRagdolls() { }
+
+} // namespace physics
+
+#endif // ARX_HAVE_JOLT

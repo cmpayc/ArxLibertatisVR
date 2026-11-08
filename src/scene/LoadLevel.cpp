@@ -84,6 +84,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "io/log/Logger.h"
 
 #include "physics/CollisionShapes.h"
+#include "physics/PhysicsWorld.h"
 
 #include "scene/Object.h"
 #include "scene/GameSound.h"
@@ -523,6 +524,8 @@ void DanaeClearLevel() {
 	#if ARX_HAVE_OPENXR
 	resetVRLevelState(); // The entities it refers to are deleted
 	#endif
+
+	physics::clearPhysicsLevel(); // The ragdolls refer to the entities, the level geometry is unloaded
 
 	g_playerBook.forcePage(BOOKMODE_STATS);
 	g_miniMap.reset();

@@ -23,36 +23,36 @@
 
 #if ARX_HAVE_JOLT
 
+#include "physics/JoltWorld.h"
+
 #include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <map>
 #include <memory>
 #include <thread>
+#include <utility>
 
-// Jolt.h must come first
-#include <Jolt/Jolt.h>
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemThreadPool.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/PhysicsSettings.h>
-#include <Jolt/Physics/PhysicsSystem.h>
 #include <Jolt/RegisterTypes.h>
 
+#include "graphics/GraphicsTypes.h"
 #include "io/log/Logger.h"
+#include "physics/Ragdoll.h"
+#include "scene/Tiles.h"
 
 namespace physics {
 
-namespace {
+namespace detail { namespace {
 
-//! Object layers: what can collide with what
-namespace Layers {
-	constexpr JPH::ObjectLayer Static = 0; // The level
-	constexpr JPH::ObjectLayer Moving = 1; // Ragdolls, props
-	constexpr JPH::ObjectLayer Count = 2;
-}
+using namespace detail;
 
 namespace BroadPhaseLayers {
 	constexpr JPH::BroadPhaseLayer Static(0);
@@ -111,6 +111,9 @@ constexpr JPH::uint MaxBodies = 4096;
 constexpr JPH::uint MaxBodyPairs = 4096;
 constexpr JPH::uint MaxContactConstraints = 2048;
 
+//! The level geometry is added in square chunks of this many tiles (1 m each)
+constexpr short ChunkTiles = 8;
+
 struct World {
 
 	BroadPhaseLayerMap broadPhaseLayers;
@@ -122,6 +125,9 @@ struct World {
 	JPH::PhysicsSystem system;
 
 	float accumulator = 0.f;
+
+	//! Level chunks already built, an invalid body for chunks without collision geometry
+	std::map<std::pair<short, short>, JPH::BodyID> levelChunks;
 
 };
 
@@ -182,18 +188,120 @@ bool selfTest(World & world) {
 	return ok;
 }
 
-} // anonymous namespace
+//! A static mesh body from the collidable level polygons of one chunk, an invalid body if there are none
+JPH::BodyID buildLevelChunk(World & world, short chunkX, short chunkZ) {
+
+	JPH::VertexList vertices;
+	JPH::IndexedTriangleList triangles;
+
+	auto addVertex = [&](const Vec3f & position) {
+		Vec3f p = toPhysics(position);
+		vertices.push_back(JPH::Float3(p.x, p.y, p.z));
+		return JPH::uint32(vertices.size() - 1);
+	};
+
+	// Jolt collides with the front side of triangles only and the winding of the level is not consistent: add both
+	auto addTriangle = [&](JPH::uint32 a, JPH::uint32 b, JPH::uint32 c) {
+		triangles.push_back(JPH::IndexedTriangle(a, b, c));
+		triangles.push_back(JPH::IndexedTriangle(a, c, b));
+	};
+
+	Vec2s begin(chunkX * ChunkTiles, chunkZ * ChunkTiles);
+	Vec2s end(std::min<short>(begin.x + ChunkTiles, TileData::m_size.x),
+	          std::min<short>(begin.y + ChunkTiles, TileData::m_size.y));
+
+	for(auto tile : g_tiles->tilesIn(begin, end)) {
+		for(const EERIEPOLY & polygon : tile.polygons()) {
+			if(polygon.type & (POLY_WATER | POLY_TRANS | POLY_NOCOL)) {
+				continue;
+			}
+			JPH::uint32 v0 = addVertex(polygon.v[0].p);
+			JPH::uint32 v1 = addVertex(polygon.v[1].p);
+			JPH::uint32 v2 = addVertex(polygon.v[2].p);
+			addTriangle(v0, v1, v2);
+			if(polygon.type & POLY_QUAD) {
+				JPH::uint32 v3 = addVertex(polygon.v[3].p);
+				addTriangle(v1, v3, v2);
+			}
+		}
+	}
+
+	if(triangles.empty()) {
+		return JPH::BodyID();
+	}
+
+	JPH::MeshShapeSettings settings(std::move(vertices), std::move(triangles));
+	JPH::ShapeSettings::ShapeResult shape = settings.Create();
+	if(shape.HasError()) {
+		LogWarning << "Physics: level chunk " << chunkX << ' ' << chunkZ << ": " << shape.GetError().c_str();
+		return JPH::BodyID();
+	}
+
+	JPH::BodyCreationSettings body(shape.Get(), JPH::RVec3::sZero(), JPH::Quat::sIdentity(),
+	                               JPH::EMotionType::Static, Layers::Static);
+	body.mFriction = 0.8f;
+
+	return world.system.GetBodyInterface().CreateAndAddBody(body, JPH::EActivation::DontActivate);
+}
+
+} } // namespace detail::(anonymous)
+
+JPH::PhysicsSystem & detail::system() {
+	arx_assert(g_world);
+	return g_world->system;
+}
+
+void detail::ensureLevelCollision(const Vec3f & position, float radius) {
+
+	if(!g_world || !g_tiles) {
+		return;
+	}
+
+	auto tileIndex = [](const Vec3f & p) {
+		Vec2i tile(glm::floor(Vec2f(p.x, p.z) * TileData::m_mul));
+		return Vec2s(glm::clamp(tile, Vec2i(0), Vec2i(TileData::m_size) - Vec2i(1)));
+	};
+	Vec2s first = tileIndex(position - Vec3f(radius));
+	Vec2s last = tileIndex(position + Vec3f(radius));
+
+	for(short z = first.y / ChunkTiles; z <= last.y / ChunkTiles; z++) {
+		for(short x = first.x / ChunkTiles; x <= last.x / ChunkTiles; x++) {
+			auto key = std::make_pair(x, z);
+			if(g_world->levelChunks.find(key) == g_world->levelChunks.end()) {
+				g_world->levelChunks[key] = buildLevelChunk(*g_world, x, z);
+			}
+		}
+	}
+
+}
+
+void detail::clearLevelCollision() {
+
+	if(!g_world) {
+		return;
+	}
+
+	JPH::BodyInterface & bodies = g_world->system.GetBodyInterface();
+	for(const auto & chunk : g_world->levelChunks) {
+		if(!chunk.second.IsInvalid()) {
+			bodies.RemoveBody(chunk.second);
+			bodies.DestroyBody(chunk.second);
+		}
+	}
+	g_world->levelChunks.clear();
+
+}
 
 bool initPhysicsWorld() {
 
-	if(g_world) {
+	if(detail::g_world) {
 		return true;
 	}
 
 	JPH::RegisterDefaultAllocator();
-	JPH::Trace = joltTrace;
+	JPH::Trace = detail::joltTrace;
 	#ifdef JPH_ENABLE_ASSERTS
-	JPH::AssertFailed = joltAssertFailed;
+	JPH::AssertFailed = detail::joltAssertFailed;
 	#endif
 
 	if(!JPH::VerifyJoltVersionID()) {
@@ -204,7 +312,7 @@ bool initPhysicsWorld() {
 	JPH::Factory::sInstance = new JPH::Factory();
 	JPH::RegisterTypes();
 
-	auto world = std::make_unique<World>();
+	auto world = std::make_unique<detail::World>();
 
 	world->tempAllocator = std::make_unique<JPH::TempAllocatorImpl>(8 * 1024 * 1024);
 
@@ -213,13 +321,13 @@ bool initPhysicsWorld() {
 	world->jobSystem = std::make_unique<JPH::JobSystemThreadPool>(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers,
 	                                                              threads);
 
-	world->system.Init(MaxBodies, 0, MaxBodyPairs, MaxContactConstraints, world->broadPhaseLayers,
-	                   world->objectVsBroadPhase, world->objectPairs);
+	world->system.Init(detail::MaxBodies, 0, detail::MaxBodyPairs, detail::MaxContactConstraints,
+	                   world->broadPhaseLayers, world->objectVsBroadPhase, world->objectPairs);
 
 	// The game Y axis points down
 	world->system.SetGravity(JPH::Vec3(0.f, 9.81f, 0.f));
 
-	if(!selfTest(*world)) {
+	if(!detail::selfTest(*world)) {
 		world.reset();
 		JPH::UnregisterTypes();
 		delete JPH::Factory::sInstance;
@@ -227,7 +335,7 @@ bool initPhysicsWorld() {
 		return false;
 	}
 
-	g_world = std::move(world);
+	detail::g_world = std::move(world);
 
 	LogInfo << "Physics: Jolt " << JPH_VERSION_MAJOR << '.' << JPH_VERSION_MINOR << '.' << JPH_VERSION_PATCH
 	        << ", " << threads << " worker thread" << (threads == 1 ? "" : "s");
@@ -237,11 +345,13 @@ bool initPhysicsWorld() {
 
 void shutdownPhysicsWorld() {
 
-	if(!g_world) {
+	if(!detail::g_world) {
 		return;
 	}
 
-	g_world.reset();
+	clearPhysicsLevel();
+
+	detail::g_world.reset();
 
 	JPH::UnregisterTypes();
 	delete JPH::Factory::sInstance;
@@ -249,38 +359,52 @@ void shutdownPhysicsWorld() {
 }
 
 bool isPhysicsWorldReady() noexcept {
-	return g_world != nullptr;
+	return detail::g_world != nullptr;
+}
+
+void clearPhysicsLevel() {
+
+	if(!detail::g_world) {
+		return;
+	}
+
+	clearRagdolls();
+	detail::clearLevelCollision();
+	detail::g_world->accumulator = 0.f;
 }
 
 void updatePhysicsWorld(GameDuration frameDuration) {
 
-	if(!g_world) {
+	if(!detail::g_world) {
 		return;
 	}
 
-	World & world = *g_world;
+	detail::World & world = *detail::g_world;
 
-	if(world.system.GetNumBodies() == 0) {
+	if(world.system.GetNumActiveBodies(JPH::EBodyType::RigidBody) == 0) {
 		world.accumulator = 0.f;
-		return;
-	}
+	} else {
 
-	world.accumulator += toMsf(frameDuration) / 1000.f;
+		world.accumulator += toMsf(frameDuration) / 1000.f;
 
-	int steps = 0;
-	while(world.accumulator >= StepSeconds && steps < MaxStepsPerFrame) {
-		JPH::EPhysicsUpdateError error = world.system.Update(StepSeconds, 1, world.tempAllocator.get(),
-		                                                     world.jobSystem.get());
-		if(error != JPH::EPhysicsUpdateError::None) {
-			LogWarning << "Physics: update error " << int(error);
+		int steps = 0;
+		while(world.accumulator >= detail::StepSeconds && steps < detail::MaxStepsPerFrame) {
+			JPH::EPhysicsUpdateError error = world.system.Update(detail::StepSeconds, 1, world.tempAllocator.get(),
+			                                                     world.jobSystem.get());
+			if(error != JPH::EPhysicsUpdateError::None) {
+				LogWarning << "Physics: update error " << int(error);
+			}
+			world.accumulator -= detail::StepSeconds;
+			steps++;
 		}
-		world.accumulator -= StepSeconds;
-		steps++;
+
+		if(steps == detail::MaxStepsPerFrame) {
+			world.accumulator = std::min(world.accumulator, detail::StepSeconds);
+		}
+
 	}
 
-	if(steps == MaxStepsPerFrame) {
-		world.accumulator = std::min(world.accumulator, StepSeconds);
-	}
+	updateRagdolls();
 }
 
 } // namespace physics
@@ -298,6 +422,8 @@ void shutdownPhysicsWorld() { }
 bool isPhysicsWorldReady() noexcept {
 	return false;
 }
+
+void clearPhysicsLevel() { }
 
 void updatePhysicsWorld(GameDuration /* frameDuration */) { }
 
