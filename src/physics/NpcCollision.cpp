@@ -17,6 +17,8 @@
  * along with Arx Libertatis.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "physics/NpcCollision.h"
+
 #include "Configure.h"
 
 #if ARX_HAVE_JOLT
@@ -26,6 +28,10 @@
 #include <vector>
 
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Body/BodyFilter.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
+#include <Jolt/Physics/Collision/RayCast.h>
 
 #include "animation/Skeleton.h"
 #include "core/GameTime.h"
@@ -54,7 +60,11 @@ struct NpcBodies {
 
 };
 
+} // anonymous namespace
+
 std::vector<NpcBodies> g_npcs;
+
+namespace {
 
 //! NPCs keep their bodies this long after nothing simulated was near them
 constexpr GameDuration KeepTime = 3s;
@@ -204,5 +214,63 @@ void clearNpcCollision() {
 }
 
 } // namespace physics::detail
+
+namespace physics {
+
+namespace {
+
+//! Only the bodies of living NPCs
+class NpcBodyFilter final : public JPH::BodyFilter {
+
+public:
+
+	bool ShouldCollideLocked(const JPH::Body & body) const override {
+		return detail::bodyKind(body.GetUserData()) == detail::BodyKind::Npc;
+	}
+
+};
+
+} // anonymous namespace
+
+void keepNpcCollisionNear(const Vec3f & position, float radius) {
+	detail::ensureNpcCollision(position, radius);
+}
+
+bool raycastNpcBodies(const Vec3f & from, const Vec3f & to, float & fraction, Entity ** npc) {
+
+	if(!isPhysicsWorldReady() || detail::g_npcs.empty() || !closerThan(from, to, 1000.f) || from == to) {
+		return false;
+	}
+
+	JPH::RRayCast ray(detail::toJolt(from), detail::toJolt(to) - detail::toJolt(from));
+	JPH::RayCastResult hit;
+	NpcBodyFilter filter;
+	if(!detail::system().GetNarrowPhaseQuery().CastRay(ray, hit, { }, { }, filter)) {
+		return false;
+	}
+
+	fraction = hit.mFraction;
+	if(npc) {
+		JPH::uint64 userData = detail::system().GetBodyInterface().GetUserData(hit.mBodyID);
+		*npc = entities.get(detail::bodyEntity(userData));
+	}
+
+	return true;
+}
+
+} // namespace physics
+
+#else // !ARX_HAVE_JOLT
+
+namespace physics {
+
+void keepNpcCollisionNear(const Vec3f & /* position */, float /* radius */) { }
+
+bool raycastNpcBodies(const Vec3f & /* from */, const Vec3f & /* to */, float & /* fraction */,
+                      Entity ** /* npc */) {
+	return false;
+}
+
+} // namespace physics
 
 #endif // ARX_HAVE_JOLT

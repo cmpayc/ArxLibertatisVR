@@ -41,6 +41,7 @@
 #include "graphics/Math.h"
 #include "graphics/Raycast.h"
 #include "io/log/Logger.h"
+#include "physics/NpcCollision.h"
 #include "scene/Object.h"
 #include "vr/VRCamera.h"
 #include "vr/VRControls.h"
@@ -872,6 +873,8 @@ glm::mat3x3 makeBodyFrame(const Vec3f & primary, const Vec3f & secondary) {
  */
 bool g_handInWall[VRHandCount] = { false, false };
 bool g_weaponInWall[VRHandCount] = { false, false };
+//! The hand or its weapon touches a living NPC (see stopAtNpcBodies)
+bool g_handInBody[VRHandCount] = { false, false };
 //! The hand touches the weapon held in the other hand
 bool g_handOnWeapon[VRHandCount] = { false, false };
 //! The blade of the weapon held in each hand as drawn in the last frame, from the attach point to the tip (world)
@@ -1217,6 +1220,80 @@ bool isInsideTorso(const Skeleton & skeleton, const Vec3f & elbow, const Vec3f &
  * \param reach Length of the held item (weapon) from the fist, 0 if the hand is empty: it is stopped by walls too
  * \param push  Moves the wrist out of the weapon held in the other hand, see collideHandsWithWeapons
  */
+/*!
+ * Where the fist, the middle of the blade and the tip of the weapon were in the last frame, to stop swings at the
+ * bodies of living NPCs
+ */
+struct BodyContact {
+
+	bool valid = false;
+	Vec3f target = Vec3f(0.f); // The wrist as drawn
+	Vec3f points[3];
+
+};
+
+BodyContact g_bodyContacts[VRHandCount];
+
+/*!
+ * Living NPCs stop the hand and the weapon it holds, like walls: their bones are physics bodies (hitboxes, see
+ * physics/NpcCollision.h). A thrust is stopped where the blade enters a body, a swing (of the fist, the middle of the
+ * blade or its tip) where it first touches one since the last frame. When the real hand is far past the stopped one
+ * (it went around or through), the hand follows it again, so that it never gets stuck.
+ *
+ * \param target Where the wrist is drawn, moved back out of the bodies
+ * \return true if the hand or its weapon touches a body
+ */
+bool stopAtNpcBodies(VRHand hand, Vec3f & target, const glm::quat & gripOrientation, float reach) {
+
+	const float ReleaseDistance = 35.f; // cm between the real and the stopped wrist
+
+	BodyContact & contact = g_bodyContacts[hand];
+
+	const Vec3f blade = glm::normalize(gripOrientation * Vec3f(0.f, 0.f, 1.f));
+	const size_t count = (reach > 0.f) ? 3 : 1;
+	auto getPoints = [&](const Vec3f & wrist, Vec3f (&points)[3]) {
+		points[0] = wrist + blade * WristToFist;
+		points[1] = wrist + blade * (WristToFist + reach * 0.5f);
+		points[2] = wrist + blade * (WristToFist + reach);
+	};
+
+	bool touching = false;
+
+	// Thrust: the blade enters a body
+	if(reach > 0.f) {
+		Vec3f fist = target + blade * WristToFist;
+		float fraction;
+		if(physics::raycastNpcBodies(fist, fist + blade * reach, fraction)) {
+			target -= blade * (reach * (1.f - fraction));
+			touching = true;
+		}
+	}
+
+	// Swing: the fist or the blade went into a body since the last frame
+	if(contact.valid && closerThan(target, contact.target, ReleaseDistance)) {
+		Vec3f points[3];
+		getPoints(target, points);
+		float nearest = 1.f;
+		for(size_t i = 0; i < count; i++) {
+			float fraction;
+			if(physics::raycastNpcBodies(contact.points[i], points[i], fraction)) {
+				nearest = std::min(nearest, fraction);
+			}
+		}
+		if(nearest < 1.f) {
+			// Just before the contact
+			target = contact.target + (target - contact.target) * std::max(nearest - 0.05f, 0.f);
+			touching = true;
+		}
+	}
+
+	contact.valid = true;
+	contact.target = target;
+	getPoints(target, contact.points);
+
+	return touching;
+}
+
 void solveArm(Skeleton & skeleton, const ArmBones & arm, VRHand hand, const VRPose & grip, float reach,
               const Vec3f & push) {
 
@@ -1225,6 +1302,7 @@ void solveArm(Skeleton & skeleton, const ArmBones & arm, VRHand hand, const VRPo
 	if(!getWristTarget(grip, target, gripOrientation)) {
 		g_handTwistValid[hand] = false;
 		g_elbowEasing[hand] = ElbowEasing();
+		g_bodyContacts[hand].valid = false;
 		return;
 	}
 	target += push;
@@ -1246,6 +1324,17 @@ void solveArm(Skeleton & skeleton, const ArmBones & arm, VRHand hand, const VRPo
 		g_vr->getInput().vibrate(hand, 0.4f, 0.05f);
 	}
 	g_weaponInWall[hand] = weaponInWall;
+
+	bool inBody = false;
+	if(config.vr.npcContact) {
+		inBody = stopAtNpcBodies(hand, target, gripOrientation, reach);
+	} else {
+		g_bodyContacts[hand].valid = false;
+	}
+	if(inBody && !g_handInBody[hand]) {
+		g_vr->getInput().vibrate(hand, 0.6f, 0.06f);
+	}
+	g_handInBody[hand] = inBody;
 
 	Vec3f shoulder = skeleton.bones[arm.shoulder].anim.trans;
 	float upperLength = glm::distance(shoulder, skeleton.bones[arm.elbow].anim.trans);
@@ -1858,11 +1947,19 @@ void applyVRBodyIK(Entity & entity, Skeleton & skeleton) {
 		for(SmoothedGrip & smoothed : g_smoothedGrips) {
 			smoothed.valid = false;
 		}
+		for(BodyContact & contact : g_bodyContacts) {
+			contact.valid = false;
+		}
 		for(ElbowEasing & easing : g_elbowEasing) {
 			easing = ElbowEasing();
 		}
 		g_bodyEasing.valid = false;
 		return;
+	}
+
+	// The bodies of the NPCs within reach stop the hands and weapons (see stopAtNpcBodies)
+	if(config.vr.npcContact) {
+		physics::keepNpcCollisionNear(entity.pos, 300.f);
 	}
 
 	// The spine first: it moves the shoulders

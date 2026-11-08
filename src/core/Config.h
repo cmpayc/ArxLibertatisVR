@@ -309,6 +309,9 @@ public:
 		//! A shield raised towards a melee attacker blocks part of the hit, more with the Defense skill (VRCombat)
 		bool shieldBlock;
 
+		//! Living NPCs stop the hands and the held weapons: their bones are physics bodies (VRBody, needs Jolt)
+		bool npcContact;
+
 		//! Experimental: runes are drawn on a canvas fixed when the stroke starts, smoothed (VRSystem)
 		bool improvedRuneDrawing;
 

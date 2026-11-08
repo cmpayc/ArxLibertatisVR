@@ -159,6 +159,7 @@ constexpr const bool
 	vrKeyboardMouse = false,
 	vrFullMouse = false,
 	vrShieldBlock = true,
+	vrNpcContact = true,
 	vrImprovedRuneDrawing = false;
 
 #ifdef ARX_DEBUG
@@ -383,6 +384,7 @@ constexpr const std::string_view
 	vrDebugRay = "debug_ray",
 	vrShowPerf = "show_perf",
 	vrShieldBlock = "shield_block",
+	vrNpcContact = "npc_contact",
 	vrImprovedRuneDrawing = "improved_rune_drawing",
 	vrDesktopView = "desktop_view",
 	vrWindowResolution = "window_resolution",
@@ -699,6 +701,7 @@ bool Config::save() {
 	writer.writeKey(Key::vrDebugRay, vr.debugRay);
 	writer.writeKey(Key::vrShowPerf, vr.showPerf);
 	writer.writeKey(Key::vrShieldBlock, vr.shieldBlock);
+	writer.writeKey(Key::vrNpcContact, vr.npcContact);
 	writer.writeKey(Key::vrImprovedRuneDrawing, vr.improvedRuneDrawing);
 	writer.writeKey(Key::vrDesktopView, vr.desktopView);
 	{
@@ -906,6 +909,7 @@ bool Config::init(const fs::path & file) {
 	vr.debugRay = reader.getKey(Section::VR, Key::vrDebugRay, Default::vrDebugRay);
 	vr.showPerf = reader.getKey(Section::VR, Key::vrShowPerf, Default::vrShowPerf);
 	vr.shieldBlock = reader.getKey(Section::VR, Key::vrShieldBlock, Default::vrShieldBlock);
+	vr.npcContact = reader.getKey(Section::VR, Key::vrNpcContact, Default::vrNpcContact);
 	vr.improvedRuneDrawing = reader.getKey(Section::VR, Key::vrImprovedRuneDrawing, Default::vrImprovedRuneDrawing);
 	vr.desktopView = reader.getKey(Section::VR, Key::vrDesktopView, Default::vrDesktopView);
 	std::string_view vrWindowResolution = reader.getKey(Section::VR, Key::vrWindowResolution, Default::vrWindowResolution);
