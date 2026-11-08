@@ -187,6 +187,10 @@ void stopSimulation(RagdollInstance & instance) {
 
 } // anonymous namespace
 
+JPH::RefConst<JPH::Shape> detail::boneShape(const EERIE_3DOBJ & object, VertexGroupId bone, float scale) {
+	return createBoneShape(object, bone, scale);
+}
+
 bool startRagdoll(Entity & entity, const Entity * killer) {
 
 	if(!config.misc.ragdolls || !isPhysicsWorldReady()) {
@@ -197,6 +201,9 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 	   || !entity.obj->m_skeleton || findRagdoll(entity)) {
 		return false;
 	}
+	
+	// The bodies of the living NPC would push the ragdoll apart
+	removeNpcCollision(entity);
 
 	const EERIE_3DOBJ & object = *entity.obj;
 	const Skeleton & skeleton = *object.m_skeleton;
@@ -391,6 +398,7 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 
 	ensureLevelCollision(entity.pos, LevelRadius);
 	ensureEntityCollision(entity.pos, LevelRadius);
+	ensureNpcCollision(entity.pos, LevelRadius);
 
 	JPH::Ragdoll * ragdoll = settings->CreateRagdoll(g_nextGroup++, bodyUserData(BodyKind::Ragdoll, entity.index()),
 	                                                  &system());
@@ -503,6 +511,7 @@ void updateRagdolls() {
 
 		ensureLevelCollision(root, LevelRadius);
 		ensureEntityCollision(root, LevelRadius);
+		ensureNpcCollision(root, LevelRadius);
 
 		if(!instance.ragdoll->IsActive() || g_gameTime.now() - instance.start > MaxSimulationTime) {
 			stopSimulation(instance);

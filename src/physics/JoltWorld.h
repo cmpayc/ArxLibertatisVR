@@ -31,6 +31,7 @@
 
 // Jolt.h must come first
 #include <Jolt/Jolt.h>
+#include <Jolt/Physics/Collision/Shape/Shape.h>
 #include <Jolt/Physics/PhysicsSystem.h>
 
 #include <vector>
@@ -38,8 +39,12 @@
 #include <glm/gtc/quaternion.hpp>
 
 #include "game/GameTypes.h"
+#include "graphics/BaseGraphicsTypes.h"
 #include "math/Types.h"
 #include "physics/PhysicsWorld.h"
+
+class Entity;
+struct EERIE_3DOBJ;
 
 namespace physics::detail {
 
@@ -60,6 +65,7 @@ enum class BodyKind : JPH::uint64 {
 	StaticEntity = 2, // A fixed entity: table, door, ...
 	Ragdoll = 3,
 	Item = 4,
+	Npc = 5,        // A part of a living NPC, moved by its animation
 };
 
 [[nodiscard]] inline JPH::uint64 bodyUserData(BodyKind kind, EntityHandle entity) noexcept {
@@ -93,6 +99,29 @@ struct ContactEvent {
  * Each one is a static mesh, rebuilt when the entity moves or turns and removed when it goes away.
  */
 void ensureEntityCollision(const Vec3f & position, float radius);
+
+/*!
+ * The collision shape of a bone of a skinned model, in its local space (meters), null if the bone is too small for a
+ * body of its own (see Ragdoll.cpp)
+ */
+[[nodiscard]] JPH::RefConst<JPH::Shape> boneShape(const EERIE_3DOBJ & object, VertexGroupId bone, float scale);
+
+/*!
+ * Make sure that the living NPCs around a position (game units) are in the physics world (NpcCollision.cpp)
+ *
+ * Each bone with a shape is a kinematic body that follows the animation. NPCs that are not needed for a while are
+ * removed again.
+ */
+void ensureNpcCollision(const Vec3f & position, float radius);
+
+//! Move the NPC bodies to the current animation and remove the ones no longer needed (before each update)
+void updateNpcCollision();
+
+//! Remove the bodies of an NPC (it died: its ragdoll takes over)
+void removeNpcCollision(const Entity & entity);
+
+//! Remove the bodies of all NPCs (the level is unloaded)
+void clearNpcCollision();
 
 /*!
  * Make sure that the level geometry around a position (game units) is in the physics world

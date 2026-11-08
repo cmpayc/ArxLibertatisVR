@@ -607,6 +607,7 @@ void clearPhysicsLevel() {
 
 	clearItemBodies();
 	clearRagdolls();
+	detail::clearNpcCollision();
 	detail::clearLevelCollision();
 	detail::g_world->accumulator = 0.f;
 }
@@ -618,6 +619,9 @@ void updatePhysicsWorld(GameDuration frameDuration) {
 	}
 
 	detail::World & world = *detail::g_world;
+
+	// The living NPCs where their animation put them
+	detail::updateNpcCollision();
 
 	if(world.system.GetNumActiveBodies(JPH::EBodyType::RigidBody) == 0) {
 		world.accumulator = 0.f;

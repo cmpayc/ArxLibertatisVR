@@ -182,6 +182,7 @@ bool createItemBody(Entity & entity) {
 
 	ensureLevelCollision(entity.pos, CollisionRadius);
 	ensureEntityCollision(entity.pos, CollisionRadius);
+	ensureNpcCollision(entity.pos, CollisionRadius);
 
 	JPH::BodyID body = system().GetBodyInterface().CreateAndAddBody(settings, JPH::EActivation::Activate);
 	if(body.IsInvalid()) {
@@ -261,7 +262,8 @@ void playCollisionSounds() {
 			JPH::uint64 other = event.userData[1 - side];
 			Material otherMaterial = event.material[1 - side];
 			switch(bodyKind(other)) {
-				case BodyKind::Ragdoll: otherMaterial = MATERIAL_FLESH; break;
+				case BodyKind::Ragdoll:
+				case BodyKind::Npc: otherMaterial = MATERIAL_FLESH; break;
 				case BodyKind::Item:
 				case BodyKind::StaticEntity: {
 					if(Entity * otherEntity = entities.get(bodyEntity(other))) {
@@ -368,6 +370,7 @@ void updateItemBodies() {
 
 		ensureLevelCollision(entity->pos, CollisionRadius);
 		ensureEntityCollision(entity->pos, CollisionRadius);
+		ensureNpcCollision(entity->pos, CollisionRadius);
 
 		++it;
 	}
