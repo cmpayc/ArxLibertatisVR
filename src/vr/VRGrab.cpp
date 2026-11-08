@@ -77,6 +77,7 @@ struct GrabHand {
 	unsigned long lastFrame = 0;
 	glm::quat rotationOffset = glm::quat(1.f, 0.f, 0.f, 0.f); //!< Object rotation relative to the hand
 	Vec3f positionOffset = Vec3f(0.f); //!< Object position relative to the hand, in hand space
+	Vec3f graspPoint = Vec3f(0.f); //!< Where the object is held, in model space (see getGraspPoint)
 	Vec3f flightStart = Vec3f(0.f);
 	float flightTime = 0.f;
 
@@ -99,6 +100,7 @@ struct GrabHand {
 		entity = EntityHandle();
 		rotationOffset = glm::quat(1.f, 0.f, 0.f, 0.f);
 		positionOffset = Vec3f(0.f);
+		graspPoint = Vec3f(0.f);
 		flightTime = 0.f;
 		mouthTime = 0.f;
 		mouthUsed = false;
@@ -147,10 +149,104 @@ Vec3f getEntityCenterOffset(const Entity & entity) {
 	return getEntityRotation(entity) * ((bbox.min + bbox.max) * 0.5f);
 }
 
-//! Attach an entity to a hand with its center in the hand, keeping its orientation relative to the hand
+//! The point of a triangle closest to a point (Ericson, Real-Time Collision Detection 5.1.5)
+Vec3f closestPointOnTriangle(const Vec3f & p, const Vec3f & a, const Vec3f & b, const Vec3f & c) {
+
+	Vec3f ab = b - a;
+	Vec3f ac = c - a;
+	Vec3f ap = p - a;
+	float d1 = glm::dot(ab, ap);
+	float d2 = glm::dot(ac, ap);
+	if(d1 <= 0.f && d2 <= 0.f) {
+		return a;
+	}
+
+	Vec3f bp = p - b;
+	float d3 = glm::dot(ab, bp);
+	float d4 = glm::dot(ac, bp);
+	if(d3 >= 0.f && d4 <= d3) {
+		return b;
+	}
+
+	float vc = d1 * d4 - d3 * d2;
+	if(vc <= 0.f && d1 >= 0.f && d3 <= 0.f) {
+		return a + ab * (d1 / (d1 - d3));
+	}
+
+	Vec3f cp = p - c;
+	float d5 = glm::dot(ab, cp);
+	float d6 = glm::dot(ac, cp);
+	if(d6 >= 0.f && d5 <= d6) {
+		return c;
+	}
+
+	float vb = d5 * d2 - d1 * d6;
+	if(vb <= 0.f && d2 >= 0.f && d6 <= 0.f) {
+		return a + ac * (d2 / (d2 - d6));
+	}
+
+	float va = d3 * d6 - d5 * d4;
+	if(va <= 0.f && (d4 - d3) >= 0.f && (d5 - d6) >= 0.f) {
+		return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+	}
+
+	float denominator = 1.f / (va + vb + vc);
+	return a + ab * (vb * denominator) + ac * (vc * denominator);
+}
+
+//! Center of the bounding box of the model of an entity, in model space
+Vec3f getModelCenter(const Entity & entity) {
+	EERIE_3D_BBOX bbox;
+	for(const EERIE_VERTEX & vertex : entity.obj->vertexlist) {
+		bbox.add(vertex.v);
+	}
+	return (bbox.min + bbox.max) * 0.5f;
+}
+
+/*!
+ * Where a hand grasps an object: the point of its surface closest to the hand (not its center), in model space
+ *
+ * Without faces: the center of its bounding box.
+ */
+Vec3f getGraspPoint(const Entity & entity, const Vec3f & handPosition) {
+
+	const EERIE_3DOBJ & object = *entity.obj;
+	Vec3f center = getModelCenter(entity);
+
+	if(object.facelist.empty() || entity.scale <= 0.f) {
+		return center;
+	}
+
+	// The hand in model space
+	Vec3f hand = glm::inverse(getEntityRotation(entity)) * (handPosition - entity.pos) / entity.scale;
+
+	Vec3f nearest = center;
+	float nearestDistance = std::numeric_limits<float>::max();
+	for(const EERIE_FACE & face : object.facelist) {
+		if(face.facetype & POLY_HIDE) {
+			continue;
+		}
+		Vec3f point = closestPointOnTriangle(hand, object.vertexlist[face.vid[0]].v, object.vertexlist[face.vid[1]].v,
+		                                     object.vertexlist[face.vid[2]].v);
+		float distance = arx::distance2(point, hand);
+		if(distance < nearestDistance) {
+			nearestDistance = distance;
+			nearest = point;
+		}
+	}
+
+	return nearest;
+}
+
+//! The grasp point of the hand relative to the position of the entity, in world space
+Vec3f getGraspOffset(const GrabHand & hand, const Entity & entity) {
+	return getEntityRotation(entity) * (hand.graspPoint * entity.scale);
+}
+
+//! Attach an entity to a hand at its grasp point, keeping its orientation relative to the hand
 void holdEntity(GrabHand & hand, Entity & entity) {
 	glm::quat toHand = glm::inverse(hand.orientation);
-	hand.positionOffset = toHand * -getEntityCenterOffset(entity);
+	hand.positionOffset = toHand * -getGraspOffset(hand, entity);
 	hand.rotationOffset = toHand * getEntityRotation(entity);
 	hand.state = GrabHeld;
 }
@@ -168,11 +264,16 @@ void startGrab(GrabHand & hand, Entity & entity, bool fromInterface = false) {
 	}
 	Vec3f center = entity.pos + getEntityCenterOffset(entity);
 	if(entity.show != SHOW_FLAG_IN_SCENE || fromInterface) {
-		// Taken out of an inventory: put it into the hand
+		// Taken out of an inventory: put it into the hand, by its center
 		entity.show = SHOW_FLAG_IN_SCENE;
 		ARX_INTERACTIVE_Teleport(&entity, hand.position - getEntityCenterOffset(entity), true);
+		hand.graspPoint = getModelCenter(entity);
 		holdEntity(hand, entity);
-	} else if(glm::distance(center, hand.position) < ReachDistance) {
+		return;
+	}
+	// Held where the hand is closest to it (also when pulled from a distance: it arrives with that point in the hand)
+	hand.graspPoint = getGraspPoint(entity, hand.position);
+	if(glm::distance(center, hand.position) < ReachDistance) {
 		holdEntity(hand, entity);
 	} else {
 		hand.state = GrabSelected;
@@ -393,8 +494,8 @@ void updateGrab(VRHand handId, Entity & entity, bool release, bool store, bool d
 		case GrabFlying: {
 			hand.flightTime += g_vr->getFrameDuration();
 			float t = std::min(hand.flightTime / FlightDuration, 1.f);
-			// Arrive with the center of the object in the hand, in an arc (up is -y)
-			Vec3f target = hand.position - getEntityCenterOffset(entity);
+			// Arrive with the grasp point of the object in the hand, in an arc (up is -y)
+			Vec3f target = hand.position - getGraspOffset(hand, entity);
 			Vec3f position = glm::mix(hand.flightStart, target, t);
 			position.y -= glm::distance(hand.flightStart, target) * 0.3f * 4.f * t * (1.f - t);
 			Vec3f previous = entity.pos;
