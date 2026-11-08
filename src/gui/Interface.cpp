@@ -150,6 +150,7 @@ float lSLID_VALUE = 0;
 extern bool WILLRETURNTOFREELOOK;
 
 extern bool SHOW_INGAME_MINIMAP;
+extern long LOOKING_FOR_SPELL_TARGET; // see Spells.cpp
 
 //-----------------------------------------------------------------------------
 
@@ -1825,6 +1826,15 @@ void ArxGame::manageEditorControls() {
 	
 	eMouseState = MOUSE_IN_WORLD;
 
+	/*
+	 * VR: a click on an item takes it (see below), unless the click uses something on it: a combine (it ends on the
+	 * press) or the target of a spell (e.g. enchant weapon, on the release)
+	 */
+	static bool s_clickUsesOnTarget = false;
+	if(eeMouseDown1()) {
+		s_clickUsesOnTarget = COMBINE || COMBINEGOLD || LOOKING_FOR_SPELL_TARGET;
+	}
+
 	if(TRUE_PLAYER_MOUSELOOK_ON && isCrosshairPicking()) {
 		DANAEMouse = g_size.center();
 	}
@@ -1910,7 +1920,8 @@ void ArxGame::manageEditorControls() {
 		if(   !(FlyingOverIO->ioflags & IO_MOVABLE)
 		   && (FlyingOverIO->ioflags & IO_ITEM)
 		   && bOk
-		   && (GInput->actionPressed(CONTROLS_CUST_STEALTHMODE) || isVRModeActive()) // VR: point and click to take
+		   && (GInput->actionPressed(CONTROLS_CUST_STEALTHMODE)
+		       || (isVRModeActive() && !s_clickUsesOnTarget && !LOOKING_FOR_SPELL_TARGET)) // VR: point and click to take
 		   && !g_playerInventoryHud.containsPos(DANAEMouse)
 		   && !ARX_INTERFACE_MouseInBook()
 		) {
