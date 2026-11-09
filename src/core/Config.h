@@ -334,6 +334,10 @@ public:
 		
 		bool joltItemPhysics; //!< Thrown and dropped items are Jolt rigid bodies, else the standard physics boxes
 
+		bool limbSlicing; //!< Edged weapons slice off body parts that stay as items, else they burst like with blunt ones
+
+		bool limbSlicingAllNpcs; //!< Also NPCs whose scripts turn gore off (SETGORE OFF: all humans but the Ylside)
+
 		MigrationStatus migration;
 		
 		int quicksaveSlots;

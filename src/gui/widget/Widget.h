@@ -46,6 +46,7 @@ enum MENUSTATE {
 	Page_QuitConfirm,
 	Page_Localization,
 	Page_OptionsVR,
+	Page_OptionsPhysics,
 };
 
 enum WidgetType {

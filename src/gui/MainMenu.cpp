@@ -513,6 +513,14 @@ public:
 		}
 		#endif
 
+		#if ARX_HAVE_JOLT
+		{
+			auto txt = std::make_unique<TextWidget>(hFontMenu, getLocalised("system_menus_options_physics", "Physics"));
+			txt->setTargetPage(Page_OptionsPhysics);
+			addCenter(std::move(txt));
+		}
+		#endif
+
 		addBackButton(Page_None);
 		
 	}
@@ -1997,6 +2005,83 @@ private:
 
 #endif // ARX_HAVE_OPENXR
 
+#if ARX_HAVE_JOLT
+
+//! The Jolt physics options ([misc] section)
+class PhysicsOptionsMenuPage final : public MenuPage {
+
+public:
+
+	PhysicsOptionsMenuPage()
+		: MenuPage(Page_OptionsPhysics)
+	{ }
+
+	void init() override {
+
+		reserveBottom();
+
+		{
+			std::string_view label = getLocalised("system_menus_options_physics_ragdolls", "Ragdolls");
+			auto cb = std::make_unique<CheckboxWidget>(checkboxSize(), hFontMenu, label);
+			cb->setChecked(config.misc.ragdolls);
+			cb->stateChanged = [](bool checked) noexcept {
+				config.misc.ragdolls = checked;
+			};
+			addCenter(std::move(cb));
+		}
+
+		{
+			std::string_view label = getLocalised("system_menus_options_physics_items", "Item physics");
+			auto cb = std::make_unique<CheckboxWidget>(checkboxSize(), hFontMenu, label);
+			cb->setChecked(config.misc.joltItemPhysics);
+			cb->stateChanged = [](bool checked) noexcept {
+				config.misc.joltItemPhysics = checked;
+			};
+			addCenter(std::move(cb));
+		}
+
+		addCenter(std::make_unique<Spacer>(hFontMenu->getLineHeight() / 2));
+
+		{
+			// Edged weapons slice off body parts that stay, blunt ones smash them
+			std::string_view label = getLocalised("system_menus_options_physics_limb_slicing", "Limb slicing");
+			auto cb = std::make_unique<CheckboxWidget>(checkboxSize(), hFontMenu, label);
+			cb->setChecked(config.misc.limbSlicing);
+			cb->stateChanged = [this](bool checked) {
+				config.misc.limbSlicing = checked;
+				if(m_allNpcs) {
+					m_allNpcs->setEnabled(checked);
+				}
+			};
+			addCenter(std::move(cb));
+		}
+
+		{
+			// Also the NPCs whose scripts turn gore off (all humans but the Ylside)
+			std::string_view label = getLocalised("system_menus_options_physics_limb_slicing_all",
+			                                      "Limb slicing for all NPCs");
+			auto cb = std::make_unique<CheckboxWidget>(checkboxSize(), hFontMenu, label);
+			cb->setChecked(config.misc.limbSlicingAllNpcs);
+			cb->stateChanged = [](bool checked) noexcept {
+				config.misc.limbSlicingAllNpcs = checked;
+			};
+			cb->setEnabled(config.misc.limbSlicing);
+			m_allNpcs = cb.get();
+			addCenter(std::move(cb));
+		}
+
+		addBackButton(Page_Options);
+
+	}
+
+private:
+
+	Widget * m_allNpcs = nullptr;
+
+};
+
+#endif // ARX_HAVE_JOLT
+
 class InputOptionsMenuPage final : public MenuPage {
 	
 public:
@@ -2431,6 +2516,9 @@ void MainMenu::initWindowPages() {
 	m_window->add(std::make_unique<LocalizationMenuPage>());
 	#if ARX_HAVE_OPENXR
 	m_window->add(std::make_unique<VROptionsMenuPage>());
+	#endif
+	#if ARX_HAVE_JOLT
+	m_window->add(std::make_unique<PhysicsOptionsMenuPage>());
 	#endif
 
 }

@@ -92,11 +92,11 @@ static void keepSeveredPart(Entity & part) {
 /*!
  * Does a hit of this source slice (an edged weapon: sword, axe, dagger) rather than smash?
  *
- * Only with the jolt item physics: the sliced off part stays as a loose object, like the items it collides with.
+ * Only with limb slicing ([misc] limb_slicing): the sliced off part stays as a loose object.
  */
 static bool isSlicing(const Entity * source) {
 
-	if(!source || !config.misc.joltItemPhysics) {
+	if(!source || !config.misc.limbSlicing) {
 		return false;
 	}
 
@@ -464,7 +464,11 @@ void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity 
 		return;
 	}
 	
-	if(target->gameFlags & GFLAG_NOGORE) {
+	/*
+	 * The scripts turn gore off for most NPCs (SETGORE OFF in human_base: all humans but the Ylside). Edged weapons
+	 * slice them too if the player wants it ([misc] limb_slicing_all_npcs).
+	 */
+	if((target->gameFlags & GFLAG_NOGORE) && !(config.misc.limbSlicingAllNpcs && isSlicing(source))) {
 		return;
 	}
 	

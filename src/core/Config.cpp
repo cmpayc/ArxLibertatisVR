@@ -144,6 +144,8 @@ constexpr const bool
 	forceToggle = false,
 	ragdolls = true,
 	joltItemPhysics = true,
+	limbSlicing = true,
+	limbSlicingAllNpcs = false,
 	rawMouseInput = true,
 	borderTurning = true,
 	useAltRuneRecognition = true,
@@ -444,6 +446,8 @@ constexpr const std::string_view
 	forceToggle = "forcetoggle",
 	ragdolls = "ragdolls",
 	joltItemPhysics = "jolt_item_physics",
+	limbSlicing = "limb_slicing",
+	limbSlicingAllNpcs = "limb_slicing_all_npcs",
 	migration = "migration",
 	quicksaveSlots = "quicksave_slots",
 	debugLevels = "debug",
@@ -723,6 +727,8 @@ bool Config::save() {
 	writer.writeKey(Key::forceToggle, misc.forceToggle);
 	writer.writeKey(Key::ragdolls, misc.ragdolls);
 	writer.writeKey(Key::joltItemPhysics, misc.joltItemPhysics);
+	writer.writeKey(Key::limbSlicing, misc.limbSlicing);
+	writer.writeKey(Key::limbSlicingAllNpcs, misc.limbSlicingAllNpcs);
 	writer.writeKey(Key::migration, misc.migration);
 	writer.writeKey(Key::quicksaveSlots, misc.quicksaveSlots);
 	writer.writeKey(Key::debugLevels, misc.debug);
@@ -926,6 +932,8 @@ bool Config::init(const fs::path & file) {
 	misc.forceToggle = reader.getKey(Section::Misc, Key::forceToggle, Default::forceToggle);
 	misc.ragdolls = reader.getKey(Section::Misc, Key::ragdolls, Default::ragdolls);
 	misc.joltItemPhysics = reader.getKey(Section::Misc, Key::joltItemPhysics, Default::joltItemPhysics);
+	misc.limbSlicing = reader.getKey(Section::Misc, Key::limbSlicing, Default::limbSlicing);
+	misc.limbSlicingAllNpcs = reader.getKey(Section::Misc, Key::limbSlicingAllNpcs, Default::limbSlicingAllNpcs);
 	misc.migration = MigrationStatus(reader.getKey(Section::Misc, Key::migration, Default::migration));
 	misc.quicksaveSlots = std::max(reader.getKey(Section::Misc, Key::quicksaveSlots, Default::quicksaveSlots), 1);
 	misc.debug = reader.getKey(Section::Misc, Key::debugLevels, Default::debugLevels);
