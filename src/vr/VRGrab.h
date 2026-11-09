@@ -64,6 +64,12 @@ bool isVRGrabTarget(const Entity & entity);
 [[nodiscard]] bool isVRHeldEntity(const Entity & entity);
 
 /*!
+ * The object a hand holds and moves (to strike with it), nullptr if it holds none or only helps the other hand hold
+ * it (with both hands, the hand that places it)
+ */
+[[nodiscard]] Entity * getVRHeldEntity(VRHand hand);
+
+/*!
  * A hand touches an object held in the other hand: how far its wrist must move out of the object (the hand reaches
  * from the wrist to the finger tips), zero if it does not touch it. Not if this hand holds the object too.
  */

@@ -1237,6 +1237,14 @@ Vec3f getVRHeldHandCorrection(VRHand handId) {
 	return (hand.state == GrabHeld && hand.valid) ? hand.correction : Vec3f(0.f);
 }
 
+Entity * getVRHeldEntity(VRHand hand) {
+	const GrabHand & grab = g_hands[hand];
+	if(grab.state != GrabHeld || grab.secondary) {
+		return nullptr;
+	}
+	return entities.get(grab.entity);
+}
+
 bool isVRHeldEntity(const Entity & entity) {
 	for(const GrabHand & hand : g_hands) {
 		if(hand.state != GrabNone && hand.entity == entity.index()) {

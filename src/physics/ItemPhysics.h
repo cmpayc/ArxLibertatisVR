@@ -24,6 +24,7 @@
 
 #include <glm/gtc/quaternion.hpp>
 
+#include "game/GameTypes.h"
 #include "math/Types.h"
 
 class Entity;
@@ -81,6 +82,15 @@ void clearItemBodies();
  * \return true if it was stopped (the hands holding it stay with it)
  */
 bool constrainHeldItem(Entity & item, Vec3f & position, glm::quat & rotation, float seconds);
+
+/*!
+ * The living NPC a held item ran into since the last call (see constrainHeldItem), for strikes with it
+ *
+ * \param npc      The NPC
+ * \param position Where it was hit (game units)
+ * \return false if it did not run into one (in the last moment)
+ */
+bool takeHeldItemNpcHit(const Entity & item, EntityHandle & npc, Vec3f & position);
 
 //! The item is no longer held (dropped or thrown: its own body replaces the one of the hand at once)
 void releaseHeldItem(const Entity & item);

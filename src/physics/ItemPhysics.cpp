@@ -867,6 +867,20 @@ void pushRestingItem(Entity & entity, const Vec3f & velocity) {
  *
  * \return false if nothing stops it
  */
+//! A living NPC a held item ran into
+struct HeldItemNpcHit {
+	EntityHandle npc;
+	Vec3f position = Vec3f(0.f);
+	GameInstant time;
+};
+
+//! The NPC hit by the last sweeps of the held item being moved (see castHeldItem), the closest one
+HeldItemNpcHit g_sweepNpcHit;
+float g_sweepNpcHitFraction = 1.f;
+
+//! The NPCs the held items ran into, until the combat takes them (see takeHeldItemNpcHit)
+std::unordered_map<const Entity *, HeldItemNpcHit> g_heldItemNpcHits;
+
 bool castHeldItem(const JPH::Shape & shape, const Vec3f & position, const glm::quat & rotation, const Vec3f & motion,
                   float seconds, const HeldItemFilter & filter, float & fraction, Vec3f & normal) {
 
@@ -909,6 +923,12 @@ bool castHeldItem(const JPH::Shape & shape, const Vec3f & position, const glm::q
 			fraction = hit.mFraction;
 			normal = Vec3f(-axis.GetX(), -axis.GetY(), -axis.GetZ());
 			stopped = true;
+		}
+		// Hitting a living NPC with it is a strike (see VRCombat)
+		if(bodyKind(userData) == BodyKind::Npc && hit.mFraction <= g_sweepNpcHitFraction) {
+			g_sweepNpcHitFraction = hit.mFraction;
+			g_sweepNpcHit.npc = bodyEntity(userData);
+			g_sweepNpcHit.position = fromJolt(JPH::Vec3(hit.mContactPointOn2));
 		}
 	}
 
@@ -1217,6 +1237,8 @@ bool constrainHeldItem(Entity & item, Vec3f & position, glm::quat & rotation, fl
 		}
 
 		// Moved until it touches something, then along it
+		g_sweepNpcHit = HeldItemNpcHit();
+		g_sweepNpcHitFraction = 1.f;
 		Vec3f current = start;
 		Vec3f motion = position - start;
 		for(int i = 0; i < 3 && glm::length(motion) > 0.01f; i++) {
@@ -1234,6 +1256,11 @@ bool constrainHeldItem(Entity & item, Vec3f & position, glm::quat & rotation, fl
 		}
 		position = current;
 
+		if(g_sweepNpcHit.npc) {
+			g_sweepNpcHit.time = g_gameTime.now();
+			g_heldItemNpcHits[&item] = g_sweepNpcHit;
+		}
+
 	}
 
 	bodies.SetPositionAndRotation(held.body, toJolt(position), toJolt(rotation).Normalized(),
@@ -1243,7 +1270,26 @@ bool constrainHeldItem(Entity & item, Vec3f & position, glm::quat & rotation, fl
 	return stopped;
 }
 
+bool takeHeldItemNpcHit(const Entity & item, EntityHandle & npc, Vec3f & position) {
+
+	auto it = g_heldItemNpcHits.find(&item);
+	if(it == g_heldItemNpcHits.end()) {
+		return false;
+	}
+	HeldItemNpcHit hit = it->second;
+	g_heldItemNpcHits.erase(it);
+
+	// Only a recent one: the combat takes them every frame while the item is held
+	if(g_gameTime.now() - hit.time > 200ms) {
+		return false;
+	}
+	npc = hit.npc;
+	position = hit.position;
+	return true;
+}
+
 void releaseHeldItem(const Entity & item) {
+	g_heldItemNpcHits.erase(&item);
 	if(isPhysicsWorldReady()) {
 		removeExtraBody(g_heldBodies, item);
 	}
@@ -1368,6 +1414,10 @@ const std::vector<Vec3f> & getItemSurfacePoints(const Entity & /* item */) {
 
 bool constrainHeldItem(Entity & /* item */, Vec3f & /* position */, glm::quat & /* rotation */,
                        float /* seconds */) {
+	return false;
+}
+
+bool takeHeldItemNpcHit(const Entity & /* item */, EntityHandle & /* npc */, Vec3f & /* position */) {
 	return false;
 }
 

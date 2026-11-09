@@ -46,6 +46,7 @@
 #include "math/Random.h"
 #include "math/RandomVector.h"
 #include "physics/Collisions.h"
+#include "physics/ItemPhysics.h"
 #include "physics/Projectile.h"
 #include "scene/LinkedObject.h"
 #include "scene/GameSound.h"
@@ -388,6 +389,88 @@ void updateWeaponSwing(Entity & io, Entity & weapon, WeaponType type, float dt) 
 
 }
 
+/*!
+ * A punch lands (with the fist, or with an object held in the hand): the game's punch damage
+ *
+ * \param target   What is hit, if known
+ * \param position Where
+ * \param material What hits it (the fist is flesh)
+ * \param maxRatio The strongest it can be (see strikeRatio)
+ * \return true if it hit
+ */
+bool landPunch(Entity & io, VRHand hand, Swing & swing, Entity * target, const Vec3f & position, Material material,
+               float maxRatio = 1.f) {
+
+	player.m_strikeAimRatio = std::min(strikeRatio(swing, FistSwing), maxRatio);
+	float damage = (player.m_miscFull.damages + 1.f) * player.m_strikeAimRatio;
+	bool hit = false;
+	if(entities.get(player.equiped[EQUIP_SLOT_WEAPON])) {
+		// The weapon is in its sheath: punch without its damage bonus (the game's punches use the full attack)
+		if(target && (target->ioflags & IO_NPC)) {
+			Vec3f at = position;
+			ARX_EQUIPMENT_ComputeDamages(&io, target, getBareHandRatio(), &at);
+			hit = true;
+		}
+	} else {
+		hit = tryToDoDamage(position, damage, 40.f, io);
+	}
+	if(!hit) {
+		return false;
+	}
+
+	swing.hit = true;
+	ParticleSparkSpawnContinous(position, unsigned(damage), Color3f(0.45f, 0.1f, 0.f).toRGB());
+	if(target) {
+		ARX_SOUND_PlayCollision(target->material, material, 1.f, 1.f, position, nullptr);
+	}
+	landStrike(io, hand);
+	return true;
+}
+
+/*!
+ * Striking with an object held in a hand (a chair, a bottle): a punch, when the object runs into a living NPC during
+ * a swing of the hand (see physics::takeHeldItemNpcHit: its real shape against the bones of the NPC)
+ */
+void updateHeldItemSwing(Entity & io, VRHand hand, Entity & item, float dt) {
+
+	const VRHandState & state = g_vr->getInput().getHand(hand);
+	Swing & swing = g_swings[hand];
+
+	EntityHandle npc;
+	Vec3f position;
+	bool touched = physics::takeHeldItemNpcHit(item, npc, position); // Taken every frame: no old hits later
+
+	if(updateSwing(swing, state.grip.position, dt)) {
+		startStrike(io, WEAPON_BARE, hand);
+	}
+	if(!swing.active || swing.hit || !touched) {
+		return;
+	}
+
+	Entity * target = entities.get(npc);
+	if(!target || !(target->ioflags & IO_NPC) || target->_npcdata->lifePool.current <= 0.f) {
+		return;
+	}
+
+	/*
+	 * Like a normal punch at most: objects are swung in wide fast arcs, which made every hit a fully charged one (5
+	 * times a normal punch: a goblin died of one hit with a stool, two punches, user). And not again at once: the
+	 * object stays against the NPC after the hit, the hand jerking there started new swings.
+	 */
+	const float MaxHeldItemRatio = 0.2f;
+	const GameDuration HeldItemHitInterval = 500ms;
+	static GameInstant lastHit[VRHandCount];
+	if(g_gameTime.now() - lastHit[hand] < HeldItemHitInterval) {
+		swing.hit = true;
+		return;
+	}
+
+	Material material = (item.material != MATERIAL_NONE) ? item.material : MATERIAL_WOOD;
+	if(landPunch(io, hand, swing, target, position, material, MaxHeldItemRatio)) {
+		lastHit[hand] = g_gameTime.now();
+	}
+}
+
 void updateFistSwings(Entity & io, float dt) {
 
 	for(size_t i = 0; i < VRHandCount; i++) {
@@ -407,6 +490,10 @@ void updateFistSwings(Entity & io, float dt) {
 		 * (isVRGrabbing): only objects really held count.
 		 */
 		bool holding = (hand == mainHand()) ? isVRGrabbingDirectly() : isVROffHandGrabbing();
+		if(Entity * item = getVRHeldEntity(hand); item && !g_vr->isBookInHand()) {
+			updateHeldItemSwing(io, hand, *item, dt); // Strikes with what it holds are punches
+			continue;
+		}
 		bool free = isVRFist(hand) && !holding && !g_vr->isBookInHand(); // The book needs both hands
 		if(updateSwing(swing, state.grip.position, dt)) {
 			if(free) {
@@ -433,27 +520,7 @@ void updateFistSwings(Entity & io, float dt) {
 			continue;
 		}
 
-		player.m_strikeAimRatio = strikeRatio(swing, FistSwing);
-		float damage = (player.m_miscFull.damages + 1.f) * player.m_strikeAimRatio;
-		bool hit = false;
-		if(entities.get(player.equiped[EQUIP_SLOT_WEAPON])) {
-			// The weapon is in its sheath: punch without its damage bonus (the game's punches use the full attack)
-			if(target && (target->ioflags & IO_NPC)) {
-				Vec3f position = sphere.origin;
-				ARX_EQUIPMENT_ComputeDamages(&io, target, getBareHandRatio(), &position);
-				hit = true;
-			}
-		} else {
-			hit = tryToDoDamage(sphere.origin, damage, 40.f, io);
-		}
-		if(hit) {
-			swing.hit = true;
-			ParticleSparkSpawnContinous(sphere.origin, unsigned(damage), Color3f(0.45f, 0.1f, 0.f).toRGB());
-			if(target) {
-				ARX_SOUND_PlayCollision(target->material, MATERIAL_FLESH, 1.f, 1.f, sphere.origin, nullptr);
-			}
-			landStrike(io, hand);
-		}
+		landPunch(io, hand, swing, target, sphere.origin, MATERIAL_FLESH);
 
 	}
 
@@ -1113,6 +1180,14 @@ void updateVRCombat() {
 	}
 
 	updateWeaponSwing(*io, *weapon, type, dt);
+
+	// The other hand strikes with what it holds
+	const VRHand otherHand = (getVRWeaponHand() == VRHandLeft) ? VRHandRight : VRHandLeft;
+	if(Entity * item = getVRHeldEntity(otherHand)) {
+		updateHeldItemSwing(*io, otherHand, *item, dt);
+	} else {
+		g_swings[otherHand] = Swing();
+	}
 
 }
 
