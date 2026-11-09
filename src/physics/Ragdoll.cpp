@@ -26,6 +26,7 @@
 #include "physics/JoltWorld.h"
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
@@ -34,6 +35,7 @@
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+#include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Constraints/SwingTwistConstraint.h>
 #include <Jolt/Physics/Ragdoll/Ragdoll.h>
 #include <Jolt/Skeleton/Skeleton.h>
@@ -219,6 +221,62 @@ JPH::RefConst<JPH::Shape> createBoneShape(const EERIE_3DOBJ & object, VertexGrou
 	return result.Get();
 }
 
+/*!
+ * The human skeleton (human_base: humans, goblins, ...): the bones of each real segment move as one body, with the
+ * joints where the real ones are
+ *
+ * Built from the skeleton alone, the lower arm was split at the wrist, the hand and the finger tips (it bent in
+ * several places), the elbow moved with the upper arm, one ankle had a body and the other not, and the masses came
+ * from the volumes of thin hulls (a shin 17 kg, the pelvis 2 kg, a finger tip 6 g).
+ */
+struct HumanRig {
+
+	enum Segment { Pelvis, Chest, Head, RightUpperArm, RightForearm, LeftUpperArm, LeftForearm,
+	               RightThigh, RightShin, LeftThigh, LeftShin, SegmentCount };
+
+	//! The bone of each segment: its origin is the joint to the parent segment
+	VertexGroupId segment[SegmentCount];
+
+	//! The bone that ends each limb segment (the wrist for the forearm, the ankle for the shin), for the hinges
+	VertexGroupId rightWrist, leftWrist, rightAnkle, leftAnkle, rightHip, leftHip, chestTop;
+
+};
+
+//! Masses of the segments (kg) for a 70 kg body, the forearms with the hands, the shins with the feet
+constexpr float HumanMass[HumanRig::SegmentCount] = { 10.f, 22.f, 5.f, 2.2f, 1.7f, 2.2f, 1.7f, 8.f, 4.5f, 8.f, 4.5f };
+
+[[nodiscard]] VertexGroupId findBone(const EERIE_3DOBJ & object, std::string_view name) {
+	for(VertexGroupId bone : object.grouplist.handles()) {
+		if(object.grouplist[bone].name == name) {
+			return bone;
+		}
+	}
+	return { };
+}
+
+//! \return false if the skeleton is not the human one
+[[nodiscard]] bool findHumanRig(const EERIE_3DOBJ & object, HumanRig & rig) {
+
+	const char * names[HumanRig::SegmentCount] = { "all", "chest", "head", "right_arm", "right_elbow", "left_arm",
+	                                               "left_elbow", "right_hip", "right_knee", "left_hip", "left_knee" };
+	for(size_t i = 0; i < HumanRig::SegmentCount; i++) {
+		rig.segment[i] = findBone(object, names[i]);
+		if(!rig.segment[i]) {
+			return false;
+		}
+	}
+
+	rig.rightWrist = findBone(object, "right_wrist");
+	rig.leftWrist = findBone(object, "left_wrist");
+	rig.rightAnkle = findBone(object, "right_ankle");
+	rig.leftAnkle = findBone(object, "left_ankle");
+	rig.rightHip = rig.segment[HumanRig::RightThigh];
+	rig.leftHip = rig.segment[HumanRig::LeftThigh];
+	rig.chestTop = findBone(object, "neck");
+
+	return rig.rightWrist && rig.leftWrist && rig.rightAnkle && rig.leftAnkle && rig.chestTop;
+}
+
 void stopSimulation(RagdollInstance & instance) {
 	if(instance.ragdoll) {
 		instance.ragdoll->RemoveFromPhysicsSystem();
@@ -230,6 +288,116 @@ void stopSimulation(RagdollInstance & instance) {
 
 JPH::RefConst<JPH::Shape> detail::boneShape(const EERIE_3DOBJ & object, VertexGroupId bone, float scale) {
 	return createBoneShape(object, bone, scale);
+}
+
+namespace {
+
+[[nodiscard]] JPH::Vec3 toVec(const Vec3f & v) {
+	return JPH::Vec3(v.x, v.y, v.z);
+}
+
+/*!
+ * A swing twist joint whose swing cone is centered on a direction other than the one of the part in the rest pose
+ * (the model is in a T pose, the arms do not hang down)
+ */
+JPH::Ref<JPH::TwoBodyConstraintSettings> createSwingTwist(JPH::Vec3 pivot, Vec3f part, Vec3f center,
+                                                             Vec3f plane, float cone, float twist, float mass) {
+
+	part = glm::normalize(part);
+	center = glm::normalize(center);
+	plane = glm::normalize(plane - part * glm::dot(plane, part));
+	// The plane axis of the parent turns with the center of the cone
+	glm::quat turn(part, center);
+
+	JPH::Ref<JPH::SwingTwistConstraintSettings> joint = new JPH::SwingTwistConstraintSettings;
+	joint->mSpace = JPH::EConstraintSpace::WorldSpace;
+	joint->mPosition1 = joint->mPosition2 = JPH::RVec3(pivot);
+	joint->mTwistAxis1 = toVec(center);
+	joint->mPlaneAxis1 = toVec(glm::normalize(turn * plane));
+	joint->mTwistAxis2 = toVec(part);
+	joint->mPlaneAxis2 = toVec(plane);
+	joint->mNormalHalfConeAngle = glm::radians(cone);
+	joint->mPlaneHalfConeAngle = glm::radians(cone);
+	joint->mTwistMinAngle = -glm::radians(twist);
+	joint->mTwistMaxAngle = glm::radians(twist);
+	joint->mMaxFrictionTorque = 0.5f * mass;
+	return JPH::Ref<JPH::TwoBodyConstraintSettings>(joint.GetPtr());
+}
+
+/*!
+ * A hinge (elbow, knee) that bends one way only: positive angles turn the part towards the bend direction
+ *
+ * \param part  From the joint to the end of the part (rest pose)
+ * \param bend  Where the part goes when the joint bends
+ */
+JPH::Ref<JPH::TwoBodyConstraintSettings> createHinge(JPH::Vec3 pivot, Vec3f part, Vec3f bend, float maxAngle,
+                                                   float mass) {
+
+	part = glm::normalize(part);
+	// Turning the part around this axis by a positive angle moves it towards the bend direction
+	Vec3f axis = glm::normalize(glm::cross(part, bend));
+
+	JPH::Ref<JPH::HingeConstraintSettings> joint = new JPH::HingeConstraintSettings;
+	joint->mSpace = JPH::EConstraintSpace::WorldSpace;
+	joint->mPoint1 = joint->mPoint2 = JPH::RVec3(pivot);
+	joint->mHingeAxis1 = joint->mHingeAxis2 = toVec(axis);
+	joint->mNormalAxis1 = joint->mNormalAxis2 = toVec(part);
+	joint->mLimitsMin = -glm::radians(3.f);
+	joint->mLimitsMax = glm::radians(maxAngle);
+	joint->mMaxFrictionTorque = 0.5f * mass;
+	return JPH::Ref<JPH::TwoBodyConstraintSettings>(joint.GetPtr());
+}
+
+} // anonymous namespace
+
+/*!
+ * The joint of a human segment to its parent, in the rest pose of the model (T pose, model space, meters, Y down,
+ * facing -Z): anatomical limits instead of the same loose cone everywhere (the body twisted unnaturally)
+ */
+JPH::Ref<JPH::TwoBodyConstraintSettings> createHumanJoint(const HumanRig & rig, VertexGroupId bone, JPH::Vec3 pivot,
+                                                         const std::function<Vec3f(VertexGroupId)> & restPoint,
+                                                         float mass) {
+
+	const Vec3f forward(0.f, 0.f, -1.f);
+	const Vec3f down(0.f, 1.f, 0.f);
+	const Vec3f side(1.f, 0.f, 0.f);
+	const Vec3f joint(pivot.GetX(), pivot.GetY(), pivot.GetZ());
+
+	auto is = [&](HumanRig::Segment segment) { return bone == rig.segment[segment]; };
+
+	if(is(HumanRig::Chest)) {
+		// The spine: bends a little, hardly twists
+		return createSwingTwist(pivot, -down, -down, forward, 25.f, 15.f, mass);
+	}
+	if(is(HumanRig::Head)) {
+		return createSwingTwist(pivot, -down, -down, forward, 35.f, 45.f, mass);
+	}
+	if(is(HumanRig::RightUpperArm) || is(HumanRig::LeftUpperArm)) {
+		// Centered between the T pose and hanging down, a little forward
+		VertexGroupId elbow = is(HumanRig::RightUpperArm) ? rig.segment[HumanRig::RightForearm]
+		                                                  : rig.segment[HumanRig::LeftForearm];
+		Vec3f arm = restPoint(elbow) - joint;
+		Vec3f center = glm::normalize(arm) + down + forward * 0.3f;
+		return createSwingTwist(pivot, arm, center, forward, 80.f, 40.f, mass);
+	}
+	if(is(HumanRig::RightForearm) || is(HumanRig::LeftForearm)) {
+		VertexGroupId wrist = is(HumanRig::RightForearm) ? rig.rightWrist : rig.leftWrist;
+		return createHinge(pivot, restPoint(wrist) - joint, forward, 145.f, mass);
+	}
+	if(is(HumanRig::RightThigh) || is(HumanRig::LeftThigh)) {
+		// Centered forward: the leg swings far forward, little backward
+		VertexGroupId knee = is(HumanRig::RightThigh) ? rig.segment[HumanRig::RightShin]
+		                                              : rig.segment[HumanRig::LeftShin];
+		Vec3f thigh = restPoint(knee) - joint;
+		Vec3f center = glm::normalize(thigh) + forward * 0.6f;
+		return createSwingTwist(pivot, thigh, center, side, 50.f, 25.f, mass);
+	}
+	if(is(HumanRig::RightShin) || is(HumanRig::LeftShin)) {
+		VertexGroupId ankle = is(HumanRig::RightShin) ? rig.rightAnkle : rig.leftAnkle;
+		return createHinge(pivot, restPoint(ankle) - joint, -forward, 140.f, mass);
+	}
+
+	return nullptr;
 }
 
 bool startRagdoll(Entity & entity, const Entity * killer) {
@@ -329,6 +497,61 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 	// Parts cut off before it died (or by the killing hit) have no bodies: they were sliced off or smashed
 	const std::vector<bool> visible = getVisibleVertices(object);
 
+	auto restPoint = [&](VertexGroupId bone) {
+		return object.vertexlist[object.grouplist[bone].origin].v * scale / UnitsPerMeter;
+	};
+
+	/*
+	 * Human: the segments get bodies, every other bone moves with the segment it belongs to, and the shape of a
+	 * segment is the hull of the vertices of all its bones
+	 */
+	HumanRig human;
+	const bool isHuman = findHumanRig(object, human);
+	std::vector<JPH::RefConst<JPH::Shape>> humanShapes(count);
+	std::vector<float> humanMass(count, 0.f);
+	if(isHuman) {
+		std::vector<int> segmentOfBone(count, -1);
+		for(size_t s = 0; s < HumanRig::SegmentCount; s++) {
+			segmentOfBone[size_t(human.segment[s])] = int(s);
+		}
+		std::vector<std::vector<Vec3f>> points(HumanRig::SegmentCount);
+		// The pelvis band: the root bone also owns some vertices all over the body (feet, shoulders)
+		const float pelvisTop = restPoint(human.segment[HumanRig::Chest]).y - 0.06f;
+		const float pelvisBottom = restPoint(human.rightHip).y + 0.12f;
+		for(VertexGroupId bone : order) {
+			VertexGroupId owner = bone;
+			while(segmentOfBone[size_t(owner)] < 0) {
+				owner = parentOf(owner);
+			}
+			int segment = segmentOfBone[size_t(owner)];
+			for(VertexId vertex : getBoneVertices(object, bone, visible)) {
+				Vec3f p = object.vertexlocal[vertex] * scale / UnitsPerMeter;
+				if(segment == HumanRig::Pelvis && (p.y < pelvisTop || p.y > pelvisBottom)) {
+					continue;
+				}
+				points[size_t(segment)].push_back(p);
+			}
+		}
+		for(size_t s = 0; s < HumanRig::SegmentCount; s++) {
+			VertexGroupId bone = human.segment[s];
+			humanMass[size_t(bone)] = HumanMass[s] * scale * scale * scale;
+			const std::vector<Vec3f> & segmentPoints = points[s];
+			if(segmentPoints.size() < 4) {
+				continue; // Cut off: no body (the root gets a box below)
+			}
+			JPH::Array<JPH::Vec3> hull;
+			size_t stride = (segmentPoints.size() + MaxHullPoints - 1) / MaxHullPoints;
+			for(size_t i = 0; i < segmentPoints.size(); i += stride) {
+				hull.push_back(JPH::Vec3(segmentPoints[i].x, segmentPoints[i].y, segmentPoints[i].z));
+			}
+			JPH::ConvexHullShapeSettings settings(hull, 0.01f);
+			JPH::ShapeSettings::ShapeResult result = settings.Create();
+			if(!result.HasError()) {
+				humanShapes[size_t(bone)] = result.Get();
+			}
+		}
+	}
+
 	JPH::Ref<JPH::Skeleton> joltSkeleton = new JPH::Skeleton;
 	JPH::Ref<JPH::RagdollSettings> settings = new JPH::RagdollSettings;
 	settings->mSkeleton = joltSkeleton;
@@ -337,7 +560,8 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 
 	for(VertexGroupId bone : order) {
 
-		JPH::RefConst<JPH::Shape> shape = createBoneShape(object, bone, scale, &visible);
+		JPH::RefConst<JPH::Shape> shape = isHuman ? humanShapes[size_t(bone)]
+		                                          : createBoneShape(object, bone, scale, &visible);
 		if(!shape && bone == root) {
 			// The root holds everything together: it always has a body
 			shape = new JPH::BoxShape(JPH::Vec3::sReplicate(0.05f * scale));
@@ -381,6 +605,12 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 		part.mAngularDamping = 0.6f;
 
 		float mass = shape->GetMassProperties().mMass;
+		if(isHuman && humanMass[size_t(bone)] > 0.f) {
+			// Real proportions: the volumes of the hulls are far off (thin arms, loose clothes on the legs)
+			mass = humanMass[size_t(bone)];
+			part.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+			part.mMassPropertiesOverride.mMass = mass;
+		}
 		bodyMass.push_back(mass);
 		totalMass += mass;
 
@@ -398,6 +628,13 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 		VertexGroupId parent = instance->boneOfBody[size_t(parentBody)];
 
 		JPH::Vec3 pivot = restPosition(bone);
+
+		if(isHuman) {
+			settings->mParts[body].mToParent = createHumanJoint(human, bone, pivot, restPoint, bodyMass[body]);
+			if(settings->mParts[body].mToParent) {
+				continue;
+			}
+		}
 
 		// Twist around the line from the joint to the center of the part
 		JPH::Vec3 axis = settings->mParts[body].GetShape()->GetCenterOfMass();
