@@ -47,6 +47,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "physics/Collisions.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <limits>
 
 #include <boost/range/adaptor/strided.hpp>
@@ -660,8 +661,8 @@ static void handlePropCollision(Entity & source, Entity & target, bool & dealt) 
  * An item that already overlaps the character where it stands (it landed there) does not block it, so that it can
  * walk out.
  */
-static void CheckAnythingInCylinder_Obstacle(const Cylinder & cylinder, const Entity & source, const Entity & item,
-                                             float & anything) {
+static void CheckAnythingInCylinder_Obstacle(const Cylinder & cylinder, const Entity & source, Entity & item,
+                                             CollisionFlags flags, float & anything) {
 
 	// Points all over its surface (not only the vertices, with a large margin): it blocks where it really is
 	const std::vector<Vec3f> & surface = physics::getItemSurfacePoints(item);
@@ -694,9 +695,37 @@ static void CheckAnythingInCylinder_Obstacle(const Cylinder & cylinder, const En
 		blocks = blocks || SphereInCylinder(tested, sphere);
 	}
 
-	if(blocks) {
-		anything = std::min(anything, cylinder.origin.y + cylinder.height);
+	if(!blocks) {
+		return;
 	}
+
+	/*
+	 * An NPC walking into it pushes it away instead (it got stuck at a stool, user): launched gently away from the
+	 * NPC, it does not block this step. Only when the NPC really moves (not the tests of the path finding), at most
+	 * every 0.3 s per item.
+	 */
+	if((source.ioflags & IO_NPC) && &source != entities.player() && !(flags & CFLAG_JUST_TEST)) {
+		static std::unordered_map<size_t, GameInstant> s_pushed;
+		GameInstant now = g_gameTime.now();
+		auto it = s_pushed.find(size_t(item.index()));
+		if(it != s_pushed.end() && now - it->second < 300ms) {
+			return; // Being pushed: it moves out of the way
+		}
+		Vec3f away = item.pos - source.pos;
+		away.y = 0.f;
+		away = (glm::length(away) > 1.f) ? glm::normalize(away) : angleToVectorXZ(source.angle.getYaw());
+		const float PushSpeed = 130.f; // units per second
+		const float Lift = 40.f;
+		if(physics::launchItem(item, away * PushSpeed + Vec3f(0.f, -Lift, 0.f))) { // Y points down
+			s_pushed[size_t(item.index())] = now;
+			for(auto old = s_pushed.begin(); old != s_pushed.end();) {
+				old = (now - old->second > 5s) ? s_pushed.erase(old) : std::next(old);
+			}
+			return;
+		}
+	}
+
+	anything = std::min(anything, cylinder.origin.y + cylinder.height);
 
 }
 
@@ -810,7 +839,7 @@ static void CheckAnythingInCylinder_Inner(const Cylinder & cylinder, Entity * so
 	
 	if((target->ioflags & IO_ITEM) && source && ((source->ioflags & IO_NPC) || source == entities.player())
 	   && physics::isMovementObstacle(*target)) {
-		CheckAnythingInCylinder_Obstacle(cylinder, *source, *target, anything);
+		CheckAnythingInCylinder_Obstacle(cylinder, *source, *target, flags, anything);
 		return;
 	}
 
