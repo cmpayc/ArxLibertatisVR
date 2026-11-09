@@ -735,10 +735,22 @@ static bool TriangleNearAxis(const Vec3f (&triangle)[3], const Vec2f & axis, flo
  * VR: a fixed entity (table, chair, door) blocks the body of the player where its faces really are, instead of
  * spheres of 23 cm around its vertices (and the wide player cylinder): the player can step up to it
  */
+/*!
+ * Bars and gates (the portcullis of the first cell of the prison): thin with gaps, the narrow body fitted through them.
+ * Against them it is as wide as the shoulders.
+ */
+static const float PlayerBarsRadius = 20.f;
+
+[[nodiscard]] static bool isBarsEntity(const Entity & entity) {
+	const std::string & name = entity.className();
+	return name.find("portcullis") != std::string::npos || name.find("porticullis") != std::string::npos
+	       || name.find("grid") != std::string::npos || name.find("jail") != std::string::npos;
+}
+
 static void CheckAnythingInCylinder_Furniture(const Cylinder & cylinder, Entity & source, CollisionFlags flags,
                                               Entity & target, float & anything) {
 
-	const float radius = std::min(cylinder.radius, PlayerBodyRadius);
+	const float radius = std::min(cylinder.radius, isBarsEntity(target) ? PlayerBarsRadius : PlayerBodyRadius);
 	const float top = cylinder.origin.y + cylinder.height;
 	const float bottom = cylinder.origin.y;
 	const Vec2f axis = getXZ(cylinder.origin);

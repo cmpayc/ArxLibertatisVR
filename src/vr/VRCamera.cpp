@@ -27,7 +27,10 @@
 
 #include "core/Config.h"
 #include "game/Camera.h"
+#include "game/Entity.h"
+#include "game/EntityManager.h"
 #include "game/Player.h"
+#include "graphics/data/Mesh.h"
 #include "graphics/Math.h"
 #include "graphics/Raycast.h"
 #include "graphics/StereoView.h"
@@ -172,6 +175,87 @@ void resetVRTracking() {
 	if(g_vr) {
 		g_vr->resetUIPlacement();
 	}
+}
+
+namespace {
+
+//! Where a segment first hits a fixed entity (bars, doors, furniture), as a fraction of it
+bool raycastFixedEntities(const Vec3f & start, const Vec3f & end, float & fraction) {
+
+	const Vec3f direction = end - start;
+	const Vec3f low = glm::min(start, end);
+	const Vec3f high = glm::max(start, end);
+	bool found = false;
+	fraction = 1.f;
+
+	for(const Entity & entity : entities) {
+		if(!(entity.ioflags & IO_FIX) || (entity.ioflags & IO_NO_COLLISIONS) || !entity.obj
+		   || entity.show != SHOW_FLAG_IN_SCENE
+		   || glm::any(glm::lessThan(entity.bbox3D.max, low)) || glm::any(glm::greaterThan(entity.bbox3D.min, high))) {
+			continue;
+		}
+		const auto & vertices = entity.obj->vertexWorldPositions;
+		for(const EERIE_FACE & face : entity.obj->facelist) {
+			if(face.facetype & POLY_HIDE) {
+				continue;
+			}
+			// Moller-Trumbore, both sides
+			const Vec3f & a = vertices[face.vid[0]].v;
+			Vec3f ab = vertices[face.vid[1]].v - a;
+			Vec3f ac = vertices[face.vid[2]].v - a;
+			Vec3f p = glm::cross(direction, ac);
+			float det = glm::dot(ab, p);
+			if(std::abs(det) < 1e-6f) {
+				continue;
+			}
+			Vec3f s = start - a;
+			float u = glm::dot(s, p) / det;
+			if(u < 0.f || u > 1.f) {
+				continue;
+			}
+			Vec3f q = glm::cross(s, ab);
+			float v = glm::dot(direction, q) / det;
+			if(v < 0.f || u + v > 1.f) {
+				continue;
+			}
+			float t = glm::dot(ac, q) / det;
+			if(t >= 0.f && t < fraction) {
+				fraction = t;
+				found = true;
+			}
+		}
+	}
+
+	return found;
+}
+
+} // anonymous namespace
+
+/*!
+ * How far the head may lean from the body before it is stopped (10 cm before walls and fixed entities)
+ */
+static float getAllowedLean(const Vec3f & origin, const Vec3f & eyes) {
+
+	Vec3f lean = eyes - origin;
+	float length = glm::length(lean);
+	if(length <= 1.f) {
+		return length;
+	}
+	Vec3f end = eyes + lean / length * 10.f;
+
+	float allowed = length;
+	if(RaycastResult hit = raycastScene(origin, end, POLY_TRANS, RaycastIgnorePlayer)) {
+		allowed = std::min(allowed, std::max(glm::distance(origin, hit.pos) - 10.f, 0.f));
+	}
+	/*
+	 * Also fixed entities: the head went through the bars of the first prison cell (a portcullis entity, the body
+	 * stops at it but the lean of the head is not moved through collisions)
+	 */
+	float fraction;
+	if(raycastFixedEntities(origin, end, fraction)) {
+		allowed = std::min(allowed, std::max(glm::distance(origin, end) * fraction - 10.f, 0.f));
+	}
+	return allowed;
 }
 
 bool prepareVRCamera(Camera & cam, const Rect & viewport) {
@@ -336,13 +420,11 @@ bool prepareVRCamera(Camera & cam, const Rect & viewport) {
 		Vec3f lean = eyes - origin;
 		float leanLength = glm::length(lean);
 		if(leanLength > 1.f) {
-			if(RaycastResult hit = raycastScene(origin, eyes + lean / leanLength * 10.f, POLY_TRANS, RaycastIgnorePlayer)) {
-				float allowed = std::max(glm::distance(origin, hit.pos) - 10.f, 0.f);
-				if(allowed < leanLength) {
-					Vec3f correction = lean / leanLength * (leanLength - allowed);
-					eyePosition[0] -= correction;
-					eyePosition[1] -= correction;
-				}
+			float allowed = getAllowedLean(origin, eyes);
+			if(allowed < leanLength) {
+				Vec3f correction = lean / leanLength * (leanLength - allowed);
+				eyePosition[0] -= correction;
+				eyePosition[1] -= correction;
 			}
 		}
 	}
@@ -606,11 +688,8 @@ bool getVRHeadPose(Vec3f & position, glm::mat3x3 & rotation) {
 	Vec3f lean = position - g_trackingToWorld.origin;
 	float distance = glm::length(lean);
 	if(distance > 1.f) {
-		if(RaycastResult hit = raycastScene(g_trackingToWorld.origin, position + lean / distance * 10.f,
-		                                   POLY_TRANS, RaycastIgnorePlayer)) {
-			float allowed = std::max(glm::distance(g_trackingToWorld.origin, hit.pos) - 10.f, 0.f);
-			position = g_trackingToWorld.origin + lean * (std::min(distance, allowed) / distance);
-		}
+		float allowed = getAllowedLean(g_trackingToWorld.origin, position);
+		position = g_trackingToWorld.origin + lean * (std::min(distance, allowed) / distance);
 	}
 	return true;
 }
