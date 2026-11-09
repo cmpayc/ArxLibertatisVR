@@ -35,6 +35,7 @@
 #include "core/Config.h"
 #include "core/Core.h"
 #include "game/Entity.h"
+#include "game/EntityManager.h"
 #include "game/Equipment.h"
 #include "game/Player.h"
 #include "graphics/GraphicsTypes.h"
@@ -1165,8 +1166,256 @@ void closestPointsOfSegments(const Vec3f & p0, const Vec3f & p1, const Vec3f & q
  * \param weapons true for the hands holding a melee weapon
  * \param push    Set to how far each wrist is moved out of the weapon in the other hand
  */
+//! The wrists as wanted last frame (with their pushes): to move what was drawn then with the hands (see ShieldDisc)
+struct DrawnWrist {
+	bool valid = false;
+	Vec3f position = Vec3f(0.f);
+	glm::quat orientation = quat_identity();
+};
+DrawnWrist g_drawnWrists[VRHandCount];
+
+//! A point drawn last frame with a hand, moved with that hand to where it is wanted now
+Vec3f followHand(VRHand hand, const Vec3f & drawn, const Vec3f & wrist, const glm::quat & orientation) {
+	const DrawnWrist & last = g_drawnWrists[hand];
+	if(!last.valid) {
+		return drawn;
+	}
+	return wrist + orientation * (glm::inverse(last.orientation) * (drawn - last.position));
+}
+
+/*!
+ * The shield on the left forearm with its real shape: its triangles as drawn last frame, moved with the left hand to
+ * where it is now, and the side it faces (as a disc as wide as its corners, the sword was stopped far from the long
+ * edges of a long shield and jumped back, user)
+ */
+struct ShieldShape {
+	bool valid = false;
+	Vec3f center = Vec3f(0.f);
+	Vec3f normal = Vec3f(0.f);
+	std::vector<Vec3f> triangles; // Three corners each
+	glm::quat frame = quat_identity(); //!< Of the left wrist: turns directions kept relative to the shield
+};
+
+ShieldShape getShieldShape(const Vec3f & wrist, const glm::quat & orientation) {
+
+	ShieldShape shape;
+	Entity * shield = entities.get(player.equiped[EQUIP_SLOT_SHIELD]);
+	if(!shield || !shield->obj || shield->obj->vertexWorldPositions.size() != shield->obj->vertexlist.size()
+	   || shield->obj->vertexWorldPositions.empty() || !g_drawnWrists[VRHandLeft].valid) {
+		return shape;
+	}
+	const auto & vertices = shield->obj->vertexWorldPositions;
+
+	Vec3f center(0.f);
+	for(const EERIE_VERTEX & vertex : vertices) {
+		center += vertex.v;
+	}
+	center /= float(vertices.size());
+
+	// The faces turned the same way (the winding is not reliable), weighted by their size
+	Vec3f normal(0.f);
+	for(const EERIE_FACE & face : shield->obj->facelist) {
+		Vec3f n = glm::cross(vertices[face.vid[1]].v - vertices[face.vid[0]].v,
+		                     vertices[face.vid[2]].v - vertices[face.vid[0]].v);
+		normal += (glm::dot(n, normal) < 0.f) ? -n : n;
+	}
+	if(glm::length(normal) < 0.001f) {
+		return shape;
+	}
+	normal = glm::normalize(normal);
+
+	shape.center = followHand(VRHandLeft, center, wrist, orientation);
+	shape.frame = orientation;
+	shape.normal = glm::normalize(orientation * (glm::inverse(g_drawnWrists[VRHandLeft].orientation) * normal));
+	shape.triangles.reserve(shield->obj->facelist.size() * 3);
+	for(const EERIE_FACE & face : shield->obj->facelist) {
+		for(VertexId vertex : face.vid) {
+			shape.triangles.push_back(followHand(VRHandLeft, vertices[vertex].v, wrist, orientation));
+		}
+	}
+	shape.valid = !shape.triangles.empty();
+	return shape;
+}
+
+/*!
+ * How high a point is above the surface of the shield on the given side (cm), if it is over the shield: the height
+ * above the triangle under it (curved shields), the nearest one
+ */
+bool getHeightOverShield(const ShieldShape & shape, const Vec3f & point, float side, float & height) {
+
+	/*
+	 * Seen along the direction the shield faces, the same for all its faces: along the tilted faces of a curved
+	 * shield, points far beside it were over it, deep in it (the tip of the sword 58 cm from its middle, 40 cm "in"
+	 * it: the sword collided 30-40 cm away, user, measured)
+	 */
+	const float MaxDepth = 30.f; // cm behind the surface: deeper is not in the shield (passing behind the arm)
+	const Vec3f & normal = shape.normal;
+	bool over = false;
+	float nearest = std::numeric_limits<float>::max();
+	for(size_t i = 0; i + 2 < shape.triangles.size(); i += 3) {
+		const Vec3f & a = shape.triangles[i];
+		Vec3f ab = shape.triangles[i + 1] - a;
+		Vec3f ac = shape.triangles[i + 2] - a;
+		Vec3f n = glm::cross(ab, ac);
+		float facing = glm::dot(n, normal);
+		if(std::abs(facing) < 1e-4f) {
+			continue; // Edge-on: the rim
+		}
+		// Where the line through the point along the normal of the shield meets the plane of the face
+		float t = glm::dot(a - point, n) / facing;
+		Vec3f q = point + normal * t - a;
+		float d00 = glm::dot(ab, ab), d01 = glm::dot(ab, ac), d11 = glm::dot(ac, ac);
+		float d20 = glm::dot(q, ab), d21 = glm::dot(q, ac);
+		float denominator = d00 * d11 - d01 * d01;
+		if(std::abs(denominator) < 1e-6f) {
+			continue;
+		}
+		float v = (d11 * d20 - d01 * d21) / denominator;
+		float w = (d00 * d21 - d01 * d20) / denominator;
+		if(v < 0.f || w < 0.f || v + w > 1.f) {
+			continue;
+		}
+		float h = -t * side; // Above the face on the side of the wrist
+		if(h < -MaxDepth) {
+			continue;
+		}
+		if(std::abs(h) < nearest) {
+			nearest = std::abs(h);
+			height = h;
+			over = true;
+		}
+	}
+	return over;
+}
+
+/*!
+ * How far a hand (or its weapon) must move out of the shield: along the direction the shield faces, to the side
+ * the wrist is on
+ *
+ * \param contact For each point: half its thickness and half the shield's
+ */
+/*!
+ * A contact with the shield, kept while it lasts: the escape chosen when it starts is kept (choosing again each frame,
+ * from the deepest point, the shield slid over the edge onto the sword and ended above it, user)
+ */
+struct ShieldContact {
+	float side = 1.f;               //!< The side of the shield the hand or blade is on (along its normal)
+	int mode = 0;                   //!< 0: no contact, 1: out through the face, 2: out over the edge
+	Vec3f edge = Vec3f(0.f);        //!< For the edge: the direction across the shield, in the shield frame
+};
+
+/*!
+ * How far a hand (or its weapon) must move out of the shield
+ *
+ * \param points  On the hand or the blade, in order along it
+ * \param contact For each point: half its thickness and half the shield's
+ * \param state   The side it is on, updated while it does not touch the shield, and the escape kept while it does
+ */
+Vec3f getShieldPush(const ShieldShape & shape, const Vec3f * points, const float * contact, size_t count,
+                    ShieldContact & state) {
+
+	const size_t MaxPoints = 16;
+	count = std::min(count, MaxPoints);
+
+	// Not touching: which side of the shield it is on (its point nearest the middle of the shield)
+	if(state.mode == 0 && count > 0) {
+		size_t nearest = 0;
+		for(size_t i = 1; i < count; i++) {
+			if(glm::distance(points[i], shape.center) < glm::distance(points[nearest], shape.center)) {
+				nearest = i;
+			}
+		}
+		state.side = (glm::dot(points[nearest] - shape.center, shape.normal) >= 0.f) ? 1.f : -1.f;
+	}
+
+	/*
+	 * Points in the shield: near its surface, or deeper where the line of points goes through the surface (the point
+	 * next to it is in front of the shield). Deep behind the shield without that it went around the rim, behind the
+	 * shield: it does not touch it (the sword collided 5-10 cm away near the rim of a curved shield, user, measured).
+	 */
+	const float NearSurface = 6.f; // cm behind it
+	float heights[MaxPoints];
+	bool over[MaxPoints];
+	for(size_t i = 0; i < count; i++) {
+		over[i] = getHeightOverShield(shape, points[i], state.side, heights[i]);
+	}
+	float needed = 0.f;
+	size_t deepest = count;
+	for(size_t i = 0; i < count; i++) {
+		if(!over[i] || heights[i] >= contact[i]) {
+			continue;
+		}
+		bool crossing = (i > 0 && over[i - 1] && heights[i - 1] >= 0.f)
+		                || (i + 1 < count && over[i + 1] && heights[i + 1] >= 0.f);
+		if(heights[i] < -NearSurface && !crossing) {
+			continue;
+		}
+		if(contact[i] - heights[i] > needed) {
+			needed = contact[i] - heights[i];
+			deepest = i;
+		}
+	}
+	if(deepest == count) {
+		state.mode = 0;
+		return Vec3f(0.f);
+	}
+
+	/*
+	 * Near the rim the way out is over the edge, not through the face: the blade went through the shield near its
+	 * edge and the shield jumped 15 cm aside (user, measured). When the contact starts: the shorter way out for the
+	 * deepest point, across the shield beyond its outline in its direction, or through the face.
+	 */
+	Vec3f offset = points[deepest] - shape.center;
+	auto overEdge = [&](const Vec3f & direction) {
+		float extent = 0.f;
+		for(const Vec3f & corner : shape.triangles) {
+			extent = std::max(extent, glm::dot(corner - shape.center, direction));
+		}
+		return std::max(extent + contact[deepest] - glm::dot(offset, direction), 0.f);
+	};
+	if(state.mode == 0) {
+		state.mode = 1;
+		Vec3f planar = offset - shape.normal * glm::dot(offset, shape.normal);
+		if(glm::length(planar) > 0.001f) {
+			Vec3f direction = glm::normalize(planar);
+			if(overEdge(direction) < needed) {
+				state.mode = 2;
+				state.edge = glm::inverse(shape.frame) * direction;
+			}
+		}
+	}
+	if(state.mode == 2) {
+		Vec3f direction = shape.frame * state.edge;
+		direction -= shape.normal * glm::dot(direction, shape.normal);
+		if(glm::length(direction) > 0.001f) {
+			direction = glm::normalize(direction);
+			return direction * overEdge(direction);
+		}
+	}
+
+	return shape.normal * (state.side * needed);
+}
+
+ShieldContact g_handShieldContact;
+ShieldContact g_bladeShieldContact;
+
+//! The push of the right hand out of the shield, smoothed (see collideHandsWithWeapons)
+Vec3f g_shieldPush = Vec3f(0.f);
+//! The push of the shield (the left wrist) away from the weapon in the right hand, smoothed
+Vec3f g_shieldMoved = Vec3f(0.f);
+
 void collideHandsWithWeapons(const VRPose (& grips)[VRHandCount], const bool (& weapons)[VRHandCount],
                              Vec3f (& push)[VRHandCount]) {
+
+	// The shield on the left forearm, where it is now (see getShieldPush)
+	ShieldShape shield;
+	{
+		Vec3f wrist;
+		glm::quat orientation;
+		if(getWristTarget(grips[VRHandLeft], wrist, orientation)) {
+			shield = getShieldShape(wrist, orientation);
+		}
+	}
 
 	// Half the thickness of the hand and of the blade
 	const float ContactDistance = 4.f; // cm
@@ -1180,6 +1429,7 @@ void collideHandsWithWeapons(const VRPose (& grips)[VRHandCount], const bool (& 
 		if(!getWristTarget(grips[hand], wrist, orientation)) {
 			g_handOnWeapon[hand] = false;
 			g_heldEntityPush[hand] = Vec3f(0.f);
+			g_drawnWrists[hand].valid = false;
 			continue;
 		}
 		Vec3f fingers = wrist + orientation * g_fingersFromWrist[hand];
@@ -1218,11 +1468,70 @@ void collideHandsWithWeapons(const VRPose (& grips)[VRHandCount], const bool (& 
 			push[hand] = smoothed;
 			touching = (wanted != Vec3f(0.f));
 		}
+		/*
+		 * The shield on the left forearm: the right hand and the weapon in it do not go into it (user). The blade
+		 * drawn last frame, moved with the hand to where it is now.
+		 */
+		if(hand == VRHandRight) {
+			const float HandContact = 5.5f;  // cm: half the hand (4) and half the shield (1.5)
+			const float BladeContact = 2.5f; // cm: half the blade (1) and half the shield
+			/*
+			 * The hand is pushed out of the shield, but the weapon pushes the shield away (the left arm), like the
+			 * weapon pushes the other hand (user)
+			 */
+			Vec3f out(0.f);
+			Vec3f bladeOut(0.f);
+			if(shield.valid) {
+				Vec3f points[16];
+				float contact[16];
+				size_t count = 0;
+				for(int i = 0; i <= 3; i++) {
+					contact[count] = HandContact;
+					points[count++] = wrist + (fingers - wrist) * (float(i) / 3.f);
+				}
+				out = getShieldPush(shield, points, contact, count, g_handShieldContact);
+				if(weapons[hand] && g_weaponDrawn[hand]) {
+					Vec3f blade[12];
+					float bladeContact[12];
+					Vec3f base = followHand(VRHand(hand), g_weaponBase[hand], wrist, orientation);
+					Vec3f tip = followHand(VRHand(hand), g_weaponTip[hand], wrist, orientation);
+					for(int i = 0; i < 12; i++) {
+						bladeContact[i] = BladeContact;
+						blade[i] = base + (tip - base) * (float(i) / 11.f);
+						contact[count] = BladeContact;
+						points[count++] = blade[i];
+					}
+					bladeOut = getShieldPush(shield, blade, bladeContact, 12, g_bladeShieldContact);
+				}
+			}
+			// Smoothed a little: touching the shield does not snap the hand or the shield away
+			const float SmoothTime = 0.03f; // s
+			float dt = glm::clamp(g_vr->getFrameDuration(), 0.f, 0.1f);
+			float follow = 1.f - std::exp(-dt / SmoothTime);
+			g_shieldPush += (out - g_shieldPush) * follow;
+			if(out == Vec3f(0.f) && glm::length(g_shieldPush) < 0.05f) {
+				g_shieldPush = Vec3f(0.f);
+			}
+			// The shield moves away from the blade: the other way
+			g_shieldMoved += (-bladeOut - g_shieldMoved) * follow;
+			if(bladeOut == Vec3f(0.f) && glm::length(g_shieldMoved) < 0.05f) {
+				g_shieldMoved = Vec3f(0.f);
+			}
+			if(out != Vec3f(0.f) || bladeOut != Vec3f(0.f)) {
+				touching = true;
+			}
+			push[hand] += g_shieldPush;
+			push[VRHandLeft] += g_shieldMoved;
+			g_drawnWrists[VRHandLeft].position += g_shieldMoved;
+		}
 		if(touching && !g_handOnWeapon[hand]) {
 			g_vr->getInput().vibrate(VRHand(hand), 0.3f, 0.04f);
 			g_vr->getInput().vibrate(VRHand(other), 0.3f, 0.04f);
 		}
 		g_handOnWeapon[hand] = touching;
+		g_drawnWrists[hand].valid = true;
+		g_drawnWrists[hand].position = wrist + push[hand];
+		g_drawnWrists[hand].orientation = orientation;
 	}
 }
 
