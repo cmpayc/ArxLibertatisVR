@@ -138,6 +138,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 #include "physics/Attractors.h"
 #include "physics/PhysicsWorld.h"
+#include "game/npc/Dismemberment.h"
 
 #include "io/fs/FilePath.h"
 #include "io/fs/Filesystem.h"
@@ -1913,6 +1914,7 @@ void ArxGame::updateLevel() {
 	PrepareIOTreatZone();
 	ARX_PHYSICS_Apply();
 	physics::updatePhysicsWorld(g_gameTime.lastFrameDuration());
+	ARX_NPC_UpdateBrutalEffects();
 	
 	PrecalcIOLighting(g_camera->m_pos, g_camera->cdepth * 0.6f);
 	

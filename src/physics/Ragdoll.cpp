@@ -136,6 +136,10 @@ constexpr float MaxTravel = 2000.f;
 //! How fast the killing hit pushes the body away from the killer (m/s)
 constexpr float DeathPushSpeed = 1.2f;
 
+//! Brutal mode ([misc] brutal_mode): how fast the player's killing hit throws the body away and up (m/s)
+constexpr float BrutalPushSpeed = 4.5f;
+constexpr float BrutalLiftSpeed = 1.5f;
+
 [[nodiscard]] RagdollInstance * findRagdoll(const Entity & entity) {
 	for(const auto & instance : g_ragdolls) {
 		if(instance->entity == &entity && instance->handle == entity.index()) {
@@ -698,6 +702,10 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 		push.y = 0.f;
 		if(glm::length(push) > 1.f) {
 			push = glm::normalize(push) * DeathPushSpeed;
+			// Brutal mode: the player's killing blow throws the body much harder the same way, and up a little
+			if(config.misc.brutalMode && killer == entities.player()) {
+				push = glm::normalize(push) * BrutalPushSpeed + Vec3f(0.f, -BrutalLiftSpeed, 0.f); // Y points down
+			}
 			ragdoll->AddLinearVelocity(JPH::Vec3(push.x, push.y, push.z));
 		}
 	}

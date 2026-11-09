@@ -83,6 +83,7 @@ enum ParticlesTypeFlag {
 	PARTICLE_NOZBUFFER  = 1 << 19,
 	PARTICLE_ZDEC       = 1 << 20,
 	PARTICLE_2D         = 1 << 21,
+	PARTICLE_LIQUID     = 1 << 22, //!< A drop: real gravity, a streak along its motion, a stain where it lands
 };
 
 DECLARE_FLAGS(ParticlesTypeFlag, ParticlesTypeFlags)
@@ -150,6 +151,18 @@ void ARX_PARTICLES_Spawn_Lava_Burn(Vec3f pos, Entity * io = nullptr);
 void ARX_PARTICLES_Add_Smoke(const Vec3f & pos, long flags, long amount, const Color3f & rgb = Color3f(0.3f, 0.3f, 0.34f)); // flag 1 = randomize pos
 
 void ARX_PARTICLES_Spawn_Splat(const Vec3f & pos, float dmgs, Color col);
+
+/*!
+ * A jet of liquid drops (blood): they fly from a point, fall like liquid and stain the floor where they land
+ *
+ * \param direction Where the jet goes (normalized)
+ * \param spread    How far the drops scatter from it (0: a thin jet, 1: everywhere ahead)
+ * \param speed     Range of the speeds of the drops (m/s)
+ * \param duration  The drops leave one after another during this time (a stream), 0 for all at once
+ */
+void ARX_PARTICLES_SpawnLiquidJet(const Vec3f & pos, const Vec3f & direction, float spread, size_t count,
+                                  Vec2f speed, Color3f color,
+                                  std::chrono::milliseconds duration = std::chrono::milliseconds(0));
 void ARX_PARTICLES_SpawnWaterSplash(const Vec3f & pos);
 
 void createFireParticles(Vec3f pos, int perPos, ShortGameDuration delay);

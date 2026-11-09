@@ -874,9 +874,24 @@ void ARX_PHYSICS_Apply() {
 
 			for(long nn = 0; nn < cnt; nn++) {
 				std::vector<EERIE_VERTEX>::iterator it = Random::getIterator(io->obj->vertexlist);
-				
+
 				ARX_PARTICLES_Spawn_Splat(it->v, 20.f, Color::red);
 				ARX_PARTICLES_Spawn_Blood(it->v, 20.f, io->index());
+			}
+
+			// Brutal mode: a smashed limb bursts into much more blood, where it is (the vertices are model space)
+			if(config.misc.brutalMode) {
+				for(int nn = 0; nn < 10; nn++) {
+					Vec3f p = io->pos + Random::getIterator(io->obj->vertexlist)->v;
+					Vec3f up = glm::normalize(arx::randomVec(-1.f, 1.f) + Vec3f(0.f, -1.f, 0.f)); // Y points down
+					ARX_PARTICLES_SpawnLiquidJet(p, up, 0.8f, 10, Vec2f(1.f, 4.f), Color3f(0.32f, 0.f, 0.f));
+				}
+				for(int nn = 0; nn < 5; nn++) {
+					Sphere splat;
+					splat.origin = io->pos + Vec3f(Random::getf(-50.f, 50.f), -10.f, Random::getf(-50.f, 50.f));
+					splat.radius = Random::getf(25.f, 55.f);
+					PolyBoomAddSplat(splat, Color3f::red, 1);
+				}
 			}
 
 			io->destroyOne();

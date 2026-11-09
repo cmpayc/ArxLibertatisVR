@@ -75,4 +75,11 @@ void EERIEDrawBitmapUVs(Rectf rect, float z, TextureContainer * tex, Color color
 void EERIEAddBitmap(const RenderMaterial & mat, const Vec3f & p, float sx, float sy, TextureContainer * tex, Color color);
 void EERIEAddSprite(const RenderMaterial & mat, const Vec3f & in, float siz, Color color, float Zpos, float rot = 0);
 
+/*!
+ * A streak from one point to another facing the camera (a flying drop of liquid stretched along its motion)
+ *
+ * \param radius Half its width in the world (game units), at least about a pixel
+ */
+void EERIEAddStreak(const RenderMaterial & mat, const Vec3f & head, const Vec3f & tail, float radius, Color color);
+
 #endif // ARX_GRAPHICS_DRAW_H

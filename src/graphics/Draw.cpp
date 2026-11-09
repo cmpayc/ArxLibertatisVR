@@ -47,6 +47,8 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "core/Application.h"
 #include "core/GameTime.h"
 
+#include "game/Camera.h"
+
 #include "graphics/VertexBuffer.h"
 #include "graphics/Math.h"
 #include "graphics/data/TextureContainer.h"
@@ -131,8 +133,49 @@ void EERIEAddSprite(const RenderMaterial & mat, const Vec3f & in, float siz, Col
 	}
 }
 
+void EERIEAddStreak(const RenderMaterial & mat, const Vec3f & head, const Vec3f & tail, float radius, Color color) {
+
+	Vec4f outHead = worldToClipSpace(head);
+	Vec4f outTail = worldToClipSpace(tail);
+	if(outHead.w <= 0.f || outTail.w <= 0.f) {
+		return; // Behind the camera
+	}
+
+	Vec3f pHead = Vec3f(outHead) / outHead.w;
+	Vec3f pTail = Vec3f(outTail) / outTail.w;
+
+	// Half the width at each end: the radius in the world, projected (a drop of a few mm is about a pixel or two)
+	Vec3f right = Vec3f(g_preparedCamera.m_viewToWorld[0]) * radius;
+	Vec4f outSide = worldToClipSpace(head + right);
+	float widthHead = 0.6f;
+	if(outSide.w > 0.f) {
+		widthHead = std::max(glm::distance(Vec2f(outSide) / outSide.w, Vec2f(pHead)), 0.6f);
+	}
+	float widthTail = std::max(widthHead * outHead.w / outTail.w, 0.6f);
+Vec2f along = Vec2f(pHead) - Vec2f(pTail);
+	float length = glm::length(along);
+	along = (length > 0.001f) ? along / length : Vec2f(0.f, 1.f);
+	Vec2f across(-along.y, along.x);
+	// The rounded ends of a drop
+	Vec2f headEnd = Vec2f(pHead) + along * widthHead;
+	Vec2f tailEnd = Vec2f(pTail) - along * widthTail * 0.5f;
+
+	if(std::max(headEnd.x, tailEnd.x) + widthHead < g_size.left || std::min(headEnd.x, tailEnd.x) - widthHead > g_size.right
+	   || std::max(headEnd.y, tailEnd.y) + widthHead < g_size.top || std::min(headEnd.y, tailEnd.y) - widthHead > g_size.bottom) {
+		return;
+	}
+
+	ColorRGBA col = color.toRGBA();
+	TexturedQuad s;
+	s.v[0] = TexturedVertex(Vec3f(tailEnd - across * widthTail, pTail.z) * outTail.w, outTail.w, col, Vec2f(0.f, 0.f));
+	s.v[1] = TexturedVertex(Vec3f(tailEnd + across * widthTail, pTail.z) * outTail.w, outTail.w, col, Vec2f(1.f, 0.f));
+	s.v[2] = TexturedVertex(Vec3f(headEnd + across * widthHead, pHead.z) * outHead.w, outHead.w, col, Vec2f(1.f, 1.f));
+	s.v[3] = TexturedVertex(Vec3f(headEnd - across * widthHead, pHead.z) * outHead.w, outHead.w, col, Vec2f(0.f, 1.f));
+	g_renderBatcher.add(mat, s);
+}
+
 void EERIEDrawSprite(const Vec3f & in, float siz, TextureContainer * tex, Color color, float Zpos) {
-	
+
 	TexturedQuad s;
 
 	if(EERIECreateSprite(s, in, siz, color, Zpos)) {

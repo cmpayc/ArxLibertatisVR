@@ -146,6 +146,7 @@ constexpr const bool
 	joltItemPhysics = true,
 	limbSlicing = true,
 	limbSlicingAllNpcs = false,
+	brutalMode = false,
 	rawMouseInput = true,
 	borderTurning = true,
 	useAltRuneRecognition = true,
@@ -448,6 +449,7 @@ constexpr const std::string_view
 	joltItemPhysics = "jolt_item_physics",
 	limbSlicing = "limb_slicing",
 	limbSlicingAllNpcs = "limb_slicing_all_npcs",
+	brutalMode = "brutal_mode",
 	migration = "migration",
 	quicksaveSlots = "quicksave_slots",
 	debugLevels = "debug",
@@ -729,6 +731,7 @@ bool Config::save() {
 	writer.writeKey(Key::joltItemPhysics, misc.joltItemPhysics);
 	writer.writeKey(Key::limbSlicing, misc.limbSlicing);
 	writer.writeKey(Key::limbSlicingAllNpcs, misc.limbSlicingAllNpcs);
+	writer.writeKey(Key::brutalMode, misc.brutalMode);
 	writer.writeKey(Key::migration, misc.migration);
 	writer.writeKey(Key::quicksaveSlots, misc.quicksaveSlots);
 	writer.writeKey(Key::debugLevels, misc.debug);
@@ -934,6 +937,7 @@ bool Config::init(const fs::path & file) {
 	misc.joltItemPhysics = reader.getKey(Section::Misc, Key::joltItemPhysics, Default::joltItemPhysics);
 	misc.limbSlicing = reader.getKey(Section::Misc, Key::limbSlicing, Default::limbSlicing);
 	misc.limbSlicingAllNpcs = reader.getKey(Section::Misc, Key::limbSlicingAllNpcs, Default::limbSlicingAllNpcs);
+	misc.brutalMode = reader.getKey(Section::Misc, Key::brutalMode, Default::brutalMode);
 	misc.migration = MigrationStatus(reader.getKey(Section::Misc, Key::migration, Default::migration));
 	misc.quicksaveSlots = std::max(reader.getKey(Section::Misc, Key::quicksaveSlots, Default::quicksaveSlots), 1);
 	misc.debug = reader.getKey(Section::Misc, Key::debugLevels, Default::debugLevels);

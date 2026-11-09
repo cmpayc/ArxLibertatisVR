@@ -32,6 +32,8 @@
 #include "game/Player.h"
 #include "graphics/GraphicsTypes.h"
 #include "graphics/data/MeshManipulation.h"
+#include "graphics/effects/Decal.h"
+#include "graphics/particle/ParticleEffects.h"
 
 #include "physics/CollisionShapes.h"
 #include "physics/ItemPhysics.h"
@@ -121,20 +123,20 @@ static bool isSlicing(const Entity * source) {
  *               turning and bursts into blood after a moment
  * \param hit    Where the NPC was hit (the part flies away from it)
  */
-static void ARX_NPC_SpawnMember(Entity * ioo, VertexSelectionId num, bool sliced, const Vec3f & hit) {
+static Entity * ARX_NPC_SpawnMember(Entity * ioo, VertexSelectionId num, bool sliced, const Vec3f & hit) {
 	
 	if(!ioo) {
-		return;
+		return nullptr;
 	}
 	
 	EERIE_3DOBJ * from = ioo->obj;
 	if(!from || !num) {
-		return;
+		return nullptr;
 	}
 	
 	EERIE_3DOBJ * nouvo = new EERIE_3DOBJ;
 	if(!nouvo) {
-		return;
+		return nullptr;
 	}
 	
 	MaterialId gore = getGoreMaterial(*from);
@@ -261,7 +263,7 @@ static void ARX_NPC_SpawnMember(Entity * ioo, VertexSelectionId num, bool sliced
 	EERIE_PHYSICS_BOX_Create(nouvo);
 	if(!nouvo->pbox) {
 		delete nouvo;
-		return;
+		return nullptr;
 	}
 	
 	io->infracolor = Color3f::blue * 0.8f;
@@ -306,7 +308,7 @@ static void ARX_NPC_SpawnMember(Entity * ioo, VertexSelectionId num, bool sliced
 
 		ARX_PARTICLES_Spawn_Splat(center, 20.f, ioo->_npcdata->blood_color);
 		keepSeveredPart(*io);
-		return;
+		return io;
 	}
 
 	io->angle.setPitch(Random::getf(340.f, 380.f));
@@ -329,7 +331,126 @@ static void ARX_NPC_SpawnMember(Entity * ioo, VertexSelectionId num, bool sliced
 	io->soundcount = 0;
 	
 	EERIE_PHYSICS_BOX_Launch(io->obj, io->pos, io->angle, vector);
-	
+
+	return io;
+}
+
+/*
+ * Brutal mode ([misc] brutal_mode), just for fun: a limb cut off (sliced or smashed) by the player in a kill slows the
+ * time down for a moment, like in Dark Messiah, with much more blood: a burst where it was cut, pools on the floor,
+ * and blood pouring from the wound and from the sliced off part for a while.
+ */
+namespace {
+
+const float BrutalTimeSpeed = 0.3f;              // Of the normal game speed
+const PlatformDuration BrutalSlowMotion = 2s;    // Real time
+const GameDuration BrutalBleeding = 3s;          // Game time: slowed down with the rest
+const GameDuration BrutalBleedInterval = 110ms;  // Pulses of the wound, every third stronger (a heartbeat)
+
+//! How much the game speed was lowered (given back at the end, also when the Slow Time spell changed it meanwhile)
+float g_brutalSlowdown = 0.f;
+PlatformInstant g_brutalSlowMotionEnd;
+
+//! Blood pouring from a wound (on the NPC) or from a sliced off part
+struct Bleeding {
+	EntityHandle entity;
+	VertexId vertex; //!< Where on the NPC, none for a part (from its center)
+	Color color;
+	GameInstant end;
+	GameInstant next;
+	int pulse = 0;
+};
+std::vector<Bleeding> g_bleedings;
+
+//! Out of the body through a wound, and up a little
+Vec3f getWoundDirection(const Entity & npc, const Vec3f & wound) {
+	Vec3f center = npc.pos + Vec3f(0.f, -90.f, 0.f);
+	Vec3f out = wound - center;
+	out = (glm::length(out) > 1.f) ? glm::normalize(out) : Vec3f(0.f);
+	return glm::normalize(out + Vec3f(0.f, -0.6f, 0.f)); // Y points down
+}
+
+//! Blood is dark: the color of the NPC blood (bright red for most) as a liquid, not lit
+Color3f getLiquidBlood(Color color) {
+	return Color3f(color) * Color3f(0.3f, 0.12f, 0.12f) + Color3f(0.02f, 0.f, 0.f);
+}
+
+void startBrutalSlowMotion() {
+	if(g_brutalSlowdown <= 0.f) {
+		float speed = g_gameTime.speed();
+		g_brutalSlowdown = std::max(speed - BrutalTimeSpeed, 0.f);
+		g_gameTime.setSpeed(speed - g_brutalSlowdown);
+	}
+	g_brutalSlowMotionEnd = g_platformTime.frameStart() + BrutalSlowMotion;
+}
+
+void brutalBlood(Entity & npc, VertexSelectionId selection, Entity * part, const Vec3f & hit) {
+
+	Color color = npc._npcdata->blood_color;
+	Vec3f wound = npc.obj->vertexWorldPositions[npc.obj->selections[selection].selected[0]].v;
+
+	// A burst where it was cut: out of the body and up, following the blade
+	Vec3f out = getWoundDirection(npc, wound);
+	Color3f liquid = getLiquidBlood(color);
+	ARX_PARTICLES_SpawnLiquidJet(wound, out, 0.35f, 70, Vec2f(1.5f, 4.f), liquid, 300ms);
+	ARX_PARTICLES_SpawnLiquidJet(hit, glm::normalize(hit - npc.pos + Vec3f(0.f, -60.f, 0.f)), 0.6f, 25,
+	                             Vec2f(1.f, 3.f), liquid, 100ms);
+
+	// Pools on the floor around the body
+	for(int i = 0; i < 6; i++) {
+		Sphere splat;
+		splat.origin = npc.pos + Vec3f(Random::getf(-60.f, 60.f), -10.f, Random::getf(-60.f, 60.f));
+		splat.radius = Random::getf(25.f, 60.f);
+		PolyBoomAddSplat(splat, Color3f(color), 1);
+	}
+
+	// Pouring from the wound and from the part
+	GameInstant now = g_gameTime.now();
+	g_bleedings.push_back({ npc.index(), npc.obj->selections[selection].selected[0], color, now + BrutalBleeding, now });
+	if(part && part->obj && !(part->gameFlags & GFLAG_GOREEXPLODE)) {
+		g_bleedings.push_back({ part->index(), VertexId(), color, now + BrutalBleeding / 2, now });
+	}
+}
+
+} // anonymous namespace
+
+void ARX_NPC_UpdateBrutalEffects() {
+
+	if(g_brutalSlowdown > 0.f && (g_platformTime.frameStart() >= g_brutalSlowMotionEnd || !config.misc.brutalMode)) {
+		g_gameTime.setSpeed(std::min(g_gameTime.speed() + g_brutalSlowdown, 1.f));
+		g_brutalSlowdown = 0.f;
+	}
+
+	GameInstant now = g_gameTime.now();
+	for(auto it = g_bleedings.begin(); it != g_bleedings.end();) {
+		Entity * entity = entities.get(it->entity);
+		if(!entity || !entity->obj || now >= it->end) {
+			it = g_bleedings.erase(it);
+			continue;
+		}
+		if(now >= it->next) {
+			it->next = now + BrutalBleedInterval;
+			// Weaker towards the end
+			float left = std::chrono::duration<float>(it->end - now).count();
+			float strength = glm::clamp(left / std::chrono::duration<float>(BrutalBleeding).count(), 0.2f, 1.f);
+			bool beat = (it->pulse++ % 3) == 0;
+			Color3f liquid = getLiquidBlood(it->color);
+			if(it->vertex && size_t(it->vertex) < entity->obj->vertexWorldPositions.size()) {
+				// Spurting out of the wound with the heart beat
+				Vec3f wound = entity->obj->vertexWorldPositions[it->vertex].v;
+				size_t count = size_t((beat ? 22.f : 6.f) * strength) + 1;
+				Vec2f speed = beat ? Vec2f(1.5f, 3.f) * strength : Vec2f(0.4f, 1.2f);
+				ARX_PARTICLES_SpawnLiquidJet(wound, getWoundDirection(*entity, wound), beat ? 0.2f : 0.5f, count,
+				                             speed, liquid, 110ms);
+			} else {
+				// Dripping from the sliced off part (its world vertices are only set when it is drawn)
+				ARX_PARTICLES_SpawnLiquidJet(entity->pos + Vec3f(0.f, -5.f, 0.f), Vec3f(0.f, 1.f, 0.f), 0.8f, 3,
+				                             Vec2f(0.1f, 0.6f), liquid, 110ms);
+			}
+		}
+		++it;
+	}
+
 }
 
 
@@ -458,7 +579,7 @@ static bool applyCuts(Entity & npc) {
 	return hid;
 }
 
-void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity * source) {
+void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity * source, bool killingBlow) {
 	
 	if(!target || !(target->ioflags & IO_NPC)) {
 		return;
@@ -526,7 +647,13 @@ void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity 
 	if(hid) {
 		physics::cutRagdoll(*target);
 		ARX_SOUND_PlaySFX(g_snd.DISMEMBER, &target->pos, 1.0f);
-		ARX_NPC_SpawnMember(target, numsel, isSlicing(source), *pos);
+		Entity * part = ARX_NPC_SpawnMember(target, numsel, isSlicing(source), *pos);
+		if(config.misc.brutalMode) {
+			brutalBlood(*target, numsel, part, *pos);
+			if(killingBlow && source == entities.player()) {
+				startBrutalSlowMotion();
+			}
+		}
 	}
 	
 }

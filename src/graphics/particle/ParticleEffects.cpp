@@ -576,8 +576,86 @@ void ARX_PARTICLES_Spawn_Splat(const Vec3f & pos, float dmgs, Color col) {
 }
 
 
+void ARX_PARTICLES_SpawnLiquidJet(const Vec3f & pos, const Vec3f & direction, float spread, size_t count,
+                                  Vec2f speed, Color3f color, std::chrono::milliseconds duration) {
+
+	for(size_t i = 0; i < count; i++) {
+		PARTICLE_DEF * pd = createParticle(true);
+		if(!pd) {
+			return;
+		}
+		Vec3f dir = direction + arx::randomVec(-1.f, 1.f) * spread;
+		dir = (glm::length(dir) > 0.001f) ? glm::normalize(dir) : Vec3f(0.f, -1.f, 0.f);
+		pd->m_flags = PARTICLE_LIQUID;
+		pd->ov = pos + arx::randomVec(-1.f, 1.f);
+		// Units per 100 ms, like the other particles
+		pd->move = dir * (Random::getf(speed.x, speed.y) * 10.f);
+		pd->duration = 2500ms;
+		if(duration.count() > 0) {
+			ShortGameDuration delay = 0;
+			delay -= Random::get(std::chrono::milliseconds(0), duration);
+			pd->elapsed = delay;
+		}
+		// The radius of the drop (units): most are small, a few bigger
+		pd->size = Random::getf() < 0.15f ? Random::getf(0.35f, 0.6f) : Random::getf(0.12f, 0.3f);
+pd->sizeDelta = 0.f;
+		pd->rgb = color * Random::getf(0.75f, 1.f);
+		pd->tc = nullptr;
+	}
+
+}
+
+/*!
+ * A liquid drop (PARTICLE_LIQUID): real gravity (the other particles fall slowly, like snow), drawn as a streak along
+ * its motion, a stain where it lands on the floor
+ *
+ * \return false once it landed (or went away)
+ */
+static bool updateLiquidDrop(PARTICLE_DEF & part, ShortGameDuration elapsed) {
+
+	// 9.81 m/s^2 in units per (100 ms)^2
+	const float Gravity = 9.81f;
+
+	auto positionAt = [&](float t) {
+		Vec3f p = part.ov + part.move * t;
+		p.y += 0.5f * Gravity * t * t; // Y points down
+		return p;
+	};
+
+	float t = elapsed / 100ms;
+	Vec3f position = positionAt(t);
+
+	// Landed: on the floor below it
+	float floor = 0.f;
+	EERIEPOLY * ep = CheckInPoly(position + Vec3f(0.f, -20.f, 0.f), &floor);
+	if(!ep || (ep->type & POLY_WATER)) {
+		return elapsed < 300ms; // Over nothing (or water): fades in the air
+	}
+	if(position.y >= floor) {
+		if(Random::getf() < 0.3f) {
+			Sphere stain(Vec3f(position.x, floor, position.z), Random::getf(2.f, 4.f) + part.size * 8.f);
+			PolyBoomAddSplat(stain, part.rgb, 1);
+		}
+		return false;
+	}
+
+	// The streak: where it was a moment ago, longer the faster it falls
+	Vec3f tail = positionAt(std::max(t - 0.15f, 0.f));
+
+	RenderMaterial mat;
+	mat.setDepthTest(true);
+	mat.setBlendType(RenderMaterial::Opaque);
+	Color color(part.rgb);
+	if(player.m_improve) {
+		color.g = 0;
+	}
+	EERIEAddStreak(mat, position, tail, part.size, color);
+
+	return true;
+}
+
 void ARX_PARTICLES_SpawnWaterSplash(const Vec3f & _ePos) {
-	
+
 	long nbParticles = Random::get(15, 35);
 	for(long kk = 0; kk < nbParticles; kk++) {
 		
@@ -763,7 +841,17 @@ void ARX_PARTICLES_Update()  {
 			ParticleCount--;
 			continue;
 		}
-		
+
+		if(part->m_flags & PARTICLE_LIQUID) {
+			if(elapsed >= part->duration || !updateLiquidDrop(*part, elapsed)) {
+				part->exist = false;
+				ParticleCount--;
+			} else {
+				pcc--;
+			}
+			continue;
+		}
+
 		if(elapsed >= part->duration) {
 			if((part->m_flags & FIRE_TO_SMOKE) && Random::getf() > 0.7f) {
 				part->ov += part->move;

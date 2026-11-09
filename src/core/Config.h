@@ -338,6 +338,8 @@ public:
 
 		bool limbSlicingAllNpcs; //!< Also NPCs whose scripts turn gore off (SETGORE OFF: all humans but the Ylside)
 
+		bool brutalMode; //!< Killed NPCs fly, cutting limbs off in a kill slows the time with much more blood
+
 		MigrationStatus migration;
 		
 		int quicksaveSlots;

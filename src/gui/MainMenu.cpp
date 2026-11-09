@@ -2070,6 +2070,19 @@ public:
 			addCenter(std::move(cb));
 		}
 
+		addCenter(std::make_unique<Spacer>(hFontMenu->getLineHeight() / 2));
+
+		{
+			// Just for fun: killed NPCs fly, limbs cut off in a kill slow the time down with much more blood
+			std::string_view label = getLocalised("system_menus_options_physics_brutal", "Brutal mode");
+			auto cb = std::make_unique<CheckboxWidget>(checkboxSize(), hFontMenu, label);
+			cb->setChecked(config.misc.brutalMode);
+			cb->stateChanged = [](bool checked) noexcept {
+				config.misc.brutalMode = checked;
+			};
+			addCenter(std::move(cb));
+		}
+
 		addBackButton(Page_Options);
 
 	}
