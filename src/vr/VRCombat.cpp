@@ -65,6 +65,12 @@ const float SwingEndTime = 0.15f;    // s below the end speed
 const float SwingTurnRatio = 0.3f;   // of the peak speed: the turning point of quick strikes
 const float SwingTurnTime = 0.05f;   // s below the turning speed
 const float HardHitSpeed = 2.5f;     // m/s for wear and sounds when the weapon hits walls and objects
+/*
+ * A weapon swing only strikes after a real backswing: the tip travelled this far and this fast in it. Small jerks of
+ * the hand (adjusting the grip, a twitch, the weapon resting on an enemy) start swings too but do not hit.
+ */
+const float StrikeMinDistance = 0.3f; // m at the tip
+const float StrikeMinSpeed = 3.f;     // m/s peak at the tip
 
 /*
  * How hard a swing is: from its peak speed and the distance it travelled so far (a short flick is a light hit,
@@ -86,6 +92,7 @@ struct Swing {
 	bool active = false;
 	bool hit = false;
 	bool hard = false; // Fast enough for wear and sounds on walls and objects
+	bool armed = false; // Weapons: the backswing was big enough to strike (StrikeMinDistance)
 	float slowTime = 0.f;
 	float peakSpeed = 0.f; // Of the current swing
 	float distance = 0.f;  // Travelled in the current swing
@@ -297,10 +304,17 @@ void updateWeaponSwing(Entity & io, Entity & weapon, WeaponType type, float dt) 
 	Vec3f tip = state.grip.position + state.grip.orientation * (config.vr.handOffset + Vec3f(0.f, 0.f, -reach));
 
 	if(updateSwing(swing, tip, dt)) {
-		startStrike(io, type, hand);
+		swing.armed = false;
 	}
 	if(!swing.active) {
 		return;
+	}
+	if(!swing.armed) {
+		if(swing.distance < StrikeMinDistance || swing.peakSpeed < StrikeMinSpeed) {
+			return; // No backswing yet: not a strike (no damage, wear, sparks or sounds)
+		}
+		swing.armed = true;
+		startStrike(io, type, hand);
 	}
 
 	// A hard swing that did not start against a wall: its first contact with a wall or an object counts

@@ -435,6 +435,23 @@ DamageType getDamageTypeFromWeaponMaterial(std::string_view material) noexcept {
 // VR: the last hit computed was taken by the player's shield
 static bool g_hitBlockedByShield = false;
 
+/*!
+ * Does hitting this target wear the weapon of the source?
+ *
+ * VR: the player's weapon is not damaged by movable items (stools, bottles, ...): they are hit, pushed and knocked
+ * over all the time by the physical swings.
+ */
+static bool isWeaponWornBy(const Entity * source, const Entity & target) {
+	#if ARX_HAVE_OPENXR
+	if(source == entities.player() && (target.ioflags & IO_ITEM) && !(target.ioflags & IO_NPC) && isVRMeleeActive()) {
+		return false;
+	}
+	#else
+	ARX_UNUSED(source), ARX_UNUSED(target);
+	#endif
+	return true;
+}
+
 float ARX_EQUIPMENT_ComputeDamages(Entity * io_source, Entity * io_target, float ratioaim, Vec3f * position) {
 	
 	g_hitBlockedByShield = false;
@@ -716,7 +733,7 @@ bool ARX_EQUIPMENT_Strike_Check(Entity * io_source, Entity * io_weapon, float ra
 							}
 						}
 
-						if(io_source == entities.player()) {
+						if(io_source == entities.player() && isWeaponWornBy(io_source, *target)) {
 							ARX_DAMAGES_DurabilityCheck(io_weapon, g_framedelay * 0.006f);
 						}
 					}
@@ -792,7 +809,9 @@ bool ARX_EQUIPMENT_Strike_Check(Entity * io_source, Entity * io_weapon, float ra
 
 					if(HIT_SPARK) {
 						if(!io_source->isHit) {
-							ARX_DAMAGES_DurabilityCheck(io_weapon, 1.f);
+							if(isWeaponWornBy(io_source, *target)) {
+								ARX_DAMAGES_DurabilityCheck(io_weapon, 1.f);
+							}
 							io_source->isHit = true;
 							
 							std::string_view weapon_material = "metal";
