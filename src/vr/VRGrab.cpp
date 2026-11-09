@@ -135,8 +135,12 @@ const float TouchDistance = 8.f;    // cm from the box around a model to the con
 const float FlickSpeed = 100.f;     // cm/s towards the player or upwards to pull a selected object
 const float FlightDuration = 0.6f;  // s
 const float HoldDuration = 0.3f;    // s: holding the grip longer grabs, shorter takes into the inventory
-const float MouthDistance = 12.f;   // cm: food or a drink held this close to the mouth is eaten
-const float MouthLeave = 20.f;      // cm: and must be taken this far away before the next one of a stack
+/*
+ * cm from the surface of food or a drink to the mouth: held this close it is eaten (from its center, 12 cm, it had
+ * to be pressed into the face, user)
+ */
+const float MouthDistance = 9.f;
+const float MouthLeave = 18.f;      // cm: and must be taken this far away before the next one of a stack
 const float MouthDuration = 0.2f;   // s: held at the mouth this long (not only passing by the face)
 
 VRHand grabMainHand() {
@@ -661,7 +665,7 @@ bool isConsumable(const Entity & entity) {
 	       || name.rfind("potion_", 0) == 0;
 }
 
-//! \return the distance from the center of a held entity to the player's mouth, or a large value if unknown
+//! \return the distance from the surface of a held entity to the player's mouth, or a large value if unknown
 float getMouthDistance(const Entity & entity) {
 	Vec3f eyes;
 	glm::mat3x3 head;
@@ -670,6 +674,14 @@ float getMouthDistance(const Entity & entity) {
 	}
 	// Below and in front of the eyes (Arx basis: y down, z forward)
 	Vec3f mouth = eyes + head * Vec3f(0.f, 9.f, 6.f);
+	if(entity.obj && entity.scale > 0.f) {
+		Vec3f local = glm::inverse(getEntityRotation(entity)) * (mouth - entity.pos) / entity.scale;
+		Vec3f nearest;
+		Vec3f normal;
+		if(findNearestSurface(*entity.obj, getModelCenter(entity), local, nearest, normal)) {
+			return isInsideModel(*entity.obj, local) ? 0.f : glm::distance(local, nearest) * entity.scale;
+		}
+	}
 	return glm::distance(entity.pos + getEntityCenterOffset(entity), mouth);
 }
 
