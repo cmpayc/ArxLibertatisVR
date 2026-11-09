@@ -59,6 +59,7 @@
 #include "math/Random.h"
 #include "math/Vector.h"
 #include "physics/Physics.h"
+#include "physics/Ragdoll.h"
 #include "scene/GameSound.h"
 #include "scene/Interactive.h"
 #include "scene/Tiles.h"
@@ -1175,6 +1176,7 @@ bool constrainHeldItem(Entity & item, Vec3f & position, glm::quat & rotation, fl
 	ensureEntityCollision(start, CollisionRadius);
 	ensureNpcCollision(start, CollisionRadius);
 	ensureRestingItemBodies(&item, start);
+	wakeRagdolls(start, size.radius); // It pushes the corpses it touches
 
 	// Its kinematic body, moved with the hand: it pushes flying items and ragdolls
 	JPH::BodyInterface & bodies = system().GetBodyInterface();
@@ -1315,6 +1317,8 @@ void updateItemPusher(size_t index, bool valid, const Vec3f & from, const Vec3f 
 	// The items lying around it get bodies, those it moves into are launched with its velocity
 	ensureLevelCollision(center, CollisionRadius);
 	ensureRestingItemBodies(nullptr, center);
+	// The corpses it touches move: their ragdolls get their bodies back
+	wakeRagdolls(center, length * 0.5f + radius);
 	// Units per second: resting a hand on an item, or reaching for it to grab it, does not move it
 	const float MinPushSpeed = weapon ? 20.f : 60.f;
 	if(glm::length(velocity) < MinPushSpeed) {

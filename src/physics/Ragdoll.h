@@ -20,6 +20,8 @@
 #ifndef ARX_PHYSICS_RAGDOLL_H
 #define ARX_PHYSICS_RAGDOLL_H
 
+#include "math/Types.h"
+
 class Entity;
 struct Skeleton;
 
@@ -49,6 +51,22 @@ bool startRagdoll(Entity & entity, const Entity * killer);
  * the vertices are transformed)
  */
 void applyRagdollPose(Entity & entity, Skeleton & skeleton);
+
+/*!
+ * Parts of an NPC were cut off (see ARX_NPC_TryToCutSomething): the bodies of its ragdoll for the bones that lost
+ * their whole surface no longer collide (the sliced off part lies there as an item now)
+ */
+void cutRagdoll(const Entity & entity);
+
+/*!
+ * Something that pushes bodies is near (a VR hand, a weapon or an item held in a VR hand): the corpses around it
+ * get their bodies back so that it moves them, also those that came to rest long ago and the ones that died
+ * before (loaded) or without a ragdoll. They stay while it is near and stop again once they rest.
+ *
+ * \param position Of what pushes (game units)
+ * \param radius   How far it reaches from there (game units)
+ */
+void wakeRagdolls(const Vec3f & position, float radius);
 
 //! Read the poses of the simulated ragdolls and stop those that came to rest (after each simulation update)
 void updateRagdolls();

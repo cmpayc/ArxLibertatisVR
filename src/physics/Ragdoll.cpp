@@ -96,6 +96,13 @@ struct RagdollInstance {
 	//! The simulated bodies, null once the ragdoll came to rest (the pose stays)
 	JPH::Ref<JPH::Ragdoll> ragdoll;
 
+	//! To create the bodies again when something pushes the corpse (see wakeRagdolls)
+	JPH::Ref<JPH::RagdollSettings> settings;
+	JPH::CollisionGroup::GroupID group = 0;
+
+	//! Something that pushes bodies was near until then: the bodies stay even while they rest
+	GameInstant nearUntil;
+
 	GameInstant start;
 	Vec3f startPosition = Vec3f(0.f);
 
@@ -144,10 +151,44 @@ constexpr float DeathPushSpeed = 1.2f;
 	return JPH::Mat44::sRotationTranslation(toJolt(pose.rotation).Normalized(), toJolt(pose.position));
 }
 
-//! The collision shape of a bone (in its local space, meters), null if it is too small for a body of its own
-JPH::RefConst<JPH::Shape> createBoneShape(const EERIE_3DOBJ & object, VertexGroupId bone, float scale) {
+/*!
+ * The vertices of a model that are still on it: used by a face that is not hidden (cut off parts are hidden, see
+ * Dismemberment.cpp)
+ */
+std::vector<bool> getVisibleVertices(const EERIE_3DOBJ & object) {
+	std::vector<bool> visible(object.vertexlist.size(), false);
+	for(const EERIE_FACE & face : object.facelist) {
+		if(!(face.facetype & POLY_HIDE)) {
+			for(VertexId vertex : face.vid) {
+				visible[size_t(vertex)] = true;
+			}
+		}
+	}
+	return visible;
+}
 
-	const std::vector<VertexId> & vertices = object.m_boneVertices[bone];
+//! The vertices of a bone still on the model
+std::vector<VertexId> getBoneVertices(const EERIE_3DOBJ & object, VertexGroupId bone,
+                                      const std::vector<bool> & visible) {
+	std::vector<VertexId> result;
+	for(VertexId vertex : object.m_boneVertices[bone]) {
+		if(size_t(vertex) < visible.size() && visible[size_t(vertex)]) {
+			result.push_back(vertex);
+		}
+	}
+	return result;
+}
+
+/*!
+ * The collision shape of a bone (in its local space, meters), null if it is too small for a body of its own
+ *
+ * \param visible The vertices still on the model (see getVisibleVertices), null for all
+ */
+JPH::RefConst<JPH::Shape> createBoneShape(const EERIE_3DOBJ & object, VertexGroupId bone, float scale,
+                                          const std::vector<bool> * visible = nullptr) {
+
+	const std::vector<VertexId> vertices = visible ? getBoneVertices(object, bone, *visible)
+	                                               : object.m_boneVertices[bone];
 	if(vertices.size() < MinBodyVertices) {
 		return nullptr;
 	}
@@ -285,6 +326,9 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 		return JPH::Vec3(p.x, p.y, p.z);
 	};
 
+	// Parts cut off before it died (or by the killing hit) have no bodies: they were sliced off or smashed
+	const std::vector<bool> visible = getVisibleVertices(object);
+
 	JPH::Ref<JPH::Skeleton> joltSkeleton = new JPH::Skeleton;
 	JPH::Ref<JPH::RagdollSettings> settings = new JPH::RagdollSettings;
 	settings->mSkeleton = joltSkeleton;
@@ -293,7 +337,7 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 
 	for(VertexGroupId bone : order) {
 
-		JPH::RefConst<JPH::Shape> shape = createBoneShape(object, bone, scale);
+		JPH::RefConst<JPH::Shape> shape = createBoneShape(object, bone, scale, &visible);
 		if(!shape && bone == root) {
 			// The root holds everything together: it always has a body
 			shape = new JPH::BoxShape(JPH::Vec3::sReplicate(0.05f * scale));
@@ -400,13 +444,15 @@ bool startRagdoll(Entity & entity, const Entity * killer) {
 	ensureEntityCollision(entity.pos, LevelRadius);
 	ensureNpcCollision(entity.pos, LevelRadius);
 
-	JPH::Ragdoll * ragdoll = settings->CreateRagdoll(g_nextGroup++, bodyUserData(BodyKind::Ragdoll, entity.index()),
+	instance->group = g_nextGroup++;
+	JPH::Ragdoll * ragdoll = settings->CreateRagdoll(instance->group, bodyUserData(BodyKind::Ragdoll, entity.index()),
 	                                                  &system());
 	if(!ragdoll) {
 		LogWarning << "Physics: no room for the ragdoll of " << entity.idString();
 		return false;
 	}
 	instance->ragdoll = ragdoll;
+	instance->settings = settings;
 	ragdoll->SetPose(JPH::RVec3::sZero(), matrices.data());
 	ragdoll->AddToPhysicsSystem(JPH::EActivation::Activate);
 
@@ -445,6 +491,102 @@ void applyRagdollPose(Entity & entity, Skeleton & skeleton) {
 		Bone & bone = skeleton.bones[VertexGroupId(i)];
 		bone.anim.quat = instance->pose[i].rotation;
 		bone.anim.trans = instance->pose[i].position;
+	}
+
+}
+
+void cutRagdoll(const Entity & entity) {
+
+	RagdollInstance * instance = findRagdoll(entity);
+	if(!instance || !instance->ragdoll || !entity.obj) {
+		return;
+	}
+
+	const std::vector<bool> visible = getVisibleVertices(*entity.obj);
+	const JPH::BodyLockInterface & locks = system().GetBodyLockInterface();
+	for(size_t body = 1; body < instance->boneOfBody.size(); body++) {
+		VertexGroupId bone = instance->boneOfBody[body];
+		if(getBoneVertices(*entity.obj, bone, visible).size() >= MinBodyVertices) {
+			continue;
+		}
+		// Still held by its joint (it moves the bones of the hidden part), but it no longer touches anything
+		JPH::BodyLockWrite lock(locks, instance->ragdoll->GetBodyID(int(body)));
+		if(lock.Succeeded()) {
+			lock.GetBody().SetIsSensor(true);
+		}
+	}
+
+}
+
+//! Create the bodies of a ragdoll that came to rest again, in its pose
+bool restartSimulation(RagdollInstance & instance) {
+
+	if(!instance.settings) {
+		return false;
+	}
+
+	JPH::Ragdoll * ragdoll = instance.settings->CreateRagdoll(instance.group,
+	                                                          bodyUserData(BodyKind::Ragdoll, instance.handle),
+	                                                          &system());
+	if(!ragdoll) {
+		return false;
+	}
+
+	std::vector<JPH::Mat44> matrices;
+	matrices.reserve(instance.boneOfBody.size());
+	for(VertexGroupId bone : instance.boneOfBody) {
+		matrices.push_back(toJoltMatrix(instance.pose[size_t(bone)]));
+	}
+
+	ensureLevelCollision(instance.entity->pos, LevelRadius);
+	ensureEntityCollision(instance.entity->pos, LevelRadius);
+	ensureNpcCollision(instance.entity->pos, LevelRadius);
+
+	instance.ragdoll = ragdoll;
+	ragdoll->SetPose(JPH::RVec3::sZero(), matrices.data());
+	ragdoll->AddToPhysicsSystem(JPH::EActivation::Activate);
+	instance.startPosition = instance.entity->pos;
+
+	// The parts that were cut off still do not collide
+	cutRagdoll(*instance.entity);
+
+	return true;
+}
+
+void wakeRagdolls(const Vec3f & position, float radius) {
+
+	if(!config.misc.ragdolls || !isPhysicsWorldReady()) {
+		return;
+	}
+
+	// How far the body of a corpse reaches from its position (its lowest point under the root bone)
+	const float BodyReach = 120.f;
+	const GameDuration KeepNear = 1s;
+
+	for(const auto & instance : g_ragdolls) {
+		if(entities.get(instance->handle) != instance->entity || !IsDeadNPC(*instance->entity)
+		   || fartherThan(instance->entity->pos, position, radius + BodyReach)) {
+			continue;
+		}
+		instance->nearUntil = g_gameTime.now() + KeepNear;
+		instance->start = g_gameTime.now();
+		if(!instance->ragdoll) {
+			restartSimulation(*instance);
+		}
+	}
+
+	// Corpses without a ragdoll: loaded, or died far away: they start from the pose they lie in
+	for(Entity & entity : entities(IO_NPC)) {
+		if(&entity == entities.player() || !IsDeadNPC(entity) || entity.show != SHOW_FLAG_IN_SCENE
+		   || !(entity.gameFlags & GFLAG_ISINTREATZONE) || !entity.obj || !entity.obj->m_skeleton
+		   || fartherThan(entity.pos, position, radius + BodyReach) || findRagdoll(entity)) {
+			continue;
+		}
+		if(startRagdoll(entity, nullptr)) {
+			if(RagdollInstance * instance = findRagdoll(entity)) {
+				instance->nearUntil = g_gameTime.now() + KeepNear;
+			}
+		}
 	}
 
 }
@@ -513,7 +655,9 @@ void updateRagdolls() {
 		ensureEntityCollision(root, LevelRadius);
 		ensureNpcCollision(root, LevelRadius);
 
-		if(!instance.ragdoll->IsActive() || g_gameTime.now() - instance.start > MaxSimulationTime) {
+		// Resting bodies stay while something that pushes them is near: it wakes them up when it touches them
+		bool resting = !instance.ragdoll->IsActive() && g_gameTime.now() > instance.nearUntil;
+		if(resting || g_gameTime.now() - instance.start > MaxSimulationTime) {
 			stopSimulation(instance);
 		}
 
@@ -542,6 +686,10 @@ bool startRagdoll(Entity & /* entity */, const Entity * /* killer */) {
 }
 
 void applyRagdollPose(Entity & /* entity */, Skeleton & /* skeleton */) { }
+
+void cutRagdoll(const Entity & /* entity */) { }
+
+void wakeRagdolls(const Vec3f & /* position */, float /* radius */) { }
 
 void updateRagdolls() { }
 
