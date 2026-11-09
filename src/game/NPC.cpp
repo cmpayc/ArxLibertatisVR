@@ -52,6 +52,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <unordered_map>
 #include <limits>
 #include <vector>
 
@@ -585,6 +586,53 @@ static bool ARX_NPC_LaunchPathfind_End(Entity * io, EntityHandle target, const V
 	}
 
 	return ARX_NPC_LaunchPathfind_Cleanup(io);
+}
+
+/*!
+ * A path to a near target through the anchors, around what blocks the way: an NPC stuck walking straight at it
+ *
+ * ARX_NPC_LaunchPathfind starts no path when the target is near (the NPC walks straight to it): an NPC fighting the
+ * player behind a table or a bed walked into it forever (user, measured). When both are nearest to the same anchor,
+ * the path goes to another one near the target.
+ *
+ * \return true if a path is searched
+ */
+static bool ARX_NPC_LaunchDetour(Entity * io, EntityHandle target) {
+
+	Entity * goal = entities.get(target);
+	if(!goal || goal == io) {
+		return false;
+	}
+
+	long from = AnchorData_GetNearest(io->pos, io->physics.cyl);
+	if(from == -1) {
+		return false;
+	}
+	long to = AnchorData_GetNearest(goal->pos, io->physics.cyl);
+	if(to == from) {
+		to = AnchorData_GetNearest(goal->pos, io->physics.cyl, from);
+	}
+	if(to == -1 || to == from) {
+		return false;
+	}
+
+	io->targetinfo = target;
+	io->_npcdata->pathfind.truetarget = target;
+	io->_npcdata->pathfind.listnb = -1;
+	io->_npcdata->pathfind.listpos = 0;
+	io->_npcdata->pathfind.pathwait = 1;
+	delete[] io->_npcdata->pathfind.list;
+	io->_npcdata->pathfind.list = nullptr;
+
+	PATHFINDER_REQUEST request;
+	request.from = from;
+	request.to = to;
+	request.entity = io;
+	if(EERIE_PATHFINDER_Add_To_Queue(request)) {
+		return true;
+	}
+	io->_npcdata->pathfind.pathwait = 0;
+	return false;
 }
 
 bool ARX_NPC_LaunchPathfind(Entity * io, EntityHandle target)
@@ -1767,6 +1815,45 @@ static float ComputeTolerance(const Entity * io, EntityHandle targ) {
 	return TOLERANCE;
 }
 
+/*!
+ * An NPC that is inside something where it stands (a table, a bed: where it sat or slept before it went to fight the
+ * player, every step from there failed and it never moved, user, measured) is moved to the nearest free place within
+ * about a meter, rather towards its target
+ *
+ * \return true if it was inside something and moved out
+ */
+static bool unstickNpc(Entity & npc) {
+
+	const CollisionFlags flags = CFLAG_JUST_TEST | CFLAG_NPC;
+	const float Blocked = -45.f; // Higher than a step
+	Cylinder here = getEntityCylinder(npc);
+	if(CheckAnythingInCylinder(here, &npc, flags) > Blocked) {
+		return false; // Not inside something: walking into it (see the paths)
+	}
+
+	Vec3f toward = npc.target - npc.pos;
+	toward.y = 0.f;
+	float start = (glm::length(toward) > 1.f) ? glm::degrees(std::atan2(toward.x, toward.z)) : 0.f;
+	for(float distance = 20.f; distance <= 120.f; distance += 20.f) {
+		for(int i = 0; i < 16; i++) {
+			// Towards the target first, then more and more to the sides
+			float angle = start + float((i + 1) / 2) * 22.5f * ((i % 2) ? 1.f : -1.f);
+			Vec3f offset(std::sin(glm::radians(angle)) * distance, 0.f, std::cos(glm::radians(angle)) * distance);
+			Cylinder there = here;
+			there.origin += offset;
+			if(CheckAnythingInCylinder(there, &npc, flags) > Blocked
+			   && AttemptValidCylinderPos(there, &npc, flags | CFLAG_RETURN_HEIGHT)) {
+				npc.pos = there.origin;
+				npc.physics.cyl = getEntityCylinder(npc);
+				npc.physics.startpos = npc.physics.targetpos = npc.pos;
+				npc.requestRoomUpdate = true;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static void ManageNPCMovement_End(Entity * io) {
 	
 	AnimLayer & layer0 = io->animlayer[0];
@@ -2134,6 +2221,50 @@ static void ManageNPCMovement_End(Entity * io) {
 		}
 
 		io->_npcdata->moveproblem = 0;
+	}
+
+	/*
+	 * Stuck walking straight to a near target (no path is searched when it is near): around what blocks the way.
+	 * By how far it really moved: the move problems above were reset by moves that did not move it (user, measured).
+	 */
+	{
+		struct Progress {
+			Vec3f pos = Vec3f(0.f);
+			GameInstant since;
+		};
+		static std::unordered_map<size_t, Progress> s_progress;
+		const float MinMove = 10.f; // units
+		const GameDuration StuckTime = 1500ms;
+		Progress & progress = s_progress[size_t(io->index())];
+		GameInstant now = g_gameTime.now();
+		IO_PATHFIND & path = io->_npcdata->pathfind;
+		bool following = path.listnb > 0 && path.listpos < path.listnb;
+		/*
+		 * Wants to get to its target, also while a new path is searched (the player moving searched new paths all
+		 * the time, which reset the time it was stuck, user, measured)
+		 */
+		bool walking = (io->_npcdata->behavior & BEHAVIOUR_MOVE_TO) && !(io->_npcdata->behavior & BEHAVIOUR_FLEE)
+		               && (_dist > TOLERANCE || path.pathwait) && !(io->ioflags & IO_PHYSICAL_OFF);
+		if(!walking || fartherThan(io->pos, progress.pos, MinMove)) {
+			progress.pos = io->pos;
+			progress.since = now;
+		} else if(now - progress.since > StuckTime && unstickNpc(*io)) {
+			progress.pos = io->pos;
+			progress.since = now;
+		} else if(now - progress.since > StuckTime && !path.pathwait) {
+			/*
+			 * Following a path: the next anchor cannot be reached from here (a table or a bed in the way, the NPC
+			 * walked into it forever, user, measured): on to the one after it, around the obstacle
+			 */
+			if(following && path.listpos + 1 < path.listnb) {
+				path.listpos++;
+			} else {
+				EntityHandle target = following ? path.truetarget : io->targetinfo;
+				ARX_NPC_LaunchDetour(io, target);
+			}
+			progress.pos = io->pos;
+			progress.since = now;
+		}
 	}
 
 	// Checks if pathfind final target is still locked on true target
