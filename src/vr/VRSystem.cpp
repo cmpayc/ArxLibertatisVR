@@ -2799,7 +2799,8 @@ void VRSystem::updatePointer() {
 	}
 	if(hand.wasPressed(VRButtonGrip)) {
 		// Touching an object grabs it even while pointing at a panel
-		m_gripIsClick = !isVRGripGrabbing() && !isVRHandAtSheath(pointing); // Not at the sheath (draws the weapon)
+		m_gripIsClick = !isVRGripGrabbing() && !isVRHandAtSheath(pointing) // Not at the sheath (draws the weapon)
+		                && !isVRHandOnWeaponHandle(pointing); // Nor at the handle of a two-handed weapon
 		Vec3f bookPosition;
 		glm::quat bookOrientation;
 		Vec2f bookSize;
@@ -2987,7 +2988,8 @@ void VRSystem::updatePointer() {
 	 */
 	m_offHandUseTarget = EntityHandle();
 	if(inGame && !onUI && !m_bookOpen && !off.isPressed(VRButtonTrigger) && off.aim.valid
-	   && !isVROffHandGrabbing() && !isVRHandAtSheath(offHand) && !isVRHandAtBeltTorch(offHand)) {
+	   && !isVROffHandGrabbing() && !isVRHandAtSheath(offHand) && !isVRHandAtBeltTorch(offHand)
+	   && !isVRHandOnWeaponHandle(offHand)) {
 		// Highlighted like the objects the hands would grab (see isVRUseTarget)
 		if(Entity * target = getGripTarget(offHand, nullptr)) {
 			m_offHandUseTarget = target->index();

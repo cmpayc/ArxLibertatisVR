@@ -47,6 +47,7 @@
 #include "scene/Interactive.h"
 #include "script/Script.h"
 #include "vr/VRCamera.h"
+#include "vr/VRCombat.h"
 #include "vr/VRControls.h"
 #include "vr/VRSystem.h"
 
@@ -1016,6 +1017,10 @@ bool canGrabDirectly(VRHand handId) {
 
 	if(g_vr->isBookInHand()) {
 		return false; // One hand holds the book, the other points at it
+	}
+
+	if(isVRHandOnWeaponHandle(handId)) {
+		return false; // Its grip holds the two-handed weapon (see VRCombat)
 	}
 
 	// The hand holding a drawn weapon attacks with it (fists also grab, see VRCombat)

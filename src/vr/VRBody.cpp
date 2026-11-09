@@ -45,6 +45,7 @@
 #include "physics/NpcCollision.h"
 #include "scene/Object.h"
 #include "vr/VRCamera.h"
+#include "vr/VRCombat.h"
 #include "vr/VRControls.h"
 #include "vr/VRGrab.h"
 #include "vr/VRMath.h"
@@ -884,6 +885,7 @@ Vec3f g_heldEntityPush[VRHandCount] = { Vec3f(0.f), Vec3f(0.f) };
 //! The blade of the weapon held in each hand as drawn in the last frame, from the attach point to the tip (world)
 Vec3f g_weaponBase[VRHandCount];
 Vec3f g_weaponTip[VRHandCount];
+float g_weaponHandle[VRHandCount] = { 0.f, 0.f }; // cm the handle goes behind the weapon hand
 bool g_weaponDrawn[VRHandCount] = { false, false };
 //! The finger tips relative to the wrist in the last frame, in the controller frame (Arx basis), for the hand's shape
 Vec3f g_fingersFromWrist[VRHandCount] = { Vec3f(0.f, 0.f, 15.f), Vec3f(0.f, 0.f, 15.f) };
@@ -1764,6 +1766,39 @@ VertexId getHoldVertex(const EERIE_3DOBJ & object, VRHand hand) {
 	return (hand == VRHandRight) ? object.fastaccess.primary_attach : object.fastaccess.left_attach;
 }
 
+/*!
+ * The middle of a fist as drawn last frame: of the vertices of the palm and the fingers (not the thumb). A handle held
+ * in it goes through there. The attach point of the left hand is not inside the fist: held on the handle by it, the
+ * hand was beside the handle (user, measured).
+ */
+bool getFistCenter(const EERIE_3DOBJ & object, const ArmBones & arm, Vec3f & center) {
+	center = Vec3f(0.f);
+	size_t count = 0;
+	for(VertexGroupId bone : { arm.hand, arm.indexRoot, arm.indexTip, arm.fingersRoot, arm.fingersTip }) {
+		if(!bone || size_t(bone) >= object.m_boneVertices.size()) {
+			continue;
+		}
+		for(VertexId vertex : object.m_boneVertices[bone]) {
+			if(size_t(vertex) < object.vertexWorldPositions.size()) {
+				center += object.vertexWorldPositions[vertex].v;
+				count++;
+			}
+		}
+	}
+	if(count == 0) {
+		return false;
+	}
+	center /= float(count);
+	return true;
+}
+
+//! The second hand on the handle of the weapon (see applyVRBodyIK): its correction, in the weapon hand's space (cm)
+Vec3f g_handleCorrection = Vec3f(0.f);
+bool g_handleHeld = false;
+//! The hands as drawn last frame (rest pose to world): the second hand on a handle is the mirror of the weapon hand
+glm::quat g_lastHandQuat[VRHandCount];
+bool g_lastHandValid[VRHandCount] = { false, false };
+
 //! \return true if the player model holds something (weapon, torch) in a hand
 bool isHoldingItem(const EERIE_3DOBJ & object, VRHand hand) {
 	VertexId vertex = getHoldVertex(object, hand);
@@ -1822,6 +1857,29 @@ Vec3f getHeldItemExtent(const EERIE_3DOBJ & object, VertexId attach) {
 
 	s_extents[&object] = extent;
 	return extent;
+}
+
+//! How far the handle of a weapon goes behind its attach point (away from the blade), in object space
+float getHeldItemHandle(const EERIE_3DOBJ & object, VertexId attach) {
+
+	static std::map<const EERIE_3DOBJ *, float> s_handles;
+	auto it = s_handles.find(&object);
+	if(it != s_handles.end()) {
+		return it->second;
+	}
+
+	float handle = 0.f;
+	Vec3f extent = getHeldItemExtent(object, attach);
+	if(glm::length(extent) > 0.f) {
+		Vec3f blade = glm::normalize(extent);
+		const Vec3f origin = object.vertexlist[attach].v;
+		for(const EERIE_VERTEX & vertex : object.vertexlist) {
+			handle = std::max(handle, -glm::dot(vertex.v - origin, blade));
+		}
+	}
+
+	s_handles[&object] = handle;
+	return handle;
 }
 
 //! Direction of the longest extent of an object from its attach point (the blade of a weapon), in object space
@@ -2019,6 +2077,130 @@ void applyVRBodyIK(Entity & entity, Skeleton & skeleton) {
 		pushes[hand] += getVRHeldHandCorrection(VRHand(hand));
 	}
 
+	/*
+	 * A weapon held with both hands (see VRCombat): the second hand is on its handle, always one fist behind the
+	 * weapon hand along the weapon as it is drawn, turned like the weapon hand, and moves with the weapon where it is
+	 * stopped (instead of colliding with it).
+	 *
+	 * Placed like the weapon hand, then moved along the handle: the left hand is the mirror of the right one and the
+	 * weapon is not exactly along the controller, so where its hold point ends up is measured and corrected each frame
+	 * (the hand was below the end of the handle and beside it, user).
+	 */
+	bool onHandle[VRHandCount] = { false, false };
+	{
+		/*
+		 * A fist behind the weapon hand, but not past the end of the handle (the handles of the swords that can be
+		 * held with both hands are mostly short, one-handed in the game: the hand was beyond the pommel, user)
+		 */
+		const float FistWidth = 9.5f; // cm
+		const float FistHalf = 4.f;   // cm
+		const VRHand weaponHand = getVRWeaponHand();
+		const VRHand secondHand = (weaponHand == VRHandLeft) ? VRHandRight : VRHandLeft;
+		const ArmBones & weaponArm = bones.arms[weaponHand];
+		const ArmBones & secondArm = bones.arms[secondHand];
+		const VRPose secondController = grips[secondHand];
+		float offset;
+		Vec3f weaponWrist;
+		glm::quat weaponOrientation;
+		bool holding = getVRWeaponHandleOffset(secondHand, offset) && g_weaponDrawn[weaponHand] && secondArm.valid()
+		               && getWristTarget(grips[weaponHand], weaponWrist, weaponOrientation);
+		Vec3f axis = g_weaponTip[weaponHand] - g_weaponBase[weaponHand];
+		holding = holding && glm::length(axis) > 1.f;
+		if(holding) {
+
+			axis = glm::normalize(axis);
+			float gap = glm::clamp(g_weaponHandle[weaponHand] - FistHalf, 5.f, FistWidth);
+			Vec3f wanted = g_weaponBase[weaponHand] - axis * gap;
+
+			/*
+			 * Turned like the weapon hand: its mirror image across the plane along the weapon that points ahead of the
+			 * player (the thumbs both towards the blade, the backs of the hands outwards). The weapon hand is turned by
+			 * the game's hold, not like its controller: turned like the controller the second hand was tilted (user).
+			 * Its hand as drawn last frame, mirrored, then the grip orientation that solveArm turns into that hand.
+			 */
+			Vec3f through = glm::normalize(weaponOrientation * Vec3f(0.f, 0.f, 1.f)); // See solveArm
+			glm::quat orientation = glm::normalize(glm::quat(through, axis) * weaponOrientation);
+			Vec3f right = angleToVectorXZ(player.angle.getYaw() - 90.f);
+			Vec3f normal = right - axis * glm::dot(right, axis);
+			glm::mat3x3 across(1.f);
+			if(glm::length(normal) > 0.1f) {
+				normal = glm::normalize(normal);
+				across = glm::mat3x3(1.f) - 2.f * glm::outerProduct(normal, normal);
+				if(g_lastHandValid[weaponHand]) {
+					glm::mat3x3 restMirror(1.f);
+					restMirror[0][0] = -1.f; // The model is symmetric in x
+					glm::mat3x3 hand = across * glm::mat3_cast(g_lastHandQuat[weaponHand]) * restMirror;
+					glm::mat3x3 local = makeBodyFrame(skeleton.bones[secondArm.indexRoot].transinit_global,
+					                                  skeleton.bones[secondArm.thumb].transinit_global);
+					glm::mat3x3 controller = makeBodyFrame(vr::toArxBasis(FingerDirection),
+					                                       vr::toArxBasis(ThumbDirection));
+					orientation = glm::normalize(glm::quat_cast(hand * local * glm::transpose(controller)));
+				}
+			}
+
+			/*
+			 * Turned around the handle like the real hand: the roll of its controller around the weapon (user). The
+			 * thumb sides of the hand and of the controller, seen along the weapon.
+			 */
+			Vec3f realWrist;
+			glm::quat realOrientation;
+			if(getWristTarget(secondController, realWrist, realOrientation)) {
+				Vec3f thumb = vr::toArxBasis(ThumbDirection);
+				Vec3f held = orientation * thumb;
+				Vec3f real = realOrientation * thumb;
+				held -= axis * glm::dot(held, axis);
+				real -= axis * glm::dot(real, axis);
+				if(glm::length(held) > 0.1f && glm::length(real) > 0.1f) {
+					held = glm::normalize(held);
+					real = glm::normalize(real);
+					float angle = std::atan2(glm::dot(axis, glm::cross(held, real)), glm::dot(held, real));
+					orientation = glm::normalize(glm::angleAxis(angle, axis) * orientation);
+				}
+			}
+
+			/*
+			 * Placed so that the middle of its fist is on the handle: where the handle goes through the weapon fist,
+			 * mirrored (the left hand has the mirrored shape of the right hand holding the weapon, see below). The
+			 * wrist relative to it is kept in the frame of the hand, so it stays right when the hand turns around the
+			 * handle; measured on the hand as drawn and corrected each frame.
+			 */
+			if(!g_handleHeld) {
+				// To start with: the weapon wrist from its handle, mirrored
+				g_handleCorrection = glm::inverse(orientation) * (across * (weaponWrist - g_weaponBase[weaponHand]));
+			}
+			Vec3f fist;
+			Vec3f weaponFist;
+			if(g_handleHeld && getFistCenter(*entity.obj, secondArm, fist)
+			   && getFistCenter(*entity.obj, weaponArm, weaponFist)) {
+				Vec3f onLine = g_weaponBase[weaponHand] + axis * glm::dot(weaponFist - g_weaponBase[weaponHand], axis);
+				Vec3f rest = glm::inverse(skeleton.bones[weaponArm.hand].anim.quat) * (onLine - weaponFist);
+				rest.x = -rest.x;
+				fist += g_lastHandQuat[secondHand] * rest;
+				Vec3f error = wanted - fist;
+				g_handleCorrection += glm::inverse(orientation) * error * 0.5f;
+				if(glm::length(g_handleCorrection) > 40.f) {
+					g_handleCorrection = glm::normalize(g_handleCorrection) * 40.f;
+				}
+			}
+
+			grips[secondHand] = grips[weaponHand];
+			Vec3f trackingPosition;
+			glm::quat trackingOrientation;
+			if(worldPoseToTracking(weaponWrist, orientation, trackingPosition, trackingOrientation)) {
+				grips[secondHand].orientation = trackingOrientation;
+			}
+			Vec3f wrist;
+			glm::quat unused;
+			if(getWristTarget(grips[secondHand], wrist, unused)) {
+				pushes[secondHand] = wanted + orientation * g_handleCorrection - wrist;
+				onHandle[secondHand] = true;
+			} else {
+				holding = false;
+			}
+		}
+		g_handleHeld = holding;
+	}
+
 	for(size_t hand = 0; hand < VRHandCount; hand++) {
 		const ArmBones & arm = bones.arms[hand];
 		if(arm.valid()) {
@@ -2048,8 +2230,16 @@ void applyVRBodyIK(Entity & entity, Skeleton & skeleton) {
 					if(g_vr && g_vr->isBookInHand() && g_vr->getBookHand() == VRHand(hand)) {
 						fingers.squeeze = fingers.trigger = 1.f;
 					}
-					curlFingers(skeleton, arm, fingers, entity.anims[ANIM_1H_WAIT], &bones.arms[VRHandRight],
-					            hand == VRHandLeft);
+					if(onHandle[hand]) {
+						fingers.squeeze = fingers.trigger = 1.f; // Around the handle of the weapon
+					}
+					if(onHandle[hand] && hand == VRHandLeft) {
+						// Wrapped around the handle like the right hand holding it (animated by the game), mirrored
+						copyMirroredFingers(skeleton, bones.arms[VRHandRight], arm);
+					} else {
+						curlFingers(skeleton, arm, fingers, entity.anims[ANIM_1H_WAIT], &bones.arms[VRHandRight],
+						            hand == VRHandLeft);
+					}
 				}
 				// In the magic mode the hand drawing the runes points like in the game, also holding a weapon (user)
 				if(g_vr && g_vr->isMagicMode() && g_vr->getPointerHand() == VRHand(hand)) {
@@ -2064,6 +2254,15 @@ void applyVRBodyIK(Entity & entity, Skeleton & skeleton) {
 					                           * (skeleton.bones[tip].anim.trans - skeleton.bones[arm.wrist].anim.trans);
 				}
 			}
+		}
+	}
+
+	// The hands as drawn, for the second hand on a weapon handle next frame
+	for(size_t hand = 0; hand < VRHandCount; hand++) {
+		const ArmBones & arm = bones.arms[hand];
+		g_lastHandValid[hand] = arm.valid() && grips[hand].valid;
+		if(g_lastHandValid[hand]) {
+			g_lastHandQuat[hand] = skeleton.bones[arm.hand].anim.quat;
 		}
 	}
 
@@ -2120,6 +2319,10 @@ const std::vector<bool> * getVRUpperLayerBones(const EERIE_3DOBJ & object) {
 	}
 	
 	return &s_mask;
+}
+
+float getVRWeaponHandleLength(VRHand hand) {
+	return (hand < VRHandCount && g_weaponDrawn[hand]) ? g_weaponHandle[hand] : 0.f;
 }
 
 bool isVRWeaponInWall(VRHand hand) {
@@ -2308,6 +2511,7 @@ void adjustVRLinkedTransform(const Entity & entity, const EERIE_LINKED & link, T
 		if(hand != VRHandCount) {
 			g_weaponBase[hand] = transform.pos;
 			g_weaponTip[hand] = transform.pos + transform.rotation * (getHeldItemExtent(*link.obj, link.lidx2) * transform.scale);
+			g_weaponHandle[hand] = getHeldItemHandle(*link.obj, link.lidx2) * transform.scale;
 			g_weaponDrawn[hand] = true;
 		}
 		return;

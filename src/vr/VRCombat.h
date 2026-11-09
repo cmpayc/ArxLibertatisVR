@@ -65,6 +65,22 @@ Entity * getVRCarriedItem(const Entity & entity, TransformInfo & transform);
 //! Put the lit torch away, unlit, on the belt (the hands are needed, e.g. for the book)
 void hangVRTorchOnBelt();
 
+/*!
+ * Two-handed weapons can be held with both hands (just the look, no effect on the strikes): with one drawn, the grip
+ * of the other hand at its handle (behind the weapon hand) holds it until released. The hand is then drawn on the
+ * handle (see VRBody).
+ *
+ * \return true if this hand is at the handle or holds it: its grip is for the weapon (no grabbing, using, clicking or
+ *         wheels)
+ */
+[[nodiscard]] bool isVRHandOnWeaponHandle(VRHand hand);
+
+/*!
+ * \param offset How far behind the weapon hand this hand holds the handle (along the weapon, m, controller space)
+ * \return true while this hand holds the handle of the two-handed weapon in the other hand
+ */
+[[nodiscard]] bool getVRWeaponHandleOffset(VRHand hand, float & offset);
+
 //! Swing detection and hit checks, in place of ManageCombatModeAnimations - once per frame in combat mode
 void updateVRCombat();
 

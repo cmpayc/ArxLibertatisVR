@@ -820,6 +820,7 @@ void updateBeltTorch() {
 		Vec3f wrist;
 		glm::quat orientation;
 		if(!g_vr->getInput().getHand(hand).wasPressed(VRButtonGrip) || (weaponDrawn && getVRWeaponHand() == hand)
+		   || isVRHandOnWeaponHandle(hand)
 		   || !getVRWristPose(hand, wrist, orientation) || getVRBeltDistance(g_beltCentre, wrist) > BeltTakeRadius) {
 			continue;
 		}
@@ -1027,8 +1028,8 @@ Entity * getVRCarriedItem(const Entity & entity, TransformInfo & transform) {
 }
 
 bool isVRHandAtBeltTorch(VRHand hand) {
-	if(!isVRMotionControlled() || hand >= VRHandCount) {
-		return false;
+	if(!isVRMotionControlled() || hand >= VRHandCount || isVRHandOnWeaponHandle(hand)) {
+		return false; // The grip of a hand at the handle of the weapon holds the weapon
 	}
 	if(g_beltTaking[hand]) {
 		return true;
@@ -1141,14 +1142,113 @@ bool isVRArcheryActive() {
 	return isVRMotionControlled() && (player.Interface & INTER_COMBATMODE) && ARX_EQUIPMENT_GetPlayerWeaponType() == WEAPON_BOW;
 }
 
+namespace {
+
+// Two-handed weapons held with both hands (see isVRHandOnWeaponHandle)
+bool g_twoHanded = false;
+bool g_secondGripHeld = false; // Last frame, to see the grip being pressed (not missed between game frames)
+float g_handleOffset = 0.f; // m behind the weapon hand, where the second hand holds the handle
+/*
+ * The second hand takes the handle anywhere near the weapon hand: two controllers cannot be held one behind the other
+ * on a line like the hands on a handle (they bump into each other), the hand is drawn on the handle anyway. Only on
+ * the blade side it does not count.
+ */
+const float HandleReach = 0.3f;  // m from the weapon hand
+const float HandleMin = 0.09f;   // m behind the weapon hand: the hands do not overlap
+const float HandleMax = 0.2f;    // m: the end of the handle
+
+VRHand getSecondHand() {
+	return (getVRWeaponHand() == VRHandLeft) ? VRHandRight : VRHandLeft;
+}
+
+/*!
+ * A weapon that can be held with both hands is drawn: two-handed ones, and also weapons of the game's one-handed type
+ * without a shield whose handle has room for two hands (only the look: some swords look two-handed, user; not the
+ * short sword)
+ */
+bool isTwoHandedWeaponDrawn() {
+	const float MinHandle = 13.f; // cm behind the weapon hand: the second fist fits
+	WeaponType type = ARX_EQUIPMENT_GetPlayerWeaponType();
+	bool shield = entities.get(player.equiped[EQUIP_SLOT_SHIELD]) != nullptr;
+	bool longHandle = getVRWeaponHandleLength(getVRWeaponHand()) >= MinHandle;
+	return (player.Interface & INTER_COMBATMODE) && getHeldWeapon() != nullptr
+	       && (type == WEAPON_2H || (type == WEAPON_1H && !shield && longHandle));
+}
+
+//! Where along the handle the second hand is (m behind the weapon hand), false if it is not at the handle
+bool getHandleOffset(float & offset) {
+	const VRHandState & weapon = g_vr->getInput().getHand(getVRWeaponHand());
+	const VRHandState & second = g_vr->getInput().getHand(getSecondHand());
+	if(!weapon.grip.valid || !second.grip.valid) {
+		return false;
+	}
+	// The blade points through the fist (OpenXR grip: -z), the handle goes the other way
+	Vec3f back = weapon.grip.orientation * Vec3f(0.f, 0.f, 1.f);
+	Vec3f relative = second.grip.position - weapon.grip.position;
+	float along = glm::dot(relative, back);
+	if(glm::length(relative) > HandleReach || along < -0.1f) {
+		return false;
+	}
+	offset = glm::clamp(along, HandleMin, HandleMax);
+	return true;
+}
+
+void updateTwoHandedGrip() {
+
+	const VRHand second = getSecondHand();
+	const VRHandState & state = g_vr->getInput().getHand(second);
+	const bool pressed = state.isPressed(VRButtonGrip);
+	const bool pressedNow = pressed && !g_secondGripHeld;
+	g_secondGripHeld = pressed;
+	if(!isTwoHandedWeaponDrawn() || !pressed || getVRHeldEntity(second)) {
+		if(g_twoHanded) {
+			g_vr->getInput().vibrate(second, 0.15f, 0.03f);
+		}
+		g_twoHanded = false;
+		return;
+	}
+
+	float offset;
+	if(!g_twoHanded && pressedNow) {
+		if(getHandleOffset(offset)) {
+			g_twoHanded = true;
+			g_handleOffset = offset;
+			g_vr->getInput().vibrate(second, 0.4f, 0.05f);
+			g_vr->getInput().vibrate(getVRWeaponHand(), 0.2f, 0.03f);
+		}
+	}
+}
+
+} // anonymous namespace
+
+bool isVRHandOnWeaponHandle(VRHand hand) {
+	if(!g_vr || !isVRMotionControlled() || hand != getSecondHand() || !isTwoHandedWeaponDrawn()
+	   || getVRHeldEntity(hand)) {
+		return false;
+	}
+	float offset;
+	return g_twoHanded || getHandleOffset(offset);
+}
+
+bool getVRWeaponHandleOffset(VRHand hand, float & offset) {
+	if(!g_twoHanded || hand != getSecondHand() || !isTwoHandedWeaponDrawn()) {
+		return false;
+	}
+	offset = g_handleOffset;
+	return true;
+}
+
 void updateVRCombat() {
 
 	Entity * io = entities.player();
 	bool canFight = ARXmenu.mode() == Mode_InGame && !BLOCK_PLAYER_CONTROLS && player.lifePool.current > 0.f;
 	if(!isVRMotionControlled() || !g_vr || !io || !io->obj || !canFight) {
 		resetSwings();
+		g_twoHanded = false;
 		return;
 	}
+
+	updateTwoHandedGrip();
 
 	updateTorch(*io);
 	updateMagicGlow(*io);
@@ -1186,7 +1286,7 @@ void updateVRCombat() {
 
 	// The other hand strikes with what it holds
 	const VRHand otherHand = (getVRWeaponHand() == VRHandLeft) ? VRHandRight : VRHandLeft;
-	if(Entity * item = getVRHeldEntity(otherHand)) {
+	if(Entity * item = getVRHeldEntity(otherHand); item && !g_twoHanded) {
 		updateHeldItemSwing(*io, otherHand, *item, dt);
 	} else {
 		g_swings[otherHand] = Swing();

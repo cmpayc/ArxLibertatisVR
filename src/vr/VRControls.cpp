@@ -387,7 +387,8 @@ void updateSpellWheel() {
 	const VRHandState & state = g_vr->getInput().getHand(hand);
 	bool fist = state.isPressed(VRButtonGrip) && state.isPressed(VRButtonTrigger) && state.grip.valid;
 	bool usable = !g_precast.empty() && !g_vr->isMagicMode() && ARXmenu.mode() == Mode_InGame
-	              && !BLOCK_PLAYER_CONTROLS && !isVRArcheryActive() && !isVRGrabbing() && !g_vr->isBookInHand();
+	              && !BLOCK_PLAYER_CONTROLS && !isVRArcheryActive() && !isVRGrabbing() && !g_vr->isBookInHand()
+	              && !isVRHandOnWeaponHandle(hand); // The grip holds the two-handed weapon
 
 	if(!g_spellWheelOpen) {
 		// On an item the fist takes its whole stack instead (see VRGrab)
@@ -454,7 +455,8 @@ void updateItemWheel() {
 	bool weaponInHand = (player.Interface & INTER_COMBATMODE) && ARX_EQUIPMENT_GetPlayerWeaponType() != WEAPON_BARE
 	                    && getVRWeaponHand() == hand;
 	bool usable = ARXmenu.mode() == Mode_InGame && !BLOCK_PLAYER_CONTROLS && !isVROffHandGrabbing()
-	              && !isVRArcheryActive() && !weaponInHand && !g_vr->isBookInHand();
+	              && !isVRArcheryActive() && !weaponInHand && !g_vr->isBookInHand()
+	              && !isVRHandOnWeaponHandle(hand); // The grip holds the two-handed weapon
 
 	if(!g_wheelOpen) {
 		// On an item the trigger may be the start of grip and trigger taking its whole stack (see VRGrab)

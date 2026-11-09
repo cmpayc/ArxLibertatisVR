@@ -66,6 +66,9 @@ bool getVRHipPosition(VRHand side, Vec3f & position);
 //! \return true while the item held in a hand of the player model (weapon) is stopped by a wall
 bool isVRWeaponInWall(VRHand hand);
 
+//! How far the handle of the weapon drawn in a hand goes behind the hand (cm, as drawn), 0 without one
+[[nodiscard]] float getVRWeaponHandleLength(VRHand hand);
+
 /*!
  * The bones that animation layers above the base layer (combat, spells) may move: only the hands and fingers, so that
  * the body keeps its normal pose and the fingers still hold the weapon. The arms follow the controllers.
