@@ -724,9 +724,11 @@ void staggerNpc(Entity & npc) {
 	g_staggered.emplace_back(npc.index(), now);
 }
 
+void pushRestingItem(Entity & entity, const Vec3f & velocity);
+
 /*!
  * What the items hit: collision sounds like the standard physics (at most one every 100 ms per item), heavy items
- * thrown hard stagger the NPC they hit
+ * thrown hard stagger the NPC they hit, lying items hit hard are knocked away
  */
 void handleContacts() {
 
@@ -746,6 +748,21 @@ void handleContacts() {
 
 			JPH::uint64 other = event.userData[1 - side];
 
+			/*
+			 * A flying item hitting a lying item hard from the side knocks it away. Falling on it does not, whatever
+			 * the speed: it lands on it (a fish dropped on a plate, user).
+			 */
+			const float KnockSpeed = 2.f; // m/s, sideways
+			if(bodyKind(other) == BodyKind::RestingItem) {
+				JPH::Vec3 velocity = system().GetBodyInterface().GetLinearVelocity(item->body);
+				float sideways = std::sqrt(velocity.GetX() * velocity.GetX() + velocity.GetZ() * velocity.GetZ());
+				Entity * lying = entities.get(bodyEntity(other));
+				if(lying && sideways >= KnockSpeed) {
+					Vec3f direction = glm::normalize(Vec3f(velocity.GetX(), 0.f, velocity.GetZ()));
+					pushRestingItem(*lying, direction * (sideways * UnitsPerMeter * 0.5f));
+				}
+			}
+
 			if(bodyKind(other) == BodyKind::Npc && !item->staggered && item->mass >= StaggerMass
 			   && event.speed >= StaggerSpeed) {
 				if(Entity * npc = entities.get(bodyEntity(other))) {
@@ -759,6 +776,8 @@ void handleContacts() {
 				case BodyKind::Ragdoll:
 				case BodyKind::Npc: otherMaterial = MATERIAL_FLESH; break;
 				case BodyKind::Item:
+				case BodyKind::HeldItem:
+				case BodyKind::RestingItem:
 				case BodyKind::StaticEntity: {
 					if(Entity * otherEntity = entities.get(bodyEntity(other))) {
 						otherMaterial = otherEntity->material;
@@ -865,7 +884,12 @@ bool castHeldItem(const JPH::Shape & shape, const Vec3f & position, const glm::q
 			continue;
 		}
 		JPH::uint64 userData = system().GetBodyInterface().GetUserData(hit.mBodyID2);
-		if(bodyKind(userData) == BodyKind::RestingItem) {
+		/*
+		 * A lying item is pushed away by a held item moving sideways or up into it, but pressing down on it does not
+		 * push it into what it lies on: it holds the held item (to put a fish on a plate, user)
+		 */
+		bool pressing = glm::dot(glm::normalize(motion), Vec3f(0.f, 1.f, 0.f)) > 0.7f; // Y points down
+		if(bodyKind(userData) == BodyKind::RestingItem && !pressing) {
 			if(Entity * item = entities.get(bodyEntity(userData))) {
 				// Pushed at least a little, more when hit faster
 				Vec3f push = motion / std::max(seconds, 0.001f);
@@ -1015,6 +1039,8 @@ void updateItemBodies() {
 		ensureLevelCollision(entity->pos, CollisionRadius);
 		ensureEntityCollision(entity->pos, CollisionRadius);
 		ensureNpcCollision(entity->pos, CollisionRadius);
+		// It lands on the items lying near it (a fish dropped on a plate), and knocks them away (see handleContacts)
+		ensureRestingItemBodies(*entity, entity->pos);
 
 		++it;
 	}
