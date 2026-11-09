@@ -41,6 +41,7 @@
 #include "graphics/Math.h"
 #include "graphics/Raycast.h"
 #include "io/log/Logger.h"
+#include "physics/ItemPhysics.h"
 #include "physics/NpcCollision.h"
 #include "scene/Object.h"
 #include "vr/VRCamera.h"
@@ -2063,6 +2064,27 @@ void applyVRBodyIK(Entity & entity, Skeleton & skeleton) {
 					                           * (skeleton.bones[tip].anim.trans - skeleton.bones[arm.wrist].anim.trans);
 				}
 			}
+		}
+	}
+
+	// The hands and the weapons in them push items, where they are drawn (see physics::updateItemPusher)
+	{
+		const float HandRadius = 4.f; // cm
+		const float BladeRadius = 2.f; // cm
+		float dt = glm::clamp(g_vr->getFrameDuration(), 0.001f, 0.1f);
+		for(size_t hand = 0; hand < VRHandCount; hand++) {
+			const ArmBones & arm = bones.arms[hand];
+			bool handValid = arm.valid() && grips[hand].valid;
+			Vec3f wrist(0.f);
+			Vec3f fingers(0.f);
+			if(handValid) {
+				VertexGroupId tip = arm.fingersTip ? arm.fingersTip : arm.indexRoot;
+				wrist = skeleton.bones[arm.wrist].anim.trans;
+				fingers = skeleton.bones[tip].anim.trans;
+			}
+			physics::updateItemPusher(hand, handValid, wrist, fingers, HandRadius, dt);
+			bool weaponValid = handValid && weapons[hand] && g_weaponDrawn[hand];
+			physics::updateItemPusher(2 + hand, weaponValid, g_weaponBase[hand], g_weaponTip[hand], BladeRadius, dt);
 		}
 	}
 

@@ -68,6 +68,8 @@ enum class BodyKind : JPH::uint64 {
 	Npc = 5,        // A part of a living NPC, moved by its animation
 	HeldItem = 6,   // An item held in a VR hand, moved by the hand (see constrainHeldItem)
 	RestingItem = 7, // An item lying near a held item: it is pushed away when the held item hits it
+	Hand = 8,       // A VR hand, moved by the hand: it pushes items (see updateItemPusher)
+	Weapon = 9,     // A weapon held in a VR hand: it pushes items
 };
 
 [[nodiscard]] inline JPH::uint64 bodyUserData(BodyKind kind, EntityHandle entity) noexcept {

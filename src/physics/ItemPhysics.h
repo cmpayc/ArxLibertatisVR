@@ -95,6 +95,21 @@ void releaseHeldItem(const Entity & item);
  */
 bool launchItem(Entity & item, const Vec3f & velocity);
 
+//! Pushers: the VR hands and the weapons held in them
+inline constexpr size_t ItemPusherCount = 4;
+
+/*!
+ * A VR hand or the weapon it holds pushes items: a capsule moved where it is drawn, once per frame. Flying items and
+ * ragdolls bounce off it, lying items it moves into are launched with its velocity.
+ *
+ * \param index  0 and 1 for the hands, 2 and 3 for the weapons in them
+ * \param valid  false if it is not there (not tracked, no weapon): it is removed
+ * \param from   One end of the capsule (game units)
+ * \param to     The other end
+ * \param radius Of the capsule (game units)
+ */
+void updateItemPusher(size_t index, bool valid, const Vec3f & from, const Vec3f & to, float radius, float seconds);
+
 } // namespace physics
 
 #endif // ARX_PHYSICS_ITEMPHYSICS_H
