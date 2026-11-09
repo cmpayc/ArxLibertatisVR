@@ -36,6 +36,7 @@
 #include "game/Equipment.h"
 #include "game/Inventory.h"
 #include "game/Player.h"
+#include "game/npc/Dismemberment.h"
 #include "graphics/GraphicsTypes.h"
 #include "graphics/particle/ParticleEffects.h"
 #include "graphics/particle/ParticleTextures.h"
@@ -404,6 +405,7 @@ bool landPunch(Entity & io, VRHand hand, Swing & swing, Entity * target, const V
 	player.m_strikeAimRatio = std::min(strikeRatio(swing, FistSwing), maxRatio);
 	float damage = (player.m_miscFull.damages + 1.f) * player.m_strikeAimRatio;
 	bool hit = false;
+	g_playerPunching = true; // Smashes limbs like a blunt weapon (see ARX_NPC_TryToCutSomething)
 	if(entities.get(player.equiped[EQUIP_SLOT_WEAPON])) {
 		// The weapon is in its sheath: punch without its damage bonus (the game's punches use the full attack)
 		if(target && (target->ioflags & IO_NPC)) {
@@ -414,7 +416,8 @@ bool landPunch(Entity & io, VRHand hand, Swing & swing, Entity * target, const V
 	} else {
 		hit = tryToDoDamage(position, damage, 40.f, io);
 	}
-	if(!hit) {
+	g_playerPunching = false;
+if(!hit) {
 		return false;
 	}
 

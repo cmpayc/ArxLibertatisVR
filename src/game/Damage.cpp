@@ -812,7 +812,7 @@ float damageNpc(Entity & npc, float dmg, Entity * source, Spell * spell, DamageT
 	}
 	
 	if(npc._npcdata->lifePool.current <= 0.f) {
-		if((source != entities.player() || entities.get(player.equiped[EQUIP_SLOT_WEAPON]))
+		if((source != entities.player() || entities.get(player.equiped[EQUIP_SLOT_WEAPON]) || g_playerPunching)
 		   && dmg >= npc._npcdata->lifePool.max * 0.4f && pos) {
 			ARX_NPC_TryToCutSomething(&npc, pos, source);
 		}
@@ -893,7 +893,7 @@ float damageNpc(Entity & npc, float dmg, Entity * source, Spell * spell, DamageT
 	
 	if(npc._npcdata->lifePool.current <= 0.f) {
 		npc._npcdata->lifePool.current = 0.f;
-		if((source != entities.player() || entities.get(player.equiped[EQUIP_SLOT_WEAPON]))
+		if((source != entities.player() || entities.get(player.equiped[EQUIP_SLOT_WEAPON]) || g_playerPunching)
 		   && dmg >= npc._npcdata->lifePool.max * 0.5f && pos) {
 			ARX_NPC_TryToCutSomething(&npc, pos, source, true);
 		}

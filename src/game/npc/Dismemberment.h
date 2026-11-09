@@ -42,6 +42,12 @@ void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity 
                                bool killingBlow = false);
 
 /*!
+ * The player is punching (VR: with the fist or an object held in the hand) while this is set: the punch smashes limbs
+ * like a blunt weapon, also without a weapon equipped, and never slices (not even with a sword in its sheath)
+ */
+extern bool g_playerPunching;
+
+/*!
  * Brutal mode ([misc] brutal_mode): the slow motion after a limb was cut off in a kill and the blood pouring from the
  * wounds, once per frame
  */

@@ -96,10 +96,16 @@ static void keepSeveredPart(Entity & part) {
  *
  * Only with limb slicing ([misc] limb_slicing): the sliced off part stays as a loose object.
  */
-static bool isSlicing(const Entity * source) {
+bool g_playerPunching = false;
 
+static bool isSlicing(const Entity * source) {
+	
 	if(!source || !config.misc.limbSlicing) {
 		return false;
+	}
+	
+	if(source == entities.player() && g_playerPunching) {
+		return false; // Fists are blunt
 	}
 
 	const Entity * weapon = nullptr;
