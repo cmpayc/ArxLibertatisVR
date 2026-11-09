@@ -700,6 +700,16 @@ static void CheckAnythingInCylinder_Obstacle(const Cylinder & cylinder, const En
 	}
 
 	/*
+	 * NPCs push large items out of their way (see below): the tests of their path finding do not stop at them. They
+	 * did, and the NPC never made the step that pushes the item: it stood in front of a stool (user, measured).
+	 */
+	if((source.ioflags & IO_NPC) && &source != entities.player() && (flags & CFLAG_JUST_TEST)
+	   && config.misc.joltItemPhysics) {
+		return;
+	}
+
+
+	/*
 	 * An NPC walking into it pushes it away instead (it got stuck at a stool, user): launched gently away from the
 	 * NPC, it does not block this step. Only when the NPC really moves (not the tests of the path finding), at most
 	 * every 0.3 s per item.

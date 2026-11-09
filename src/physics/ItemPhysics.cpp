@@ -1062,6 +1062,7 @@ bool updateItemPhysics(Entity & item) {
 	return true;
 }
 
+
 void updateItemBodies() {
 
 	g_updateCount++;
@@ -1173,6 +1174,14 @@ bool isMovementObstacle(const Entity & item) {
 
 	// Flying (it hits characters as a body), carried
 	if((item.obj->pbox && item.obj->pbox->active == 1) || &item == g_draggedEntity) {
+		return false;
+	}
+
+	/*
+	 * Not decoration: items that cannot be used or taken (the stools of a tavern) did not block anyone in the game,
+	 * and they cannot be grabbed out of the way (user)
+	 */
+	if(!(item.gameFlags & GFLAG_INTERACTIVITY)) {
 		return false;
 	}
 	#if ARX_HAVE_OPENXR
