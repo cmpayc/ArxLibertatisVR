@@ -77,6 +77,16 @@ bool constrainHeldItem(Entity & item, Vec3f & position, glm::quat & rotation, fl
 //! The item is no longer held (dropped or thrown: its own body replaces the one of the hand at once)
 void releaseHeldItem(const Entity & item);
 
+/*!
+ * Launch an item with exactly this velocity (game units per second), as its body will fly
+ *
+ * EERIE_PHYSICS_BOX_Launch takes a direction in the units of the standard physics, which runs faster than real time
+ * and slows items down a lot: converted to a body it makes them far too fast.
+ *
+ * \return false if the standard physics moves items (the caller launches it the standard way)
+ */
+bool launchItem(Entity & item, const Vec3f & velocity);
+
 } // namespace physics
 
 #endif // ARX_PHYSICS_ITEMPHYSICS_H

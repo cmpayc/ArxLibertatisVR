@@ -520,16 +520,7 @@ bool isPenetrating(const JPH::Shape & shape, const Vec3f & position, const glm::
 void pushRestingItem(Entity & entity, const Vec3f & velocity) {
 
 	removeExtraBody(g_restingBodies, entity);
-	if(!entity.obj || !entity.obj->pbox) {
-		return;
-	}
-
-	EERIE_PHYSICS_BOX_Launch(entity.obj, entity.pos, entity.angle, Vec3f(0.f));
-	// The launch velocity in the units of the standard physics, converted back by createItemBody
-	Vec3f standard = velocity / (StandardTimeScale * std::max(entity.rubber, 0.01f));
-	for(PhysicsParticle & particle : entity.obj->pbox->vert) {
-		particle.velocity = standard;
-	}
+	launchItem(entity, velocity);
 	entity.soundtime = 0;
 	entity.soundcount = 0;
 	entity.gameFlags &= ~GFLAG_NOCOMPUTATION;
@@ -851,6 +842,29 @@ void releaseHeldItem(const Entity & item) {
 	}
 }
 
+bool launchItem(Entity & item, const Vec3f & velocity) {
+
+	if(!config.misc.joltItemPhysics || !isPhysicsWorldReady() || !item.obj || !item.obj->pbox) {
+		return false;
+	}
+
+	const float MaxSpeed = 1500.f; // units per second
+	Vec3f limited = velocity;
+	float speed = glm::length(limited);
+	if(speed > MaxSpeed) {
+		limited *= MaxSpeed / speed;
+	}
+
+	EERIE_PHYSICS_BOX_Launch(item.obj, item.pos, item.angle, Vec3f(0.f));
+	// In the units of the standard physics: createItemBody converts them back to exactly this velocity
+	Vec3f standard = limited / (StandardTimeScale * std::max(item.rubber, 0.01f));
+	for(PhysicsParticle & particle : item.obj->pbox->vert) {
+		particle.velocity = standard;
+	}
+
+	return true;
+}
+
 } // namespace physics
 
 #else // !ARX_HAVE_JOLT
@@ -879,6 +893,10 @@ bool constrainHeldItem(Entity & /* item */, Vec3f & /* position */, glm::quat & 
 }
 
 void releaseHeldItem(const Entity & /* item */) { }
+
+bool launchItem(Entity & /* item */, const Vec3f & /* velocity */) {
+	return false;
+}
 
 } // namespace physics
 

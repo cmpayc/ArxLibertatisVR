@@ -70,7 +70,19 @@ struct GrabHand {
 	bool valid = false;
 	Vec3f position = Vec3f(0.f);
 	glm::quat orientation = glm::quat(1.f, 0.f, 0.f, 0.f);
-	Vec3f velocity = Vec3f(0.f); //!< World units (cm) per second
+	Vec3f velocity = Vec3f(0.f); //!< World units (cm) per second, smoothed
+	//! The unsmoothed velocity of the last frames and how long ago, to throw with the peak (see getThrowVelocity)
+	static constexpr size_t RecentFrames = 16;
+	Vec3f recentVelocity[RecentFrames];
+	float recentAge[RecentFrames];
+	size_t recentIndex = 0;
+
+	GrabHand() {
+		for(size_t i = 0; i < RecentFrames; i++) {
+			recentVelocity[i] = Vec3f(0.f);
+			recentAge[i] = std::numeric_limits<float>::max(); // Not measured yet
+		}
+	}
 
 	// The grabbed entity (a handle: it may be destroyed by a script while held)
 	GrabState state = GrabNone;
@@ -500,7 +512,25 @@ void startGrab(GrabHand & hand, Entity & entity, bool fromInterface = false) {
 }
 
 //! Let go of an entity with a velocity (dropping or throwing it)
-void releaseEntity(GrabHand & hand, Entity & entity, const Vec3f & velocity, bool dragged) {
+/*!
+ * The velocity to throw with when the hand lets go: the fastest of the last 0.1 s (the hand already slows down when
+ * it opens, and the smoothed velocity lags behind the peak)
+ */
+Vec3f getThrowVelocity(const GrabHand & hand) {
+	const float Window = 0.1f; // s
+	Vec3f fastest = hand.velocity;
+	for(size_t i = 0; i < GrabHand::RecentFrames; i++) {
+		if(hand.recentAge[i] <= Window && glm::length(hand.recentVelocity[i]) > glm::length(fastest)) {
+			fastest = hand.recentVelocity[i];
+		}
+	}
+	return fastest;
+}
+
+/*!
+ * \param thrown Thrown by the hand (a little faster, see ThrowBoost), not let go during a pull
+ */
+void releaseEntity(GrabHand & hand, Entity & entity, const Vec3f & velocity, bool dragged, bool thrown = true) {
 
 	physics::releaseHeldItem(entity);
 	ARX_PLAYER_Remove_Invisibility();
@@ -512,7 +542,12 @@ void releaseEntity(GrabHand & hand, Entity & entity, const Vec3f & velocity, boo
 		setDraggedEntity(nullptr);
 	}
 
-	if(entity.obj && entity.obj->pbox) {
+	// Thrown objects feel weak at the exact speed of the hand in VR: a little faster
+	const float ThrowBoost = 1.5f;
+	if(entity.obj && entity.obj->pbox
+	   && physics::launchItem(entity, velocity * ((thrown ? ThrowBoost : 1.f) * config.vr.throwStrength))) {
+		// Rigid body items fly with the velocity of the hand (or of the pull, when let go during it)
+	} else if(entity.obj && entity.obj->pbox) {
 		// The physics boxes are launched with a direction scaled by about 250 (see EERIE_PHYSICS_BOX_Launch)
 		Vec3f launch = velocity * (config.vr.throwStrength / 250.f);
 		if(glm::length(launch) > 4.f) {
@@ -723,7 +758,7 @@ void updateGrab(VRHand handId, Entity & entity, bool release, bool store, bool d
 			if(release) {
 				// Let go during the flight: keep flying with the current velocity
 				float dt = std::max(g_vr->getFrameDuration(), 0.001f);
-				releaseEntity(hand, entity, (position - previous) / dt, dragged);
+				releaseEntity(hand, entity, (position - previous) / dt, dragged, false);
 				return;
 			}
 			if(t >= 1.f) {
@@ -743,7 +778,7 @@ void updateGrab(VRHand handId, Entity & entity, bool release, bool store, bool d
 					hand.resetGrab();
 					return;
 				}
-				releaseEntity(hand, entity, hand.velocity, dragged);
+				releaseEntity(hand, entity, getThrowVelocity(hand), dragged);
 				return;
 			}
 			// Food or a drink brought to the mouth is eaten or drunk (user request)
@@ -860,13 +895,20 @@ void updateVRHandMotion() {
 		}
 
 		if(hand.valid && dt > 0.f) {
+			for(float & age : hand.recentAge) {
+				age += dt;
+			}
 			Vec3f delta = position - hand.position;
 			// Ignore jumps (teleports, turning the play space)
 			if(glm::length(delta) < 50.f) {
 				hand.velocity += (delta / dt - hand.velocity) * (1.f - std::exp(-dt * 20.f));
+				hand.recentVelocity[hand.recentIndex] = delta / dt;
 			} else {
 				hand.velocity = Vec3f(0.f);
+				hand.recentVelocity[hand.recentIndex] = Vec3f(0.f);
 			}
+			hand.recentAge[hand.recentIndex] = 0.f;
+			hand.recentIndex = (hand.recentIndex + 1) % GrabHand::RecentFrames;
 		}
 
 		hand.position = position;
