@@ -20,6 +20,8 @@
 #ifndef ARX_PHYSICS_ITEMPHYSICS_H
 #define ARX_PHYSICS_ITEMPHYSICS_H
 
+#include <vector>
+
 #include <glm/gtc/quaternion.hpp>
 
 #include "math/Types.h"
@@ -61,6 +63,12 @@ void clearItemBodies();
 
 //! The distance from the origin of an item to its farthest vertex (game units, scaled)
 [[nodiscard]] float getItemRadius(const Entity & item);
+
+/*!
+ * Points all over the surface of an item model, a few cm apart, in model space (game units, scaled): to collide with
+ * its real shape (see CheckAnythingInCylinder_Obstacle). Empty without Jolt.
+ */
+[[nodiscard]] const std::vector<Vec3f> & getItemSurfacePoints(const Entity & item);
 
 /*!
  * Move an item held in a VR hand from where it is towards where the hand wants it: it stops at walls, fixed entities

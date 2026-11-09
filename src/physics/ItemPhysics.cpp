@@ -26,6 +26,8 @@
 #include "physics/JoltWorld.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <limits>
 #include <unordered_map>
 #include <vector>
@@ -34,6 +36,8 @@
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
+#include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
@@ -94,7 +98,9 @@ struct ItemSize {
 	float scale = 0.f;
 	float mass = 0.f; // kg
 	float radius = 0.f; // game units
-	JPH::RefConst<JPH::Shape> shape; //!< Null if the model has none
+	JPH::RefConst<JPH::Shape> shape; //!< Convex parts for moving bodies, null if the model has none
+	JPH::RefConst<JPH::Shape> mesh; //!< The triangles for still bodies, null if the model has none
+	std::vector<Vec3f> surface; //!< Points of its surface, model space in game units (see getItemSurfacePoints)
 
 };
 
@@ -154,36 +160,330 @@ void setModelRotation(Entity & entity, const glm::quat & rotation) {
 	entity.angle = angle;
 }
 
-//! The shape of an item model, in model space (meters)
-JPH::RefConst<JPH::Shape> createItemShape(const EERIE_3DOBJ & object, float scale) {
+//! The convex hull of points (meters), or a thin box around them if they are flat (scrolls, leaves)
+JPH::RefConst<JPH::Shape> createHull(const std::vector<Vec3f> & points) {
 
-	if(object.vertexlist.empty()) {
+	if(points.empty()) {
 		return nullptr;
 	}
 
-	JPH::Array<JPH::Vec3> points;
-	size_t stride = (object.vertexlist.size() + MaxHullPoints - 1) / MaxHullPoints;
+	JPH::Array<JPH::Vec3> hullPoints;
 	Vec3f min(std::numeric_limits<float>::max());
 	Vec3f max(std::numeric_limits<float>::lowest());
-	for(size_t i = 0; i < object.vertexlist.size(); i += stride) {
-		Vec3f p = object.vertexlist[VertexId(i)].v * scale / UnitsPerMeter;
-		points.push_back(JPH::Vec3(p.x, p.y, p.z));
-		min = glm::min(min, p);
-		max = glm::max(max, p);
+	for(const Vec3f & point : points) {
+		min = glm::min(min, point);
+		max = glm::max(max, point);
+	}
+	if(points.size() <= MaxHullPoints) {
+		for(const Vec3f & point : points) {
+			hullPoints.push_back(JPH::Vec3(point.x, point.y, point.z));
+		}
+	} else {
+		/*
+		 * Too many points (the surface samples of a part): the farthest one in each of many directions, which keeps
+		 * the corners (every n-th point would cut them off)
+		 */
+		const int Directions = 96;
+		std::vector<size_t> extremes;
+		for(int i = 0; i < Directions; i++) {
+			float y = 1.f - 2.f * (float(i) + 0.5f) / float(Directions);
+			float radius = std::sqrt(std::max(0.f, 1.f - y * y));
+			float angle = 2.39996323f * float(i); // The golden angle: evenly over the sphere
+			Vec3f direction(std::cos(angle) * radius, y, std::sin(angle) * radius);
+			size_t farthest = 0;
+			float best = std::numeric_limits<float>::lowest();
+			for(size_t j = 0; j < points.size(); j++) {
+				float along = glm::dot(points[j], direction);
+				if(along > best) {
+					best = along;
+					farthest = j;
+				}
+			}
+			if(std::find(extremes.begin(), extremes.end(), farthest) == extremes.end()) {
+				extremes.push_back(farthest);
+			}
+		}
+		for(size_t index : extremes) {
+			hullPoints.push_back(JPH::Vec3(points[index].x, points[index].y, points[index].z));
+		}
 	}
 
-	JPH::ConvexHullShapeSettings hull(points, 0.005f);
-	JPH::ShapeSettings::ShapeResult result = hull.Create();
-	if(result.IsValid()) {
-		return result.Get();
+	if(hullPoints.size() >= 4) {
+		JPH::ConvexHullShapeSettings hull(hullPoints, 0.005f);
+		JPH::ShapeSettings::ShapeResult result = hull.Create();
+		if(result.IsValid()) {
+			return result.Get();
+		}
 	}
 
-	// Flat items (scrolls, leaves): a thin box around them
 	Vec3f center = (min + max) * 0.5f;
 	Vec3f half = glm::max((max - min) * 0.5f, Vec3f(0.005f));
 	JPH::RefConst<JPH::Shape> box = new JPH::BoxShape(JPH::Vec3(half.x, half.y, half.z), 0.f);
 	JPH::RotatedTranslatedShapeSettings offset(JPH::Vec3(center.x, center.y, center.z), JPH::Quat::sIdentity(), box);
-	result = offset.Create();
+	JPH::ShapeSettings::ShapeResult result = offset.Create();
+	return result.IsValid() ? result.Get() : nullptr;
+}
+
+//! The vertices of an item model in model space, in meters
+std::vector<Vec3f> getModelPoints(const EERIE_3DOBJ & object, float scale) {
+	std::vector<Vec3f> points;
+	points.reserve(object.vertexlist.size());
+	for(const EERIE_VERTEX & vertex : object.vertexlist) {
+		points.push_back(vertex.v * scale / UnitsPerMeter);
+	}
+	return points;
+}
+
+//! The single convex hull around a whole item model (meters): for its mass and size (see getItemSize)
+JPH::RefConst<JPH::Shape> createItemHull(const EERIE_3DOBJ & object, float scale) {
+	return createHull(getModelPoints(object, scale));
+}
+
+/*!
+ * Which parts of the box around a model are inside it: on its surface or enclosed by it (not reached from outside).
+ * For the convex decomposition of the model (see createItemShape).
+ */
+class SolidVoxels {
+
+	Vec3f m_origin = Vec3f(0.f);
+	float m_size = 1.f;
+	glm::ivec3 m_count = glm::ivec3(0);
+	std::vector<unsigned char> m_solid;
+
+	[[nodiscard]] size_t index(const glm::ivec3 & cell) const {
+		return (size_t(cell.z) * size_t(m_count.y) + size_t(cell.y)) * size_t(m_count.x) + size_t(cell.x);
+	}
+
+	[[nodiscard]] glm::ivec3 cellOf(const Vec3f & point) const {
+		return glm::clamp(glm::ivec3(glm::floor((point - m_origin) / m_size)), glm::ivec3(0), m_count - glm::ivec3(1));
+	}
+
+public:
+
+	SolidVoxels(const std::vector<Vec3f> & points, const std::vector<std::array<size_t, 3>> & triangles) {
+
+		Vec3f min(std::numeric_limits<float>::max());
+		Vec3f max(std::numeric_limits<float>::lowest());
+		for(const Vec3f & point : points) {
+			min = glm::min(min, point);
+			max = glm::max(max, point);
+		}
+		Vec3f extent = max - min;
+		m_size = std::max(std::max(extent.x, std::max(extent.y, extent.z)) / 24.f, 0.01f);
+		// One empty cell around the model: the outside is connected
+		m_origin = min - Vec3f(m_size);
+		m_count = glm::ivec3(glm::ceil(extent / m_size)) + glm::ivec3(3);
+		m_solid.assign(size_t(m_count.x) * size_t(m_count.y) * size_t(m_count.z), 0);
+
+		// The surface: points on each triangle closer than half a cell
+		for(const auto & triangle : triangles) {
+			const Vec3f & a = points[triangle[0]];
+			const Vec3f & b = points[triangle[1]];
+			const Vec3f & c = points[triangle[2]];
+			float longest = std::max(glm::distance(a, b), std::max(glm::distance(b, c), glm::distance(c, a)));
+			int steps = std::max(1, int(std::ceil(longest / (m_size * 0.5f))));
+			for(int i = 0; i <= steps; i++) {
+				for(int j = 0; i + j <= steps; j++) {
+					float u = float(i) / float(steps);
+					float v = float(j) / float(steps);
+					m_solid[index(cellOf(a + (b - a) * u + (c - a) * v))] = 1;
+				}
+			}
+		}
+
+		// The outside: flood fill from a corner, what it does not reach is enclosed
+		std::vector<unsigned char> outside(m_solid.size(), 0);
+		std::vector<glm::ivec3> stack = { glm::ivec3(0) };
+		outside[0] = 1;
+		const glm::ivec3 neighbors[] = { glm::ivec3(1, 0, 0), glm::ivec3(-1, 0, 0), glm::ivec3(0, 1, 0), glm::ivec3(0, -1, 0),
+		                            glm::ivec3(0, 0, 1), glm::ivec3(0, 0, -1) };
+		while(!stack.empty()) {
+			glm::ivec3 cell = stack.back();
+			stack.pop_back();
+			for(const glm::ivec3 & offset : neighbors) {
+				glm::ivec3 next = cell + offset;
+				if(glm::any(glm::lessThan(next, glm::ivec3(0))) || glm::any(glm::greaterThanEqual(next, m_count))) {
+					continue;
+				}
+				size_t i = index(next);
+				if(!outside[i] && !m_solid[i]) {
+					outside[i] = 1;
+					stack.push_back(next);
+				}
+			}
+		}
+		for(size_t i = 0; i < m_solid.size(); i++) {
+			m_solid[i] = !outside[i];
+		}
+
+	}
+
+	//! The volume (cubic meters) of the solid cells with their center in a box
+	[[nodiscard]] float getVolume(const Vec3f & min, const Vec3f & max) const {
+		glm::ivec3 first = cellOf(min);
+		glm::ivec3 last = cellOf(max);
+		size_t count = 0;
+		for(int z = first.z; z <= last.z; z++) {
+			for(int y = first.y; y <= last.y; y++) {
+				for(int x = first.x; x <= last.x; x++) {
+					Vec3f center = m_origin + (Vec3f(x, y, z) + Vec3f(0.5f)) * m_size;
+					if(m_solid[index(glm::ivec3(x, y, z))] && glm::all(glm::greaterThanEqual(center, min))
+					   && glm::all(glm::lessThanEqual(center, max))) {
+						count++;
+					}
+				}
+			}
+		}
+		return float(count) * m_size * m_size * m_size;
+	}
+
+};
+
+/*!
+ * Points all over the surface of a model, at most this far apart (also the vertices and along the edges): a part cut
+ * out of them has its own shape, even where the model has long triangles (the legs of a low poly stool)
+ */
+std::vector<Vec3f> sampleSurface(const std::vector<Vec3f> & points,
+                                 const std::vector<std::array<size_t, 3>> & triangles, float spacing) {
+	std::vector<Vec3f> samples;
+	for(const auto & triangle : triangles) {
+		const Vec3f & a = points[triangle[0]];
+		const Vec3f & b = points[triangle[1]];
+		const Vec3f & c = points[triangle[2]];
+		float longest = std::max(glm::distance(a, b), std::max(glm::distance(b, c), glm::distance(c, a)));
+		int steps = glm::clamp(int(std::ceil(longest / spacing)), 1, 64);
+		for(int i = 0; i <= steps; i++) {
+			for(int j = 0; i + j <= steps; j++) {
+				samples.push_back(a + (b - a) * (float(i) / float(steps)) + (c - a) * (float(j) / float(steps)));
+			}
+		}
+	}
+	return samples;
+}
+
+/*!
+ * Split the surface of a model into parts whose convex hulls fill them well: a part whose hull is mostly empty (the
+ * legs of a stool and the space between them) is cut in two across its longest side, until the hulls are tight
+ *
+ * \param samples Points of the surface of this part (see sampleSurface)
+ */
+void decompose(const std::vector<Vec3f> & samples, const SolidVoxels & voxels, int depth,
+               std::vector<JPH::RefConst<JPH::Shape>> & parts) {
+
+	const int MaxDepth = 4; // At most 16 parts
+	const float TightFill = 0.75f; // Of the hull volume (a bench with a solid seat is 64% full)
+	const float MinPartSize = 0.04f; // m
+
+	if(samples.size() < 4) {
+		return;
+	}
+
+	Vec3f min(std::numeric_limits<float>::max());
+	Vec3f max(std::numeric_limits<float>::lowest());
+	for(const Vec3f & sample : samples) {
+		min = glm::min(min, sample);
+		max = glm::max(max, sample);
+	}
+
+	JPH::RefConst<JPH::Shape> hull = createHull(samples);
+	if(!hull) {
+		return;
+	}
+
+	Vec3f extent = max - min;
+	int axis = (extent.x >= extent.y && extent.x >= extent.z) ? 0 : (extent.y >= extent.z ? 1 : 2);
+	float hullVolume = hull->GetVolume();
+	if(depth < MaxDepth && extent[axis] > MinPartSize && hullVolume > 0.f
+	   && voxels.getVolume(min, max) < TightFill * hullVolume) {
+		float middle = (min[axis] + max[axis]) * 0.5f;
+		std::vector<Vec3f> below;
+		std::vector<Vec3f> above;
+		for(const Vec3f & sample : samples) {
+			(sample[axis] < middle ? below : above).push_back(sample);
+		}
+		if(below.size() >= 4 && above.size() >= 4) {
+			decompose(below, voxels, depth + 1, parts);
+			decompose(above, voxels, depth + 1, parts);
+			return;
+		}
+	}
+
+	parts.push_back(hull);
+}
+
+//! The visible triangles of a model
+std::vector<std::array<size_t, 3>> getModelTriangles(const EERIE_3DOBJ & object) {
+	std::vector<std::array<size_t, 3>> triangles;
+	triangles.reserve(object.facelist.size());
+	for(const EERIE_FACE & face : object.facelist) {
+		if(!(face.facetype & POLY_HIDE)) {
+			triangles.push_back({ size_t(face.vid[0]), size_t(face.vid[1]), size_t(face.vid[2]) });
+		}
+	}
+	return triangles;
+}
+
+/*!
+ * The collision shape of an item that moves (thrown, held), in model space (meters): convex parts close to its
+ * model (see decompose), not one hull around it all. Moving bodies cannot have the triangles themselves.
+ */
+JPH::RefConst<JPH::Shape> createItemShape(const EERIE_3DOBJ & object, float scale) {
+
+	std::vector<Vec3f> points = getModelPoints(object, scale);
+	std::vector<std::array<size_t, 3>> triangles = getModelTriangles(object);
+	if(points.empty() || triangles.empty()) {
+		return createHull(points);
+	}
+
+	SolidVoxels voxels(points, triangles);
+	Vec3f min(std::numeric_limits<float>::max());
+	Vec3f max(std::numeric_limits<float>::lowest());
+	for(const Vec3f & point : points) {
+		min = glm::min(min, point);
+		max = glm::max(max, point);
+	}
+	Vec3f extent = max - min;
+	float spacing = std::max(std::max(extent.x, std::max(extent.y, extent.z)) / 16.f, 0.005f);
+	std::vector<JPH::RefConst<JPH::Shape>> parts;
+	decompose(sampleSurface(points, triangles, spacing), voxels, 0, parts);
+	if(parts.empty()) {
+		return createHull(points);
+	}
+	if(parts.size() == 1) {
+		return parts.front();
+	}
+
+	JPH::StaticCompoundShapeSettings compound;
+	for(const JPH::RefConst<JPH::Shape> & part : parts) {
+		compound.AddShape(JPH::Vec3::sZero(), JPH::Quat::sIdentity(), part);
+	}
+	JPH::ShapeSettings::ShapeResult result = compound.Create();
+	return result.IsValid() ? result.Get() : createHull(points);
+}
+
+//! The exact collision shape of an item that does not move (lying near a held item): its triangles (meters)
+JPH::RefConst<JPH::Shape> createItemMesh(const EERIE_3DOBJ & object, float scale) {
+
+	std::vector<Vec3f> points = getModelPoints(object, scale);
+	JPH::VertexList vertices;
+	vertices.reserve(points.size());
+	for(const Vec3f & point : points) {
+		vertices.push_back(JPH::Float3(point.x, point.y, point.z));
+	}
+	JPH::IndexedTriangleList triangles;
+	for(const auto & triangle : getModelTriangles(object)) {
+		// Both sides: the winding of the models is not reliable
+		triangles.push_back(JPH::IndexedTriangle(JPH::uint32(triangle[0]), JPH::uint32(triangle[1]),
+		                                         JPH::uint32(triangle[2])));
+		triangles.push_back(JPH::IndexedTriangle(JPH::uint32(triangle[0]), JPH::uint32(triangle[2]),
+		                                         JPH::uint32(triangle[1])));
+	}
+	if(triangles.empty()) {
+		return nullptr;
+	}
+
+	JPH::MeshShapeSettings mesh(std::move(vertices), std::move(triangles));
+	JPH::ShapeSettings::ShapeResult result = mesh.Create();
 	return result.IsValid() ? result.Get() : nullptr;
 }
 
@@ -207,9 +507,20 @@ JPH::RefConst<JPH::Shape> createItemShape(const EERIE_3DOBJ & object, float scal
 	size.object = entity.obj;
 	size.scale = entity.scale;
 	if(entity.obj) {
+		// The mass from the hull around it all (also decides which items are large)
+		if(JPH::RefConst<JPH::Shape> hull = createItemHull(*entity.obj, entity.scale)) {
+			size.mass = itemMass(*hull);
+		}
 		size.shape = createItemShape(*entity.obj, entity.scale);
-		if(size.shape) {
-			size.mass = itemMass(*size.shape);
+		size.mesh = createItemMesh(*entity.obj, entity.scale);
+		const float SurfaceSpacing = 0.04f; // m
+		std::vector<std::array<size_t, 3>> triangles = getModelTriangles(*entity.obj);
+		size.surface = sampleSurface(getModelPoints(*entity.obj, entity.scale), triangles, SurfaceSpacing);
+		if(triangles.empty()) {
+			size.surface = getModelPoints(*entity.obj, entity.scale);
+		}
+		for(Vec3f & point : size.surface) {
+			point *= UnitsPerMeter;
 		}
 		for(const EERIE_VERTEX & vertex : entity.obj->vertexlist) {
 			size.radius = std::max(size.radius, glm::length(vertex.v) * entity.scale);
@@ -277,7 +588,8 @@ bool createItemBody(Entity & entity) {
 	removeExtraBody(g_heldBodies, entity);
 	removeExtraBody(g_restingBodies, entity);
 
-	JPH::RefConst<JPH::Shape> shape = createItemShape(*entity.obj, entity.scale);
+	const ItemSize & size = getItemSize(entity);
+	JPH::RefConst<JPH::Shape> shape = size.shape;
 	if(!shape) {
 		return false;
 	}
@@ -290,7 +602,7 @@ bool createItemBody(Entity & entity) {
 	settings.mLinearDamping = 0.05f;
 	settings.mAngularDamping = 0.3f;
 	settings.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
-	settings.mMassPropertiesOverride.mMass = itemMass(*shape);
+	settings.mMassPropertiesOverride.mMass = size.mass;
 	settings.mUserData = bodyUserData(BodyKind::Item, entity.index());
 
 	// The launch velocity of the physics box
@@ -598,7 +910,7 @@ void ensureRestingItemBodies(const Entity & held, const Vec3f & position) {
 			it = g_restingBodies.end();
 		}
 		if(it == g_restingBodies.end()) {
-			JPH::BodyCreationSettings settings(size.shape, toJolt(entity.pos),
+			JPH::BodyCreationSettings settings(size.mesh ? size.mesh : size.shape, toJolt(entity.pos),
 			                                   toJolt(getModelRotation(entity)).Normalized(), JPH::EMotionType::Static,
 			                                   Layers::Static);
 			settings.mUserData = bodyUserData(BodyKind::RestingItem, entity.index());
@@ -751,6 +1063,10 @@ float getItemRadius(const Entity & item) {
 	return getItemSize(item).radius;
 }
 
+const std::vector<Vec3f> & getItemSurfacePoints(const Entity & item) {
+	return getItemSize(item).surface;
+}
+
 bool constrainHeldItem(Entity & item, Vec3f & position, glm::quat & rotation, float seconds) {
 
 	if(!config.misc.joltItemPhysics || !isPhysicsWorldReady() || !(item.ioflags & IO_ITEM) || !item.obj) {
@@ -885,6 +1201,11 @@ bool isMovementObstacle(const Entity & /* item */) {
 
 float getItemRadius(const Entity & /* item */) {
 	return 0.f;
+}
+
+const std::vector<Vec3f> & getItemSurfacePoints(const Entity & /* item */) {
+	static const std::vector<Vec3f> none;
+	return none;
 }
 
 bool constrainHeldItem(Entity & /* item */, Vec3f & /* position */, glm::quat & /* rotation */,

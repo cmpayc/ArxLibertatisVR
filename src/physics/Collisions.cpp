@@ -524,14 +524,27 @@ static void handlePropCollision(Entity & source, Entity & target, bool & dealt) 
 static void CheckAnythingInCylinder_Obstacle(const Cylinder & cylinder, const Entity & source, const Entity & item,
                                              float & anything) {
 
-	const float radius = 20.f;
+	// Points all over its surface (not only the vertices, with a large margin): it blocks where it really is
+	const std::vector<Vec3f> & surface = physics::getItemSurfacePoints(item);
+	const float radius = 3.f;
 	const float reach = physics::getItemRadius(item) + radius;
 
-	if(fartherThan(getXZ(item.pos), getXZ(cylinder.origin), cylinder.radius + reach)) {
+	/*
+	 * The player cylinder is wide (30 cm): the player could not come close to a stool, the body is narrower (about
+	 * half as wide across the shoulders and the hips)
+	 */
+	const float PlayerRadius = 15.f;
+	Cylinder tested = cylinder;
+	Cylinder current = (&source == entities.player()) ? player.physics.cyl : getEntityCylinder(source);
+	if(&source == entities.player()) {
+		tested.radius = std::min(tested.radius, PlayerRadius);
+		current.radius = std::min(current.radius, PlayerRadius);
+	}
+
+	if(fartherThan(getXZ(item.pos), getXZ(tested.origin), tested.radius + reach)) {
 		return;
 	}
 
-	const Cylinder current = (&source == entities.player()) ? player.physics.cyl : getEntityCylinder(source);
 	const bool checkCurrent = closerThan(getXZ(item.pos), getXZ(current.origin), current.radius + reach);
 
 	Anglef angle = item.angle;
@@ -539,14 +552,12 @@ static void CheckAnythingInCylinder_Obstacle(const Cylinder & cylinder, const En
 	TransformInfo transform(item.pos, toQuaternion(angle), item.scale);
 
 	bool blocks = false;
-	const auto & vertices = item.obj->vertexlist;
-	size_t step = std::max<size_t>(1, vertices.size() / 150);
-	for(size_t i = 0; i < vertices.size(); i += step) {
-		Sphere sphere(transform(vertices[VertexId(i)].v), radius);
+	for(const Vec3f & point : surface) {
+		Sphere sphere(transform.pos + transform.rotation * point, radius); // Already scaled
 		if(checkCurrent && SphereInCylinder(current, sphere)) {
 			return; // Already inside: let it out
 		}
-		blocks = blocks || SphereInCylinder(cylinder, sphere);
+		blocks = blocks || SphereInCylinder(tested, sphere);
 	}
 
 	if(blocks) {
