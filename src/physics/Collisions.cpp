@@ -64,6 +64,12 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "scene/Interactive.h"
 #include "scene/Tiles.h"
 
+#include "Configure.h"
+
+#if ARX_HAVE_OPENXR
+#include "vr/VRControls.h"
+#endif
+
 
 long ON_PLATFORM = 0;
 size_t EXCEPTIONS_LIST_Pos = 0;
@@ -182,6 +188,139 @@ static float IsPolyInCylinder(const EERIEPOLY & ep, const Cylinder & cyl, Collis
 		anything = std::min(anything, ep.min.y);
 	}
 	
+	return anything;
+}
+
+/*
+ * The player cylinder is wide (30 cm in VR, see ARXCHARACTER::baseRadius): against the level, furniture and items the
+ * body is much narrower. Its axis is at the eyes (a few cm behind them), and standing against a table the belly
+ * touches its edge with the eyes only a few cm behind it: with 15 cm the eyes stopped 13 cm from the edge of a table
+ * (measured in VR, level1), the user saw 20-30 cm.
+ */
+static const float PlayerBodyRadius = 8.f;
+
+//! Clip a convex polygon to the heights between top and bottom (y points down: top < bottom), \return its size
+static size_t ClipToHeights(Vec3f (&polygon)[8], size_t count, float top, float bottom) {
+	Vec3f out[8];
+	for(int side = 0; side < 2 && count > 0; side++) {
+		auto inside = [&](const Vec3f & v) { return side == 0 ? v.y >= top : v.y <= bottom; };
+		float limit = side == 0 ? top : bottom;
+		size_t kept = 0;
+		for(size_t i = 0; i < count; i++) {
+			const Vec3f & a = polygon[i];
+			const Vec3f & b = polygon[(i + 1) % count];
+			if(inside(a)) {
+				out[kept++] = a;
+			}
+			if(inside(a) != inside(b)) {
+				out[kept++] = a + (b - a) * ((limit - a.y) / (b.y - a.y));
+			}
+		}
+		count = kept;
+		std::copy(out, out + count, polygon);
+	}
+	return count;
+}
+
+//! Is a point inside a convex polygon in XZ (not on a degenerate one)?
+static bool InsideXZ(const Vec3f * polygon, size_t count, const Vec2f & point) {
+	float sign = 0.f;
+	for(size_t i = 0; i < count; i++) {
+		Vec2f a = getXZ(polygon[i]);
+		Vec2f edge = getXZ(polygon[(i + 1) % count]) - a;
+		float cross = edge.x * (point.y - a.y) - edge.y * (point.x - a.x);
+		if(cross == 0.f || (sign != 0.f && (cross > 0.f) != (sign > 0.f))) {
+			return false;
+		}
+		sign = cross;
+	}
+	return count >= 3;
+}
+
+/*!
+ * The highest point (smallest y) of a triangle inside a cylinder, exactly, or 999999 if it is not inside
+ *
+ * The point is a vertex of the triangle clipped to the heights of the cylinder inside its circle, where an edge
+ * crosses the circle, or the point of the circle where the slope of the triangle is highest.
+ */
+static float TriangleTopInCylinder(const Vec3f & v0, const Vec3f & v1, const Vec3f & v2, const Cylinder & cyl,
+                                   float radius) {
+
+	Vec3f polygon[8] = { v0, v1, v2 };
+	size_t count = ClipToHeights(polygon, 3, cyl.origin.y + cyl.height, cyl.origin.y);
+	if(count == 0) {
+		return 999999.f;
+	}
+
+	const Vec2f axis = getXZ(cyl.origin);
+	float top = 999999.f;
+	for(size_t i = 0; i < count; i++) {
+		const Vec3f & a = polygon[i];
+		const Vec3f & b = polygon[(i + 1) % count];
+		Vec2f start = getXZ(a) - axis;
+		Vec2f edge = getXZ(b) - getXZ(a);
+		if(glm::dot(start, start) < radius * radius) {
+			top = std::min(top, a.y);
+		}
+		// Where the edge crosses the circle: |start + edge * t| = radius
+		float qa = glm::dot(edge, edge);
+		if(qa <= 0.f) {
+			continue;
+		}
+		float qb = 2.f * glm::dot(start, edge);
+		float qc = glm::dot(start, start) - radius * radius;
+		float discriminant = qb * qb - 4.f * qa * qc;
+		if(discriminant < 0.f) {
+			continue;
+		}
+		float root = std::sqrt(discriminant);
+		for(float t : { (-qb - root) / (2.f * qa), (-qb + root) / (2.f * qa) }) {
+			if(t >= 0.f && t <= 1.f) {
+				top = std::min(top, a.y + (b.y - a.y) * t);
+			}
+		}
+	}
+
+	// Inside the triangle: the highest point of the circle on its slope (any point if it is flat)
+	Vec3f normal = glm::cross(v1 - v0, v2 - v0);
+	if(std::abs(normal.y) > 1e-4f * glm::length(normal)) {
+		Vec2f slope = -Vec2f(normal.x, normal.z) / normal.y; // dy per unit of x and z
+		float length = glm::length(slope);
+		Vec2f highest = (length > 1e-6f) ? axis - slope / length * radius : axis;
+		if(InsideXZ(polygon, count, highest)) {
+			top = std::min(top, v0.y + glm::dot(highest - getXZ(v0), slope));
+		}
+	}
+
+	return top;
+}
+
+/*!
+ * VR: the player's body against a level polygon, exactly and as narrow as the body (PlayerBodyRadius) instead of
+ * points of the polygon in the wide cylinder: the player can step up to tables, benches and walls
+ */
+static float IsPolyInPlayerBody(const EERIEPOLY & ep, const Cylinder & cyl) {
+
+	POLYIN = 0;
+	const float radius = std::min(cyl.radius, PlayerBodyRadius);
+	if(cyl.origin.y + cyl.height > ep.max.y || cyl.origin.y < ep.min.y
+	   || ep.min.x > cyl.origin.x + radius || ep.max.x < cyl.origin.x - radius
+	   || ep.min.z > cyl.origin.z + radius || ep.max.z < cyl.origin.z - radius) {
+		return 999999.f;
+	}
+
+	float anything = TriangleTopInCylinder(ep.v[0].p, ep.v[1].p, ep.v[2].p, cyl, radius);
+	if(ep.type & POLY_QUAD) {
+		anything = std::min(anything, TriangleTopInCylinder(ep.v[1].p, ep.v[3].p, ep.v[2].p, cyl, radius));
+	}
+	if(anything == 999999.f) {
+		return anything;
+	}
+
+	POLYIN = 1;
+	if(ep.norm.y < 0.1f && ep.norm.y > -0.1f) {
+		anything = std::min(anything, ep.min.y); // A wall blocks as high as it is, like IsPolyInCylinder
+	}
 	return anything;
 }
 
@@ -529,16 +668,11 @@ static void CheckAnythingInCylinder_Obstacle(const Cylinder & cylinder, const En
 	const float radius = 3.f;
 	const float reach = physics::getItemRadius(item) + radius;
 
-	/*
-	 * The player cylinder is wide (30 cm): the player could not come close to a stool, the body is narrower (about
-	 * half as wide across the shoulders and the hips)
-	 */
-	const float PlayerRadius = 15.f;
 	Cylinder tested = cylinder;
 	Cylinder current = (&source == entities.player()) ? player.physics.cyl : getEntityCylinder(source);
 	if(&source == entities.player()) {
-		tested.radius = std::min(tested.radius, PlayerRadius);
-		current.radius = std::min(current.radius, PlayerRadius);
+		tested.radius = std::min(tested.radius, PlayerBodyRadius);
+		current.radius = std::min(current.radius, PlayerBodyRadius);
 	}
 
 	if(fartherThan(getXZ(item.pos), getXZ(tested.origin), tested.radius + reach)) {
@@ -562,6 +696,67 @@ static void CheckAnythingInCylinder_Obstacle(const Cylinder & cylinder, const En
 
 	if(blocks) {
 		anything = std::min(anything, cylinder.origin.y + cylinder.height);
+	}
+
+}
+
+//! Is any part of a triangle between two heights closer than the radius to a vertical axis (XZ)?
+static bool TriangleNearAxis(const Vec3f (&triangle)[3], const Vec2f & axis, float top, float bottom, float radius) {
+
+	Vec3f in[8] = { triangle[0], triangle[1], triangle[2] };
+	size_t count = ClipToHeights(in, 3, top, bottom);
+	if(count == 0) {
+		return false;
+	}
+
+	// Distance of the axis to the clipped (convex) polygon in XZ
+	float sign = 0.f;
+	bool inside = true;
+	for(size_t i = 0; i < count; i++) {
+		Vec2f a = getXZ(in[i]);
+		Vec2f b = getXZ(in[(i + 1) % count]);
+		Vec2f edge = b - a;
+		float length = glm::dot(edge, edge);
+		float t = (length > 0.f) ? glm::clamp(glm::dot(axis - a, edge) / length, 0.f, 1.f) : 0.f;
+		if(closerThan(a + edge * t, axis, radius)) {
+			return true;
+		}
+		float cross = edge.x * (axis.y - a.y) - edge.y * (axis.x - a.x);
+		if(cross == 0.f || (sign != 0.f && (cross > 0.f) != (sign > 0.f))) {
+			inside = false;
+		}
+		sign = cross;
+	}
+
+	return inside;
+}
+
+/*!
+ * VR: a fixed entity (table, chair, door) blocks the body of the player where its faces really are, instead of
+ * spheres of 23 cm around its vertices (and the wide player cylinder): the player can step up to it
+ */
+static void CheckAnythingInCylinder_Furniture(const Cylinder & cylinder, Entity & source, CollisionFlags flags,
+                                              Entity & target, float & anything) {
+
+	const float radius = std::min(cylinder.radius, PlayerBodyRadius);
+	const float top = cylinder.origin.y + cylinder.height;
+	const float bottom = cylinder.origin.y;
+	const Vec2f axis = getXZ(cylinder.origin);
+	const auto & vertices = target.obj->vertexWorldPositions;
+
+	for(const EERIE_FACE & face : target.obj->facelist) {
+		if(face.facetype & POLY_HIDE) {
+			continue;
+		}
+		const Vec3f triangle[3] = { vertices[face.vid[0]].v, vertices[face.vid[1]].v, vertices[face.vid[2]].v };
+		if(TriangleNearAxis(triangle, axis, top, bottom, radius)) {
+			if(!(flags & CFLAG_JUST_TEST)) {
+				bool dealt = false;
+				handlePropCollision(source, target, dealt);
+			}
+			anything = std::min(anything, target.bbox3D.min.y);
+			return;
+		}
 	}
 
 }
@@ -613,6 +808,13 @@ static void CheckAnythingInCylinder_Inner(const Cylinder & cylinder, Entity * so
 	   !In3DBBoxTolerance(cylinder.origin, target->bbox3D, cylinder.radius + 30.f)) {
 		return;
 	}
+	
+	#if ARX_HAVE_OPENXR
+	if(source && source == entities.player() && isVRActive()) {
+		CheckAnythingInCylinder_Furniture(cylinder, *source, flags, *target, anything);
+		return;
+	}
+	#endif
 	
 	bool dealt = false;
 	
@@ -679,6 +881,12 @@ float CheckAnythingInCylinder(const Cylinder & cylinder, Entity * source, Collis
 	
 	float anything = 999999.f;
 	
+	#if ARX_HAVE_OPENXR
+	const bool playerBody = source && source == entities.player() && isVRActive();
+	#else
+	const bool playerBody = false;
+	#endif
+	
 	// TODO should this be tilesAround(cyl.origin, cyl.radius)
 	u16 radius = u16((cylinder.radius + g_backgroundTileSize.x) * g_tiles->m_mul.x);
 	for(auto tile : g_tiles->tilesAround(g_tiles->getTile(cylinder.origin), radius)) {
@@ -709,7 +917,8 @@ float CheckAnythingInCylinder(const Cylinder & cylinder, Entity * source, Collis
 			}
 			
 			if(ep.min.y < anything) {
-				anything = std::min(anything, IsPolyInCylinder(ep, cylinder, flags));
+				anything = std::min(anything, playerBody ? IsPolyInPlayerBody(ep, cylinder)
+				                                         : IsPolyInCylinder(ep, cylinder, flags));
 				if(POLYIN && (ep.type & POLY_CLIMB)) {
 					COLLIDED_CLIMB_POLY = 1;
 				}
