@@ -413,6 +413,14 @@ bool landPunch(Entity & io, VRHand hand, Swing & swing, Entity * target, const V
 			ARX_EQUIPMENT_ComputeDamages(&io, target, getBareHandRatio(), &at);
 			hit = true;
 		}
+	} else if(target && (target->ioflags & IO_NPC)) {
+		/*
+		 * The NPC hit, with where it was hit: tryToDoDamage gives no position, a part was cut off where the NPC stands
+		 * (a leg smashed by a punch at the head, user). The same damage as tryToDoDamage gives NPCs (ratio 1).
+		 */
+		Vec3f at = position;
+		ARX_EQUIPMENT_ComputeDamages(&io, target, 1.f, &at);
+		hit = true;
 	} else {
 		hit = tryToDoDamage(position, damage, 40.f, io);
 	}

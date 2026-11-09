@@ -333,6 +333,8 @@ static ScriptParameters getHitEventParameters(float dmg, Entity * source, Spell 
 	if(source == entities.player()) {
 		if(spell || (type & DAMAGE_TYPE_FAKESPELL)) {
 			parameters.emplace_back("spell");
+		} else if(type & DAMAGE_TYPE_NO_WEAPON) {
+			parameters.emplace_back("bare");
 		} else {
 			switch(ARX_EQUIPMENT_GetPlayerWeaponType()) {
 				case WEAPON_BARE: {
@@ -370,7 +372,7 @@ static ScriptParameters getHitEventParameters(float dmg, Entity * source, Spell 
 		parameters.push_back(spell->idString());
 	} else if(source && (source->ioflags & IO_NPC) && source->_npcdata->summoner == EntityHandle_Player) {
 		parameters.push_back(source->idString());
-	} else if(source && !(type & DAMAGE_TYPE_FAKESPELL)) {
+	} else if(source && !(type & (DAMAGE_TYPE_FAKESPELL | DAMAGE_TYPE_NO_WEAPON))) {
 		if(Entity * weapon = getWeapon(*source)) {
 			parameters.push_back(weapon->idString());
 		}
@@ -840,7 +842,8 @@ float damageNpc(Entity & npc, float dmg, Entity * source, Spell * spell, DamageT
 		return 0.f;
 	}
 	
-	if(source) {
+	// Poison of the weapon (or of the source itself), not for damage dealt without it (an item thrown at it)
+	if(source && !(type & DAMAGE_TYPE_NO_WEAPON)) {
 		Entity * pio = nullptr;
 		if(source == entities.player()) {
 			if(Entity * weapon = entities.get(player.equiped[EQUIP_SLOT_WEAPON])) {

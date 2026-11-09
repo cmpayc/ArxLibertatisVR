@@ -79,7 +79,8 @@ enum DamageTypeFlag {
 	DAMAGE_TYPE_FAKEFIRE   = 1 << 15,
 	DAMAGE_TYPE_FIELD      = 1 << 16,
 	DAMAGE_TYPE_NO_FIX     = 1 << 17,
-	DAMAGE_TYPE_FAKESPELL  = 1 << 18
+	DAMAGE_TYPE_FAKESPELL  = 1 << 18,
+	DAMAGE_TYPE_NO_WEAPON  = 1 << 19  //!< Not dealt with the weapon of the source: none of its effects (poison)
 };
 DECLARE_FLAGS(DamageTypeFlag, DamageType)
 DECLARE_FLAGS_OPERATORS(DamageType)

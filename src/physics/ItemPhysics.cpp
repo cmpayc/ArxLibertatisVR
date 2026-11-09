@@ -49,6 +49,7 @@
 #include "core/Config.h"
 #include "core/GameTime.h"
 #include "game/Entity.h"
+#include "game/Damage.h"
 #include "game/EntityManager.h"
 #include "game/NPC.h"
 #include "graphics/GraphicsTypes.h"
@@ -770,6 +771,20 @@ void handleContacts() {
 				if(Entity * npc = entities.get(bodyEntity(other))) {
 					staggerNpc(*npc);
 					item->staggered = true;
+					/*
+					 * And the least damage from the player (who throws the large items, the NPCs do not): the hit event
+					 * makes the NPC fight back, like when it is struck (it was only staggered, user)
+					 */
+					if((npc->ioflags & IO_NPC) && npc != entities.player() && !IsDeadNPC(*npc)) {
+						/*
+						 * As little as possible, only for the hit: never kills (up to 5 points killed the cellmate, user),
+						 * at most half of what is left
+						 */
+						float damage = std::min(0.01f, npc->_npcdata->lifePool.current * 0.5f);
+						Vec3f position = event.position;
+						// Not with the player's weapon: none of its effects (its poison was applied, user)
+						damageNpc(*npc, damage, entities.player(), nullptr, DAMAGE_TYPE_NO_WEAPON, &position);
+					}
 				}
 			}
 
