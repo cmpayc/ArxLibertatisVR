@@ -20,6 +20,7 @@
 #include "vr/VRCombat.h"
 
 #include <algorithm>
+#include <deque>
 #include <string_view>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -66,11 +67,19 @@ const float SwingTurnRatio = 0.3f;   // of the peak speed: the turning point of 
 const float SwingTurnTime = 0.05f;   // s below the turning speed
 const float HardHitSpeed = 2.5f;     // m/s for wear and sounds when the weapon hits walls and objects
 /*
- * A weapon swing only strikes after a real backswing: the tip travelled this far and this fast in it. Small jerks of
- * the hand (adjusting the grip, a twitch, the weapon resting on an enemy) start swings too but do not hit.
+ * A weapon swing only strikes after a real backswing, judged from the last moment of the movement of the tip
+ * (StrikeWindow): either a short one that is very fast (a flick of 10 cm) or a wide one that can be slower, and
+ * anything in between. Moving the arm around with the weapon, adjusting the grip, a twitch or the weapon resting on
+ * an enemy start swings too but do not strike. The whole swing counted before: slow movements added up, and 3 m/s
+ * at the tip were reached by just moving the arm (user).
  */
-const float StrikeMinDistance = 0.3f; // m at the tip
-const float StrikeMinSpeed = 3.f;     // m/s peak at the tip
+const float StrikeWindow = 0.25f;     // s
+const float FastStrikeSpeed = 6.f;    // m/s peak at the tip...
+const float FastStrikeDistance = 0.1f; // ...for a backswing this short (m)
+const float WideStrikeSpeed = 4.f;    // m/s peak at the tip...
+const float WideStrikeDistance = 0.6f; // ...for a backswing this wide
+//! When the weapon touches something: slower is resting or pushing it against the target, not hitting
+const float StrikeContactSpeed = 2.f; // m/s
 
 /*
  * How hard a swing is: from its peak speed and the distance it travelled so far (a short flick is a light hit,
@@ -92,11 +101,49 @@ struct Swing {
 	bool active = false;
 	bool hit = false;
 	bool hard = false; // Fast enough for wear and sounds on walls and objects
-	bool armed = false; // Weapons: the backswing was big enough to strike (StrikeMinDistance)
+	bool armed = false; // Weapons: the backswing was big enough to strike (see isStrikeBackswing)
 	float slowTime = 0.f;
 	float peakSpeed = 0.f; // Of the current swing
 	float distance = 0.f;  // Travelled in the current swing
 };
+
+//! The recent movement of the weapon tip: path and speed of each frame within the StrikeWindow
+struct StrikeSample {
+	float duration;
+	float distance;
+	float speed;
+};
+std::deque<StrikeSample> g_strikeSamples;
+
+void addStrikeSample(float duration, float distance, float speed) {
+	g_strikeSamples.push_back({ duration, distance, speed });
+	float total = 0.f;
+	for(const StrikeSample & sample : g_strikeSamples) {
+		total += sample.duration;
+	}
+	while(g_strikeSamples.size() > 1 && total - g_strikeSamples.front().duration >= StrikeWindow) {
+		total -= g_strikeSamples.front().duration;
+		g_strikeSamples.pop_front();
+	}
+}
+
+/*!
+ * Is the recent movement of the weapon tip a backswing that strikes: the faster it was, the shorter it may be (from
+ * FastStrikeDistance at FastStrikeSpeed to WideStrikeDistance at WideStrikeSpeed, none slower)
+ */
+bool isStrikeBackswing() {
+	float distance = 0.f;
+	float peak = 0.f;
+	for(const StrikeSample & sample : g_strikeSamples) {
+		distance += sample.distance;
+		peak = std::max(peak, sample.speed);
+	}
+	if(peak < WideStrikeSpeed) {
+		return false;
+	}
+	float fast = glm::clamp((peak - WideStrikeSpeed) / (FastStrikeSpeed - WideStrikeSpeed), 0.f, 1.f);
+	return distance >= WideStrikeDistance + (FastStrikeDistance - WideStrikeDistance) * fast;
+}
 
 Swing g_swings[VRHandCount];
 
@@ -242,6 +289,7 @@ void resetSwings() {
 	for(Swing & swing : g_swings) {
 		swing = Swing();
 	}
+	g_strikeSamples.clear();
 }
 
 std::string_view strikeName(WeaponType type) {
@@ -296,6 +344,7 @@ void updateWeaponSwing(Entity & io, Entity & weapon, WeaponType type, float dt) 
 	Swing & swing = g_swings[hand];
 	if(!state.grip.valid) {
 		swing = Swing();
+		g_strikeSamples.clear();
 		return;
 	}
 
@@ -303,18 +352,25 @@ void updateWeaponSwing(Entity & io, Entity & weapon, WeaponType type, float dt) 
 	float reach = getReach(*weapon.obj) * weapon.scale * 0.8f / (100.f * config.vr.worldScale);
 	Vec3f tip = state.grip.position + state.grip.orientation * (config.vr.handOffset + Vec3f(0.f, 0.f, -reach));
 
+	float step = swing.tracked ? glm::distance(tip, swing.previous) : 0.f;
 	if(updateSwing(swing, tip, dt)) {
 		swing.armed = false;
+	}
+	if(dt > 0.f) {
+		addStrikeSample(dt, step, swing.speed);
 	}
 	if(!swing.active) {
 		return;
 	}
 	if(!swing.armed) {
-		if(swing.distance < StrikeMinDistance || swing.peakSpeed < StrikeMinSpeed) {
+		if(!isStrikeBackswing()) {
 			return; // No backswing yet: not a strike (no damage, wear, sparks or sounds)
 		}
 		swing.armed = true;
 		startStrike(io, type, hand);
+	}
+	if(swing.speed < StrikeContactSpeed) {
+		return; // Slowing down at the end of the swing: touching, not hitting
 	}
 
 	// A hard swing that did not start against a wall: its first contact with a wall or an object counts
