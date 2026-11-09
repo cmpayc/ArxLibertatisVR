@@ -19,19 +19,24 @@
 
 #include "game/npc/Dismemberment.h"
 
+#include <deque>
 #include <string_view>
 #include <boost/algorithm/string.hpp>
 
+#include "core/Config.h"
 #include "core/GameTime.h"
 #include "game/Entity.h"
 #include "game/EntityManager.h"
 #include "game/Item.h"
 #include "game/NPC.h"
+#include "game/Player.h"
 #include "graphics/GraphicsTypes.h"
 #include "graphics/data/MeshManipulation.h"
 
 #include "physics/CollisionShapes.h"
+#include "physics/ItemPhysics.h"
 #include "physics/Physics.h"
+#include "physics/Ragdoll.h"
 
 #include "scene/GameSound.h"
 
@@ -62,10 +67,61 @@ MaterialId getGoreMaterial(const EERIE_3DOBJ & object) {
 	return { };
 }
 
+//! Sliced off body parts lying around, oldest first: only so many stay (see ARX_NPC_SpawnMember)
+static std::deque<EntityHandle> g_severedParts;
+static const size_t MaxSeveredParts = 24;
+
+static bool isSeveredPart(const Entity & entity) {
+	return (entity.ioflags & IO_ITEM) && (entity.ioflags & IO_NOSAVE) && (entity.ioflags & IO_MOVABLE)
+	       && !(entity.gameFlags & GFLAG_GOREEXPLODE) && !entity.script.valid && entity.obj;
+}
+
+static void keepSeveredPart(Entity & part) {
+
+	while(g_severedParts.size() >= MaxSeveredParts) {
+		Entity * oldest = entities.get(g_severedParts.front());
+		g_severedParts.pop_front();
+		if(oldest && isSeveredPart(*oldest)) {
+			oldest->destroyOne();
+		}
+	}
+
+	g_severedParts.push_back(part.index());
+}
+
+/*!
+ * Does a hit of this source slice (an edged weapon: sword, axe, dagger) rather than smash?
+ *
+ * Only with the jolt item physics: the sliced off part stays as a loose object, like the items it collides with.
+ */
+static bool isSlicing(const Entity * source) {
+
+	if(!source || !config.misc.joltItemPhysics) {
+		return false;
+	}
+
+	const Entity * weapon = nullptr;
+	if(source == entities.player()) {
+		weapon = entities.get(player.equiped[EQUIP_SLOT_WEAPON]);
+	} else if((source->ioflags & IO_NPC) && source->_npcdata) {
+		weapon = source->_npcdata->weapon;
+	}
+	if(!weapon) {
+		return false;
+	}
+
+	std::string_view material = weapon->weaponmaterial;
+	return material == "sword" || material == "axe" || material == "dagger";
+}
+
 /*!
  * \brief Spawns a body part from NPC
+ *
+ * \param sliced The part stays as a loose object (it can be picked up and pushed, like a stool), else it flies off
+ *               turning and bursts into blood after a moment
+ * \param hit    Where the NPC was hit (the part flies away from it)
  */
-static void ARX_NPC_SpawnMember(Entity * ioo, VertexSelectionId num) {
+static void ARX_NPC_SpawnMember(Entity * ioo, VertexSelectionId num, bool sliced, const Vec3f & hit) {
 	
 	if(!ioo) {
 		return;
@@ -196,7 +252,7 @@ static void ARX_NPC_SpawnMember(Entity * ioo, VertexSelectionId num) {
 	
 	io->_itemdata = new IO_ITEMDATA();
 	
-	io->ioflags = IO_ITEM | IO_NOSAVE | IO_MOVABLE;
+	io->ioflags = IO_ITEM | IO_NOSAVE | IO_MOVABLE; // Movable: picked up like a stool, not into the inventory
 	io->script.valid = false;
 	io->script.data.clear();
 	io->gameFlags |= GFLAG_NO_PHYS_IO_COL;
@@ -219,6 +275,40 @@ static void ARX_NPC_SpawnMember(Entity * ioo, VertexSelectionId num) {
 	io->gameFlags = ioo->gameFlags;
 	io->halo = ioo->halo;
 	
+	if(sliced) {
+		/*
+		 * Exactly where it was on the body (its vertices are in world orientation, relative to its lowest point): it
+		 * falls off the body instead of appearing turned somewhere
+		 */
+		io->pos = ioo->pos + point0;
+		io->lastpos = io->initpos = io->pos;
+		io->angle = Anglef(0.f, 270.f, 0.f); // No rotation, see physics::detail::modelRotation
+		io->gameFlags = (ioo->gameFlags & ~(GFLAG_GOREEXPLODE | GFLAG_NOGORE)) | GFLAG_INTERACTIVITY;
+		io->rubber = 0.6f;
+		io->no_collide = ioo->index();
+		io->animBlend.lastanimtime = g_gameTime.now();
+		io->soundtime = 0;
+		io->soundcount = 0;
+
+		// Away from the blade and up a little, so that it does not stay in the corpse
+		Vec3f center(0.f);
+		for(const EERIE_VERTEX & vertex : nouvo->vertexlist) {
+			center += vertex.v;
+		}
+		center = io->pos + center / float(nouvo->vertexlist.size());
+		Vec3f away = center - hit;
+		away.y = 0.f;
+		away = (glm::length(away) > 1.f) ? glm::normalize(away) : Vec3f(0.f);
+		Vec3f velocity = away * Random::getf(100.f, 180.f) + Vec3f(0.f, -Random::getf(80.f, 140.f), 0.f);
+		if(!physics::launchItem(*io, velocity)) {
+			EERIE_PHYSICS_BOX_Launch(io->obj, io->pos, io->angle, glm::normalize(velocity));
+		}
+
+		ARX_PARTICLES_Spawn_Splat(center, 20.f, ioo->_npcdata->blood_color);
+		keepSeveredPart(*io);
+		return;
+	}
+
 	io->angle.setPitch(Random::getf(340.f, 380.f));
 	io->angle.setYaw(Random::getf(0.f, 360.f));
 	io->angle.setRoll(0);
@@ -368,7 +458,7 @@ static bool applyCuts(Entity & npc) {
 	return hid;
 }
 
-void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos) {
+void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity * source) {
 	
 	if(!target || !(target->ioflags & IO_NPC)) {
 		return;
@@ -430,8 +520,9 @@ void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos) {
 	}
 	
 	if(hid) {
+		physics::cutRagdoll(*target);
 		ARX_SOUND_PlaySFX(g_snd.DISMEMBER, &target->pos, 1.0f);
-		ARX_NPC_SpawnMember(target, numsel);
+		ARX_NPC_SpawnMember(target, numsel, isSlicing(source), *pos);
 	}
 	
 }

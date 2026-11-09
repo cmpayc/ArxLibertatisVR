@@ -32,7 +32,11 @@ void ARX_NPC_RestoreCuts();
 
 /*!
  * \brief Attempt to cut something on NPC
+ *
+ * \param source Who hit it: with jolt item physics ([misc] jolt_item_physics) a part cut off by an edged weapon (sword,
+ *               axe, dagger) is sliced off and stays as a loose object that can be picked up, blunt weapons and
+ *               other hits smash it (it bursts into blood)
  */
-void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos);
+void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity * source = nullptr);
 
 #endif // ARX_GAME_NPC_DISMEMBERMENT_H
