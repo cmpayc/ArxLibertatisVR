@@ -878,6 +878,8 @@ bool g_weaponInWall[VRHandCount] = { false, false };
 bool g_handInBody[VRHandCount] = { false, false };
 //! The hand touches the weapon held in the other hand
 bool g_handOnWeapon[VRHandCount] = { false, false };
+//! How far each wrist is moved out of the object held in the other hand, smoothed (see collideHandsWithWeapons)
+Vec3f g_heldEntityPush[VRHandCount] = { Vec3f(0.f), Vec3f(0.f) };
 //! The blade of the weapon held in each hand as drawn in the last frame, from the attach point to the tip (world)
 Vec3f g_weaponBase[VRHandCount];
 Vec3f g_weaponTip[VRHandCount];
@@ -1174,6 +1176,7 @@ void collideHandsWithWeapons(const VRPose (& grips)[VRHandCount], const bool (& 
 		glm::quat orientation;
 		if(!getWristTarget(grips[hand], wrist, orientation)) {
 			g_handOnWeapon[hand] = false;
+			g_heldEntityPush[hand] = Vec3f(0.f);
 			continue;
 		}
 		Vec3f fingers = wrist + orientation * g_fingersFromWrist[hand];
@@ -1190,10 +1193,27 @@ void collideHandsWithWeapons(const VRPose (& grips)[VRHandCount], const bool (& 
 				touching = true;
 			}
 		}
-		// An object grabbed in the other hand (see VRGrab): the hand does not go into it either
-		if(!touching) {
-			push[hand] = getVRHeldEntityPush(VRHand(hand), wrist, fingers);
-			touching = (push[hand] != Vec3f(0.f));
+		/*
+		 * An object grabbed in the other hand (see VRGrab): the hand does not go into it either. The push jumps when
+		 * the nearest point of its surface moves to another face (over an edge or a corner): it is smoothed so that
+		 * the hand glides over the object instead of jerking (user).
+		 */
+		Vec3f & smoothed = g_heldEntityPush[hand];
+		if(touching) {
+			smoothed = Vec3f(0.f);
+		} else {
+			const float SmoothTime = 0.05f; // s
+			const float MaxSpeed = 100.f; // cm/s
+			float dt = glm::clamp(g_vr->getFrameDuration(), 0.f, 0.1f);
+			Vec3f wanted = getVRHeldEntityPush(VRHand(hand), wrist, fingers);
+			Vec3f step = (wanted - smoothed) * (1.f - std::exp(-dt / SmoothTime));
+			float length = glm::length(step);
+			if(length > MaxSpeed * dt) {
+				step *= MaxSpeed * dt / length;
+			}
+			smoothed += step;
+			push[hand] = smoothed;
+			touching = (wanted != Vec3f(0.f));
 		}
 		if(touching && !g_handOnWeapon[hand]) {
 			g_vr->getInput().vibrate(VRHand(hand), 0.3f, 0.04f);
