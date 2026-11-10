@@ -51,6 +51,12 @@ const std::vector<path> & getDataDirs();
  */
 std::vector<path> getDataSearchPaths();
 
+//! \return true if the Arx Fatalis data files are in this folder (or in its data subfolder)
+bool hasGameData(const path & dir);
+
+//! Use the data files in this folder too (the user chose it)
+void addDataDir(const path & dir);
+
 /*!
 	* \brief Find a resource in the data search path
 	*

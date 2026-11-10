@@ -141,6 +141,17 @@ bool askYesNoWarning(const std::string & question, const std::string & title = "
  */
 bool askOkCancel(const std::string & question, const std::string & title = "Ok/Cancel?");
 
+/*!
+ * \brief Let the user choose a folder
+ *
+ * Only on Windows, elsewhere it returns at once.
+ *
+ * \param title The title of the dialog
+ *
+ * \return the chosen folder (UTF-8), or an empty string if the user canceled it
+ */
+std::string browseForFolder(const std::string & title);
+
 } // namespace platform
 
 #endif // ARX_PLATFORM_DIALOG_H

@@ -32,6 +32,7 @@
 
 #if ARX_PLATFORM == ARX_PLATFORM_WIN32
 #include <windows.h>
+#include <shlobj.h>
 #endif
 
 #if ARX_HAVE_SDL2
@@ -490,6 +491,37 @@ bool askYesNoWarning(const std::string & question, const std::string & title) {
 
 bool askOkCancel(const std::string & question, const std::string & title) {
 	return showDialog(DialogOkCancel, question, title);
+}
+
+std::string browseForFolder(const std::string & title) {
+	
+	std::string result;
+	
+	#if ARX_PLATFORM == ARX_PLATFORM_WIN32
+	
+	HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+	
+	platform::WideString wtitle(title);
+	BROWSEINFOW info = { };
+	info.lpszTitle = wtitle;
+	info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+	if(PIDLIST_ABSOLUTE list = SHBrowseForFolderW(&info)) {
+		WCHAR folder[MAX_PATH];
+		if(SHGetPathFromIDListW(list, folder)) {
+			result = platform::WideString::toUTF8(folder);
+		}
+		CoTaskMemFree(list);
+	}
+	
+	if(SUCCEEDED(com)) {
+		CoUninitialize();
+	}
+	
+	#else
+	ARX_UNUSED(title);
+	#endif
+	
+	return result;
 }
 
 } // namespace platform

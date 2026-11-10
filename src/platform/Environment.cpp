@@ -230,6 +230,130 @@ std::optional<std::string> getSystemConfiguration(std::string_view name) {
 	return { };
 }
 
+bool setSystemConfiguration(std::string_view name, std::string_view value) {
+	
+#if ARX_PLATFORM == ARX_PLATFORM_WIN32
+	
+	HKEY handle = 0;
+	if(RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\ArxLibertatis", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &handle,
+	                   nullptr) != ERROR_SUCCESS) {
+		return false;
+	}
+	platform::WideString wname(name);
+	platform::WideString wvalue(value);
+	LONG result = RegSetValueExW(handle, wname, 0, REG_SZ, reinterpret_cast<const BYTE *>(wvalue.c_str()),
+	                             DWORD((wvalue.size() + 1) * sizeof(WCHAR)));
+	RegCloseKey(handle);
+	return result == ERROR_SUCCESS;
+	
+#else
+	ARX_UNUSED(name), ARX_UNUSED(value);
+	return false;
+#endif
+	
+}
+
+#if ARX_PLATFORM == ARX_PLATFORM_WIN32
+
+namespace {
+
+//! A registry string from both views of the registry (64 and 32 bit programs)
+std::optional<std::string> getRegistryString(HKEY hive, const WCHAR * key, const WCHAR * name) {
+	if(auto value = getRegistryValue(hive, key, name, KEY_WOW64_64KEY)) {
+		return value;
+	}
+	return getRegistryValue(hive, key, name, KEY_WOW64_32KEY);
+}
+
+void addGameDir(std::vector<fs::path> & dirs, const std::optional<std::string> & dir) {
+	if(!dir || dir->empty()) {
+		return;
+	}
+	fs::path path(*dir);
+	if(fs::is_directory(path) && std::find(dirs.begin(), dirs.end(), path) == dirs.end()) {
+		dirs.push_back(path);
+	}
+}
+
+//! The library folders of a Steam installation (its own and the others listed in libraryfolders.vdf)
+std::vector<std::string> getSteamLibraries(const std::string & steam) {
+	
+	std::vector<std::string> libraries = { steam };
+	
+	std::string vdf = fs::read(fs::path(steam) / "steamapps" / "libraryfolders.vdf");
+	// Entries like: "path"		"D:\\SteamLibrary"
+	const std::string_view key = "\"path\"";
+	for(size_t position = vdf.find(key); position != std::string::npos; position = vdf.find(key, position)) {
+		position += key.size();
+		size_t start = vdf.find('"', position);
+		if(start == std::string::npos) {
+			break;
+		}
+		std::string library;
+		size_t i = start + 1;
+		for(; i < vdf.size() && vdf[i] != '"'; i++) {
+			if(vdf[i] == '\\' && i + 1 < vdf.size()) {
+				i++; // A backslash is written twice
+			}
+			library += vdf[i];
+		}
+		position = i;
+		if(!library.empty()) {
+			libraries.push_back(library);
+		}
+	}
+	
+	return libraries;
+}
+
+} // anonymous namespace
+
+std::vector<fs::path> getInstalledGameDirs() {
+	
+	std::vector<fs::path> dirs;
+	
+	// Steam (app 1700): in the libraries of the Steam client, or where its uninstaller says
+	std::vector<std::string> steams;
+	for(auto steam : { getRegistryString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath"),
+	                   getRegistryString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath") }) {
+		if(steam && !steam->empty()) {
+			steams.push_back(*steam);
+		}
+	}
+	for(const std::string & steam : steams) {
+		for(const std::string & library : getSteamLibraries(steam)) {
+			addGameDir(dirs, (fs::path(library) / "steamapps" / "common" / "Arx Fatalis").string());
+		}
+	}
+	addGameDir(dirs, getRegistryString(HKEY_LOCAL_MACHINE,
+	                                   L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Steam App 1700",
+	                                   L"InstallLocation"));
+	
+	// GOG (game 1207658680): its registry entry, its uninstaller, then the default folders
+	for(HKEY hive : { HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER }) {
+		addGameDir(dirs, getRegistryString(hive, L"SOFTWARE\\GOG.com\\Games\\1207658680", L"path"));
+		addGameDir(dirs, getRegistryString(hive,
+		                                   L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\1207658680_is1",
+		                                   L"InstallLocation"));
+	}
+	for(const char * folder : { "C:\\GOG Games\\Arx Fatalis",
+	                            "C:\\Program Files (x86)\\GOG Galaxy\\Games\\Arx Fatalis",
+	                            "C:\\Program Files\\GOG Galaxy\\Games\\Arx Fatalis",
+	                            "C:\\Program Files (x86)\\GOG.com\\Arx Fatalis" }) {
+		addGameDir(dirs, std::string(folder));
+	}
+	
+	return dirs;
+}
+
+#else
+
+std::vector<fs::path> getInstalledGameDirs() {
+	return { };
+}
+
+#endif
+
 #if ARX_PLATFORM == ARX_PLATFORM_WIN32
 
 std::vector<fs::path> getSystemPaths(SystemPathId id) {

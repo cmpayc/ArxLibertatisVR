@@ -150,6 +150,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "io/log/Logger.h"
 
 #include "platform/Dialog.h"
+#include "platform/Environment.h"
 #include "platform/Platform.h"
 #include "platform/Process.h"
 #include "platform/ProgramOptions.h"
@@ -226,6 +227,56 @@ ArxGame::ArxGame()
 	, m_frameDelta(0)
 { }
 
+#if ARX_PLATFORM == ARX_PLATFORM_WIN32
+/*!
+ * Where the game data is: in the current folder, else where Arx Libertatis looks for it (see SystemPaths: its user
+ * folder in Saved Games, its own folder, its DataDir in the registry), else the original game installed by Steam, then
+ * by GOG, else the user chooses the folder. Steam, GOG and the chosen folder are stored as the DataDir, found at once
+ * at the next start. Before the game window opens: with the fullscreen window open, both the window and the dialog
+ * were minimized (user).
+ */
+static void findGameData() {
+	
+	if(fs::path current = fs::current_path(); fs::hasGameData(current)) {
+		LogInfo << "Using the game data in the current folder " << current;
+		fs::addDataDir(current);
+		return;
+	}
+	
+	for(const fs::path & dir : fs::getDataDirs()) {
+		if(fs::hasGameData(dir)) {
+			return;
+		}
+	}
+	
+	auto useGameData = [](const fs::path & dir) {
+		LogInfo << "Using the game data in " << dir;
+		platform::setSystemConfiguration("DataDir", dir.string());
+		fs::addDataDir(dir);
+	};
+	
+	for(const fs::path & dir : platform::getInstalledGameDirs()) {
+		if(fs::hasGameData(dir)) {
+			useGameData(dir);
+			return;
+		}
+	}
+	
+	while(true) {
+		std::string folder = platform::browseForFolder("Select the Arx Fatalis folder (with data.pak)");
+		if(folder.empty()) {
+			return; // The missing data is reported later (see ArxGame::addPaks)
+		}
+		if(fs::hasGameData(folder)) {
+			useGameData(folder);
+			return;
+		}
+		platform::showErrorDialog("There are no Arx Fatalis data files (data.pak) in " + folder, "Arx Fatalis not found");
+	}
+	
+}
+#endif
+
 bool ArxGame::initialize() {
 	
 	bool init;
@@ -262,6 +313,10 @@ bool ArxGame::initialize() {
 	}
 	#endif
 
+	#if ARX_PLATFORM == ARX_PLATFORM_WIN32
+	findGameData();
+	#endif
+	
 	init = initWindow();
 	if(!init) {
 		return false;

@@ -77,6 +77,23 @@ std::vector<fs::path> getSystemPaths(SystemPathId id);
 std::optional<std::string> getSystemConfiguration(std::string_view name);
 
 /*!
+ * \brief Set a Windows registry entry (under HKCU), read back by getSystemConfiguration
+ *
+ * This does nothing on non-Windows systems.
+ *
+ * \return true if it was stored
+ */
+bool setSystemConfiguration(std::string_view name, std::string_view value);
+
+/*!
+ * \brief Folders where the original Arx Fatalis may be installed: by Steam, then by GOG
+ *
+ * Only folders that exist, from the registry entries of the stores and their default locations. Empty on non-Windows
+ * systems.
+ */
+std::vector<fs::path> getInstalledGameDirs();
+
+/*!
  * \brief Get the path to the current running executable
  *
  * \return the executable path if possible or an empty string otherwise

@@ -33,6 +33,7 @@
 #include "io/log/Logger.h"
 
 #include "platform/Environment.h"
+#include "platform/Platform.h"
 #include "platform/ProgramOptions.h"
 
 #include "util/String.h"
@@ -103,6 +104,8 @@ private:
 	
 	std::vector<path> m_additionalDataDirs;
 	bool m_findDataDirs;
+	
+	friend void fs::addDataDir(const path & dir);
 	
 };
 
@@ -473,6 +476,11 @@ void SystemPaths::list(std::ostream & os, std::string_view forceUser,
 	os << " - Paths specified in \"" << exevar << "\"\n";
 	os << " - The directory containing the game executable\n";
 	listDirectoriesFor(os, "DataDir", platform::NoPath, data_dir_prefixes, data_dir);
+	#if ARX_PLATFORM == ARX_PLATFORM_WIN32
+	os << " - The current directory comes first. Without data files in those:\n"
+	      "   Arx Fatalis installed by Steam, then by GOG,\n"
+	      "   then a folder chosen by the user (each stored as DataDir)\n";
+	#endif
 	os << "For all of these (except those specified via --data-dir),\n";
 	os << "the \"data\" subdirectory or file will also be searched.\n";
 	os << "selected:";
@@ -508,6 +516,20 @@ const std::vector<path> & getDataDirs() {
 
 std::vector<path> getDataSearchPaths() {
 	return g_systemPaths.getSearchPaths(false);
+}
+
+bool hasGameData(const path & dir) {
+	for(const path & folder : { dir, dir / "data" }) {
+		if(is_regular_file(folder / "data.pak") || is_regular_file(folder / "data2.pak")) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void addDataDir(const path & dir) {
+	g_systemPaths.m_additionalDataDirs.push_back(dir);
+	g_systemPaths.m_dataDirs = g_systemPaths.getSearchPaths(true);
 }
 
 path findDataFile(const path & resource) {
