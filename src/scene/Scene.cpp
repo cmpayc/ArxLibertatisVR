@@ -107,6 +107,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #if ARX_HAVE_OPENXR
 #include "vr/VRControls.h"
 #endif
+#include "vr/VRPerf.h" // ARX_VR_PERF also without VR
 
 
 extern bool EXTERNALVIEW; // *sigh*
@@ -1612,6 +1613,7 @@ void ARX_SCENE_Render() {
 	}
 	
 	if(g_rooms) {
+		ARX_VR_PERF(VRPerfBackground);
 		for(RoomHandle room : g_rooms->visibleRooms) {
 			BackgroundRenderOpaque(room);
 		}
@@ -1626,14 +1628,16 @@ void ARX_SCENE_Render() {
 	
 	GRenderer->GetTextureStage(0)->setMipMapLODBias(-0.6f);
 	
-	RenderInter();
-	
-	GRenderer->GetTextureStage(0)->setMipMapLODBias(-0.3f);
-	
-	PopAllTriangleListOpaque();
+	{
+		ARX_VR_PERF(VRPerfEntitiesDraw);
+		RenderInter();
+		GRenderer->GetTextureStage(0)->setMipMapLODBias(-0.3f);
+		PopAllTriangleListOpaque();
+	}
 	
 	// *Now* draw the player
 	if(entities.player()->animlayer[0].cur_anim) {
+		ARX_VR_PERF(VRPerfEntitiesDraw);
 		float invisibility = std::min(0.9f, entities.player()->invisibility);
 		AnimatedEntityRender(entities.player(), invisibility);
 		bool playerOnTop = !EXTERNALVIEW;
@@ -1659,6 +1663,7 @@ void ARX_SCENE_Render() {
 	GRenderer->SetFogColor(Color());
 	
 	if(g_rooms) {
+		ARX_VR_PERF(VRPerfBackground);
 		for(RoomHandle room : g_rooms->visibleRooms) {
 			BackgroundRenderTransparent(room);
 		}

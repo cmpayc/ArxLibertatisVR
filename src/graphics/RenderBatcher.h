@@ -108,7 +108,16 @@ public:
 
 	//! Free all memory pools
 	void reset();
-	
+
+	//! The vertices in all batches (statistics)
+	[[nodiscard]] size_t vertexCount() const noexcept {
+		size_t count = 0;
+		for(const auto & batch : m_BatchedSprites) {
+			count += batch.second.size();
+		}
+		return count;
+	}
+
 private:
 	
 	typedef std::vector<TexturedVertex> VertexBatch;

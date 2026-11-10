@@ -184,10 +184,10 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "vr/VRCombat.h"
 #include "vr/VRControls.h"
 #include "vr/VRGrab.h"
-#include "vr/VRPerf.h"
 #include "vr/VRSystem.h"
 #include "vr/VRText.h"
 #endif
+#include "vr/VRPerf.h" // ARX_VR_PERF also without VR
 
 #include "window/RenderWindow.h"
 
@@ -935,8 +935,21 @@ bool ArxGame::initGame()
 		CrashHandler::setVariable("Data files", "unknown");
 	}
 	
+	// What costs GPU time, to read the performance lines (VR perf) of a log from someone else's headset or PC
+	LogInfo << "Graphics: antialiasing " << config.video.antialiasing << " (VR MSAA " << config.vr.msaaSamples
+	        << "x, colorkey " << config.video.colorkeyAntialiasing << ", alpha cutout "
+	        << config.video.alphaCutoutAntialiasing << "), render scale " << config.video.renderScale
+	        << ", VR resolution scale " << config.vr.resolutionScale << ", upscaler " << config.video.upscaler
+	        << ", pixel lighting " << config.video.pixelLighting << ", shadows " << config.video.shadows
+	        << ", ambient occlusion " << config.video.ambientOcclusion << ", bloom " << config.video.bloom
+	        << ", normal maps " << config.video.normalMaps << ", parallax " << config.video.parallaxMapping
+	        << ", specular " << config.video.specular << ", reflections " << config.video.reflections
+	        << ", smoothing " << config.video.characterSmoothing << "/" << config.video.objectSmoothing
+	        << ", color grading " << config.video.colorGrading << ", fog distance " << config.video.fogDistance
+	        << ", level of detail " << config.video.levelOfDetail;
+
 	LogDebug("Before Run...");
-	
+
 	cinematicInit();
 	
 	long old = GLOBAL_EERIETEXTUREFLAG_LOADSCENE_RELEASE;
@@ -1832,6 +1845,7 @@ void ArxGame::updateLevel() {
 	
 	{
 		ARX_PROFILE("Entity preprocessing");
+		ARX_VR_PERF(VRPerfEntities);
 		
 		for(Entity & entity : entities) {
 			
@@ -1873,16 +1887,19 @@ void ArxGame::updateLevel() {
 		
 	}
 	
-	ARX_PLAYER_Manage_Movement();
-	
+	{
+		ARX_VR_PERF(VRPerfPlayer);
+		ARX_PLAYER_Manage_Movement();
+		
 	#if ARX_HAVE_OPENXR
-	// Physical (room-scale) head movement moves the player with collision
-	if(isVRActive()) {
-		applyVRRoomScale();
-		updateVRHandGrabs();
-		updateVRWeaponState();
-	}
+		// Physical (room-scale) head movement moves the player with collision
+		if(isVRActive()) {
+			applyVRRoomScale();
+			updateVRHandGrabs();
+			updateVRWeaponState();
+		}
 	#endif
+	}
 
 	ARX_PLAYER_Manage_Visual();
 
@@ -1891,6 +1908,7 @@ void ArxGame::updateLevel() {
 
 
 	if(entities.player()->animlayer[0].cur_anim) {
+		ARX_VR_PERF(VRPerfPlayer);
 		ManageNONCombatModeAnimations();
 		
 		{
@@ -1967,19 +1985,29 @@ void ArxGame::updateLevel() {
 	}
 	
 	PrepareIOTreatZone();
-	ARX_PHYSICS_Apply();
-	physics::updatePhysicsWorld(g_gameTime.lastFrameDuration());
-	ARX_NPC_UpdateBrutalEffects();
+	{
+		ARX_VR_PERF(VRPerfPhysics);
+		ARX_PHYSICS_Apply();
+		physics::updatePhysicsWorld(g_gameTime.lastFrameDuration());
+		ARX_NPC_UpdateBrutalEffects();
+	}
 	
-	PrecalcIOLighting(g_camera->m_pos, g_camera->cdepth * 0.6f);
+	{
+		ARX_VR_PERF(VRPerfEntityLighting);
+		PrecalcIOLighting(g_camera->m_pos, g_camera->cdepth * 0.6f);
+	}
 	
-	ARX_SCENE_Update();
+	{
+		ARX_VR_PERF(VRPerfSceneUpdate);
+		ARX_SCENE_Update();
+	}
 
-	g_particleManager.Update(g_gameTime.lastFrameDuration());
-
-	ARX_FOGS_Render();
-
-	TreatBackgroundActions();
+	{
+		ARX_VR_PERF(VRPerfEffectsUpdate);
+		g_particleManager.Update(g_gameTime.lastFrameDuration());
+		ARX_FOGS_Render();
+		TreatBackgroundActions();
+	}
 
 	// Checks Magic Flares Drawing
 	if(!player.m_paralysed) {
@@ -2007,13 +2035,14 @@ void ArxGame::updateLevel() {
 		}
 	}
 
-	ARX_SPELLS_Precast_Check();
-	
-	if(ARXmenu.mode() == Mode_InGame) {
-		ARX_SPELLS_ManageMagic();
+	{
+		ARX_VR_PERF(VRPerfMagic);
+		ARX_SPELLS_Precast_Check();
+		if(ARXmenu.mode() == Mode_InGame) {
+			ARX_SPELLS_ManageMagic();
+		}
+		ARX_SPELLS_UpdateSymbolDraw();
 	}
-	
-	ARX_SPELLS_UpdateSymbolDraw();
 
 	ManageTorch();
 	
@@ -2061,11 +2090,14 @@ void ArxGame::renderLevel() {
 	drawDebugRender();
 
 	// Begin Particles
-	g_particleManager.Render();
-	
-	ARX_PARTICLES_Update();
-	ParticleSparkUpdate();
-	
+	{
+		ARX_VR_PERF(VRPerfParticles);
+		g_particleManager.Render();
+		ARX_PARTICLES_Update();
+		ParticleSparkUpdate();
+	}
+	ARX_VR_PERF_COUNT(VRPerfParticleCount, size_t(getParticleCount()));
+	ARX_VR_PERF_COUNT(VRPerfLightCount, g_culledDynamicLightsCount);
 	// End Particles
 
 	// Renders Magical Flares
@@ -2091,16 +2123,26 @@ void ArxGame::renderLevel() {
 	ARX_DAMAGE_Show_Hit_Blood();
 
 	// Update spells
-	ARX_SPELLS_Update();
+	{
+		ARX_VR_PERF(VRPerfSpellsDraw);
+		ARX_SPELLS_Update();
+	}
 
-	GRenderer->SetFogColor(Color());
-	g_renderBatcher.render();
-	GRenderer->SetFogColor(g_fogColor);
+	ARX_VR_PERF_COUNT(VRPerfBatchVertices, g_renderBatcher.vertexCount());
+	{
+		ARX_VR_PERF(VRPerfBatch);
+		GRenderer->SetFogColor(Color());
+		g_renderBatcher.render();
+		GRenderer->SetFogColor(g_fogColor);
+	}
 	
 	GRenderer->SetAntialiasing(false);
 
-	updateLightFlares();
-	renderLightFlares();
+	{
+		ARX_VR_PERF(VRPerfFlares);
+		updateLightFlares();
+		renderLightFlares();
+	}
 	
 	g_renderingScene = false;
 	GRenderer->endScene();

@@ -37,6 +37,7 @@ const std::chrono::seconds SummaryPeriod(1);
 const int LogEverySummaries = 5;
 
 std::chrono::steady_clock::duration g_sections[VRPerfSectionCount];
+size_t g_counters[VRPerfCounterCount];
 unsigned g_frames = 0;
 std::chrono::steady_clock::time_point g_periodStart;
 bool g_started = false;
@@ -57,6 +58,10 @@ void addVRPerfTime(VRPerfSection section, std::chrono::steady_clock::duration du
 	g_sections[section] += duration;
 }
 
+void addVRPerfCount(VRPerfCounter counter, size_t value) {
+	g_counters[counter] += value;
+}
+
 void countVRPerfFrame() {
 
 	auto now = std::chrono::steady_clock::now();
@@ -65,6 +70,9 @@ void countVRPerfFrame() {
 		g_periodStart = now;
 		for(auto & section : g_sections) {
 			section = std::chrono::steady_clock::duration::zero();
+		}
+		for(size_t & counter : g_counters) {
+			counter = 0;
 		}
 		#if ARX_HAVE_VULKAN
 		if(vulkan::isVulkan(GRenderer)) {
@@ -115,12 +123,32 @@ void countVRPerfFrame() {
 
 	if(++g_summaries % LogEverySummaries == 0) {
 		LogInfo << "VR perf: " << g_summary;
+		// What the update and the scene are made of (ms per frame), and how much there is to draw per frame
+		auto ms = [frames](VRPerfSection section) {
+			return toMilliseconds(g_sections[section]) / frames;
+		};
+		std::ostringstream detail;
+		detail << std::fixed << std::setprecision(2)
+		       << "update: entities " << ms(VRPerfEntities) << ", player " << ms(VRPerfPlayer)
+		       << ", physics " << ms(VRPerfPhysics) << ", entity lights " << ms(VRPerfEntityLighting)
+		       << ", scene " << ms(VRPerfSceneUpdate) << ", effects " << ms(VRPerfEffectsUpdate)
+		       << ", magic " << ms(VRPerfMagic)
+		       << " | scene: background " << ms(VRPerfBackground) << ", entities " << ms(VRPerfEntitiesDraw)
+		       << ", particles " << ms(VRPerfParticles) << ", spells " << ms(VRPerfSpellsDraw)
+		       << ", sprites " << ms(VRPerfBatch) << ", flares " << ms(VRPerfFlares)
+		       << " | " << std::setprecision(0) << double(g_counters[VRPerfParticleCount]) / frames << " particles, "
+		       << double(g_counters[VRPerfLightCount]) / frames << " lights, "
+		       << double(g_counters[VRPerfBatchVertices]) / frames << " sprite vertices";
+		LogInfo << "VR perf detail: " << detail.str();
 	}
 
 	g_frames = 0;
 	g_periodStart = now;
 	for(auto & section : g_sections) {
 		section = std::chrono::steady_clock::duration::zero();
+	}
+	for(size_t & counter : g_counters) {
+		counter = 0;
 	}
 
 }
