@@ -20,8 +20,13 @@
 #include "platform/AndroidCrashLog.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iterator>
+#include <typeinfo>
+
+#include <cxxabi.h>
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -171,6 +176,35 @@ void crashHandler(int signal, siginfo_t * info, void * context) {
 
 }
 
+/*
+ * std::terminate (an exception nothing catches, or one leaving a function that must not throw) only aborts: the reason
+ * went to logcat only, which cannot be read without USB. Log the exception, the abort then logs the stack.
+ */
+[[noreturn]] void terminateHandler() {
+
+	writeText("[CRASH] std::terminate");
+	if(std::exception_ptr exception = std::current_exception()) {
+		if(const std::type_info * type = abi::__cxa_current_exception_type()) {
+			writeText(", exception of type ");
+			writeText(type->name()); // Mangled (c++filt -t)
+		}
+		try {
+			std::rethrow_exception(exception);
+		} catch(const std::exception & e) {
+			writeText(": ");
+			writeText(e.what());
+		} catch(...) {
+			// Not a std::exception
+		}
+	} else {
+		writeText(" without a C++ exception");
+	}
+	writeText("\n");
+	fsync(g_crashLog);
+
+	std::abort();
+}
+
 } // anonymous namespace
 
 void installAndroidCrashLog(const fs::path & logFile) {
@@ -195,6 +229,8 @@ void installAndroidCrashLog(const fs::path & logFile) {
 	for(size_t i = 0; i < std::size(CrashSignals); i++) {
 		sigaction(CrashSignals[i], &action, &g_previous[i]);
 	}
+
+	std::set_terminate(terminateHandler);
 
 }
 

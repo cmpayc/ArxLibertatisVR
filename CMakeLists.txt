@@ -1439,12 +1439,14 @@ endif()
 if(ARX_HAVE_JOLT)
 	# Only these sources include Jolt (through physics/JoltWorld.h). The compile definitions must match the library
 	# (checked at startup with VerifyJoltVersionID): take the ones of the package that do not depend on the
-	# configuration.
+	# configuration. Whole generator expressions are stripped: one has a list inside
+	# ($<$<CONFIG:ReleaseASAN,ReleaseTSAN>:JPH_DISABLE_TEMP_ALLOCATOR;JPH_DISABLE_CUSTOM_ALLOCATOR>), filtering the list
+	# items starting with $< left JPH_DISABLE_CUSTOM_ALLOCATOR to the game, which then did not link on Android.
 	set(JOLT_SOURCES src/physics/ItemPhysics.cpp src/physics/NpcCollision.cpp src/physics/PhysicsWorld.cpp
 	                 src/physics/Ragdoll.cpp)
 	get_target_property(JOLT_INCLUDE_DIRS Jolt::Jolt INTERFACE_INCLUDE_DIRECTORIES)
 	get_target_property(JOLT_DEFINITIONS Jolt::Jolt INTERFACE_COMPILE_DEFINITIONS)
-	list(FILTER JOLT_DEFINITIONS EXCLUDE REGEX "^\\$<")
+	string(GENEX_STRIP "${JOLT_DEFINITIONS}" JOLT_DEFINITIONS)
 	set_source_files_properties(${JOLT_SOURCES} PROPERTIES
 		ARX_SEPARATE_UNIT 1
 		INCLUDE_DIRECTORIES "${JOLT_INCLUDE_DIRS}"
@@ -2019,6 +2021,11 @@ endif()
 
 if(ANDROID)
 	set_target_properties(arx PROPERTIES OUTPUT_NAME main)
+	if(ARX_HAVE_JOLT)
+		# The static Jolt library has default visibility: keep its symbols (also its allocator functions, JPH::Free...)
+		# inside the game library, not exported for other libraries of the process to bind to or replace
+		set_property(TARGET arx APPEND_STRING PROPERTY LINK_FLAGS " -Wl,--exclude-libs,libJolt.a")
+	endif()
 endif()
 
 if(BUILD_TESTS)

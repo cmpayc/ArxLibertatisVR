@@ -72,8 +72,13 @@ enum class BodyKind : JPH::uint64 {
 	Weapon = 9,     // A weapon held in a VR hand: it pushes items
 };
 
+/*
+ * The handle's raw value, also for no entity (the hands, the level): converting an invalid handle to a number is
+ * assumed never to happen (arx_assume), clang removed the creation of the bodies of the VR hands as unreachable and
+ * crashed there on Android (std::terminate)
+ */
 [[nodiscard]] inline JPH::uint64 bodyUserData(BodyKind kind, EntityHandle entity) noexcept {
-	return (JPH::uint64(kind) << 32) | JPH::uint64(JPH::uint32(size_t(entity)));
+	return (JPH::uint64(kind) << 32) | JPH::uint64(JPH::uint32(entity.handleData()));
 }
 
 [[nodiscard]] inline BodyKind bodyKind(JPH::uint64 userData) noexcept {
@@ -81,7 +86,7 @@ enum class BodyKind : JPH::uint64 {
 }
 
 [[nodiscard]] inline EntityHandle bodyEntity(JPH::uint64 userData) noexcept {
-	return EntityHandle(size_t(JPH::uint32(userData)));
+	return EntityHandle(s32(JPH::uint32(userData))); // Invalid stays invalid (-1), see bodyUserData
 }
 
 //! A contact that started during the last update (for sounds), see takeContactEvents()
