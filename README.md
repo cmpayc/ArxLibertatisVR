@@ -15,7 +15,8 @@ The source code is available under the GPLv3+ license with some additional terms
 
 This fork adds virtual reality support, built on OpenXR: your body follows the headset and controllers, you swing your
 weapon to fight, hold up your shield to block, draw the runes in the air with your hand, and read the book and notes in
-your hands.
+your hands. Physics is simulated with [Jolt Physics](https://github.com/jrouwe/JoltPhysics): ragdolls, items pushed by
+the hands and weapons, and limbs cut off where the blade cuts.
 
 * Download: [Releases](https://github.com/cmpayc/ArxLibertatisVR/releases) (Windows, 64-bit)
 * Needs a PC VR headset with SteamVR or the Meta Quest PC app (Quest Link), and the Arx Fatalis game data

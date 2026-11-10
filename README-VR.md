@@ -101,9 +101,18 @@ The log is `%USERPROFILE%\Saved Games\Arx Libertatis\arx.log` (written when the 
   `runtime=steamvr`).
 - **No sound in the headset:** select the headset as the Windows audio output, or in Options → Audio.
 
+## Physics
+
+Physics is simulated with [Jolt Physics](https://github.com/jrouwe/JoltPhysics): the dead fall as ragdolls and move
+when touched, your hands and weapons push items, thrown heavy items stagger enemies, and a sword cuts off the limb it
+cuts across (horizontal cuts for the head, the torso and the legs, vertical ones for the arms) and the limb flies off.
+The options are in the `[misc]` section of `cfg.ini`: `physics`, `ragdolls`, `limb_slicing`, `limb_slicing_all_npcs`
+(also NPCs whose scripts turn gore off) and `brutal_mode` (more blood, slow motion when a killing blow cuts off a limb).
+
 ## License
 
 Arx Libertatis VR is free software under the GNU General Public License version 3 or later, with the additional
 terms of Arx Libertatis (see `COPYING.txt` and `LICENSE.txt`). The licenses of the libraries are in the `license`
-folder. Arx Fatalis is a trademark of its owners; this project is not affiliated with Arkane Studios,
+folder, among them [Jolt Physics](https://github.com/jrouwe/JoltPhysics) (MIT, Copyright 2021 Jorrit Rouwe) and the
+[OpenXR loader](https://github.com/KhronosGroup/OpenXR-SDK) (Apache 2.0). Arx Fatalis is a trademark of its owners; this project is not affiliated with Arkane Studios,
 ZeniMax or Bethesda.
