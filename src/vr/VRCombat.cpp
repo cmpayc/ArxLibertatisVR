@@ -1175,15 +1175,17 @@ VRHand getSecondHand() {
 /*!
  * A weapon that can be held with both hands is drawn: two-handed ones, and also weapons of the game's one-handed type
  * without a shield whose handle has room for two hands (only the look: some swords look two-handed, user; not the
- * short sword)
+ * short sword). Only swords: the bone is held in its middle, its other end looked like a long handle (user).
  */
 bool isTwoHandedWeaponDrawn() {
 	const float MinHandle = 13.f; // cm behind the weapon hand: the second fist fits
 	WeaponType type = ARX_EQUIPMENT_GetPlayerWeaponType();
 	bool shield = entities.get(player.equiped[EQUIP_SLOT_SHIELD]) != nullptr;
 	bool longHandle = getVRWeaponHandleLength(getVRWeaponHand()) >= MinHandle;
-	return (player.Interface & INTER_COMBATMODE) && getHeldWeapon() != nullptr
-	       && (type == WEAPON_2H || (type == WEAPON_1H && !shield && longHandle));
+	Entity * weapon = getHeldWeapon();
+	bool sword = weapon && weapon->weaponmaterial == "sword";
+	return (player.Interface & INTER_COMBATMODE) && weapon != nullptr
+	       && (type == WEAPON_2H || (type == WEAPON_1H && sword && !shield && longHandle));
 }
 
 //! Where along the handle the second hand is (m behind the weapon hand), false if it is not at the handle
