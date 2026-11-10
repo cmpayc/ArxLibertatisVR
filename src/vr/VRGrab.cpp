@@ -1201,6 +1201,31 @@ void updateVRHandGrabs() {
 		return;
 	}
 
+	/*
+	 * The hands where they are now: the turn of this frame (snap turn) was applied after updateVRHandMotion, the held
+	 * objects were placed for the hands before the turn and caught up with them a moment later (user). A held object
+	 * turns along with the play space at once: moved there by the sweep it could catch on things on the way.
+	 */
+	syncVRTrackingToPlayer();
+	for(size_t handId = 0; handId < VRHandCount; handId++) {
+		GrabHand & hand = g_hands[handId];
+		const VRPose & grip = g_vr->getInput().getHand(VRHand(handId)).grip;
+		Vec3f position;
+		glm::quat orientation;
+		if(!hand.valid || !grip.valid || !trackingPoseToWorld(grip.position, grip.orientation, position, orientation)) {
+			continue;
+		}
+		const float MinTurn = glm::radians(0.5f);
+		glm::quat turn = glm::normalize(orientation * glm::inverse(hand.orientation));
+		Entity * held = entities.get(hand.entity);
+		if(hand.state == GrabHeld && !hand.secondary && held && glm::angle(turn) > MinTurn) {
+			setEntityRotation(*held, glm::normalize(turn * getEntityRotation(*held)));
+			ARX_INTERACTIVE_Teleport(held, position + turn * (held->pos - hand.position), true);
+		}
+		hand.position = position;
+		hand.orientation = orientation;
+	}
+
 	takeRestOfDraggedStack();
 	updateDirectGrab(grabMainHand());
 	updateDirectGrab(grabOffHand());
