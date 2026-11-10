@@ -158,34 +158,95 @@ bool getSheathOffset(VRHand hand, Vec3f & offset) {
 	return true;
 }
 
-float getSheathDistance(VRHand hand) {
-	Vec3f offset;
-	return getSheathOffset(hand, offset) ? glm::length(offset) : 1e6f;
+/*!
+ * Where the controller is relative to the headset, in real cm (not at the model's size), along the body's directions:
+ * x towards the shoulder of the hand, y forwards, z up. False without tracking.
+ */
+bool getControllerFromHeadset(VRHand hand, Vec3f & offset) {
+
+	const VRPose & grip = g_vr->getInput().getHand(hand).grip;
+	const XrView & view0 = g_vr->getView(0);
+	const XrView & view1 = g_vr->getView(1);
+	Vec3f eyes((view0.pose.position.x + view1.pose.position.x) * 0.5f,
+	           (view0.pose.position.y + view1.pose.position.y) * 0.5f,
+	           (view0.pose.position.z + view1.pose.position.z) * 0.5f);
+	Vec3f controller;
+	Vec3f headset;
+	if(!grip.valid || config.vr.worldScale <= 0.f || !trackingPointToWorld(grip.position, controller)
+	   || !trackingPointToWorld(eyes, headset)) {
+		return false;
+	}
+
+	// The world is in cm times the world scale (see prepareVRCamera)
+	Vec3f relative = (controller - headset) / config.vr.worldScale;
+	Vec3f side = angleToVectorXZ(player.angle.getYaw() - 90.f) * ((hand == VRHandRight) ? 1.f : -1.f);
+	offset = Vec3f(glm::dot(relative, side), glm::dot(relative, angleToVectorXZ(player.angle.getYaw())), -relative.y);
+	return true;
 }
 
 /*!
- * Sheathing needs the hand at the neck, on its side, with the blade pointing back over the shoulder: near the sheath
- * (over the shoulder) was also where backswings went, which put the weapon away during fights (logged: 27-30 cm from
- * the sheath, user). The strikes almost never go behind the back: there the zone is larger.
+ * The weapon is drawn with the controller behind the head, where the user reaches for it, measured from the headset:
+ * the sheath of the model (getVRSheathHilt) depends on the model's body, which did not follow the user. Seated, the
+ * sheath was 28 cm behind the neck (logged) where the back of the chair kept the hand from reaching (user): the hand went
+ * to just behind the neck, 8-14 cm above it, or even past the neck to the other side. Standing the hand reaches over
+ * the shoulder of its side.
  *
- * Swings also end there (side 18-25 cm, from 17 cm behind to 8 cm in front, recorded with the user marking them): what
- * differs is where the hand comes from. Swings come from far, 32-47 cm from the zone 0.45 s before; putting the weapon
- * away stayed within 21 cm. Called once per frame while the weapon is drawn.
+ * \return the distance from that place, compared with SheathRadius like a distance to the sheath (less draws)
+ */
+float getSheathDistance(VRHand hand) {
+
+	// The place: real cm from the middle of the eyes
+	const float SideMin = -10.f;     // Past the middle of the head to the other side...
+	const float SideMax = 25.f;      // ...to beyond the shoulder of the hand
+	const float ForwardMin = -35.f;  // Behind the back...
+	const float ForwardMax = -5.f;   // ...to beside the ears, not at the face
+	const float UpMin = -35.f;       // From the shoulder blades...
+	const float UpMax = 15.f;        // ...to above the head
+	const float Margin = 8.f;        // Around the place
+	const float ForwardWeight = 2.f; // Further forwards counts more: not at the face
+
+	Vec3f unused;
+	Vec3f offset;
+	if(!getSheathOffset(hand, unused) || !getControllerFromHeadset(hand, offset)) {
+		return 1e6f; // Cannot draw (nothing to draw, holding something, ...)
+	}
+
+	auto outside = [](float value, float min, float max) {
+		return (value < min) ? min - value : ((value > max) ? value - max : 0.f);
+	};
+	float forward = outside(offset.y, ForwardMin, ForwardMax);
+	if(offset.y > ForwardMax) {
+		forward *= ForwardWeight;
+	}
+	float distance = glm::length(Vec3f(outside(offset.x, SideMin, SideMax), forward, outside(offset.z, UpMin, UpMax)));
+
+	return distance - Margin + SheathRadius;
+}
+
+/*!
+ * Sheathing needs the controller behind the neck, with the blade pointing back: measured from the headset like drawing
+ * (see getSheathDistance), the model's wrist and neck did not follow the user. The place reaches from the shoulder of
+ * the hand across the neck and past it to the other side (user: seated, putting the weapon away failed 4 times of 5).
  *
- * \param zoneDistance If given: how far the hand is from the middle of the zone (cm), large if it cannot sheathe
+ * Near the shoulder was also where backswings went, which put the weapon away during fights (logged, user). Swings
+ * also end there (side 18-25 cm from the neck, recorded with the user marking them): what differs is where the hand
+ * comes from. Swings come from far, putting the weapon away stays near the place for a while before. The strikes
+ * almost never go behind the back. Called once per frame while the weapon is drawn.
+ *
+ * \param zoneDistance If given: how far the controller is from the place (cm), large if it cannot sheathe
  */
 bool isAtSheathToSheathe(VRHand hand, float * zoneDistance = nullptr) {
 
-	// cm at the model's size, relative to the neck: to the side of the hand, forwards, up (user)
-	const float SideOffset = 12.5f;
-	const float ForwardOffset = 5.f;
-	const float Radius = 10.f;
-	const float BehindRadius = 8.f;     // added once the hand is this far...
-	const float BehindDistance = 10.f;  // ...behind the neck
-	const float BehindWeight = 0.4f;    // Going backwards counts less
+	// The place: real cm from the middle of the eyes (see getControllerFromHeadset)
+	const float SideMin = -12.f;        // Past the middle of the head to the other side...
+	const float SideMax = 18.f;         // ...to the shoulder of the hand (swings end further out)
+	const float ForwardMin = -35.f;     // Behind the back...
+	const float ForwardMax = 0.f;       // ...to the eyes, not in front of the face
+	const float UpMin = -30.f;          // From the shoulder blades...
+	const float UpMax = 10.f;           // ...to the top of the head
 	const float MaxBladeForward = 0.f;  // Cosine with the body's forward direction: pointing backwards
 	const float MaxBladeUp = 0.7f;      // Cosine with up: not mostly upwards
-	const float NearDistance = 30.f;    // cm from the middle of the zone...
+	const float NearDistance = 20.f;    // cm from the place...
 	const float NearTime = 0.45f;       // ...for this long (s) before it sheathes
 	static float nearTime = 0.f;
 
@@ -198,52 +259,34 @@ bool isAtSheathToSheathe(VRHand hand, float * zoneDistance = nullptr) {
 	// on the handle (swung over the shoulder, user)
 	Vec3f sheath;
 	float handle;
+	Vec3f offset;
 	VRHand second = (hand == VRHandLeft) ? VRHandRight : VRHandLeft;
-	if(!getSheathOffset(hand, sheath) || getVRWeaponHandleOffset(second, handle)) {
+	if(!getSheathOffset(hand, sheath) || getVRWeaponHandleOffset(second, handle)
+	   || !getControllerFromHeadset(hand, offset)) {
 		nearTime = 0.f;
 		return false;
 	}
 
-	// The real hand (the wrist joint of the controller, see getSheathOffset) and the neck (see BodyTracking::neck)
-	const VRPose & grip = g_vr->getInput().getHand(hand).grip;
-	const XrView & view0 = g_vr->getView(0);
-	const XrView & view1 = g_vr->getView(1);
-	glm::quat head(view0.pose.orientation.w, view0.pose.orientation.x, view0.pose.orientation.y,
-	               view0.pose.orientation.z);
-	Vec3f eyes((view0.pose.position.x + view1.pose.position.x) * 0.5f,
-	           (view0.pose.position.y + view1.pose.position.y) * 0.5f,
-	           (view0.pose.position.z + view1.pose.position.z) * 0.5f);
-	Vec3f wrist, neck;
-	if(!trackingPointToWorld(grip.position + grip.orientation * config.vr.handOffset, wrist)
-	   || !trackingPointToWorld(eyes + head * Vec3f(0.f, -0.10f, 0.08f), neck)) {
-		return false;
-	}
-	Vec3f offset = (wrist - neck) / getVRBodyScale();
-	Vec3f forwardAxis = angleToVectorXZ(player.angle.getYaw());
-	Vec3f rightAxis = angleToVectorXZ(player.angle.getYaw() - 90.f);
-	float side = glm::dot(offset, rightAxis) * ((hand == VRHandRight) ? 1.f : -1.f);
-	float forward = glm::dot(offset, forwardAxis);
-	float up = -offset.y; // y points down
-
-	float behind = forward - ForwardOffset;
-	if(behind < 0.f) {
-		behind *= BehindWeight;
-	}
-	float radius = Radius + BehindRadius * glm::clamp(-forward / BehindDistance, 0.f, 1.f);
-	float distance = glm::length(Vec3f(side - SideOffset, behind, up));
+	auto outside = [](float value, float min, float max) {
+		return (value < min) ? min - value : ((value > max) ? value - max : 0.f);
+	};
+	float distance = glm::length(Vec3f(outside(offset.x, SideMin, SideMax), outside(offset.y, ForwardMin, ForwardMax),
+	                                   outside(offset.z, UpMin, UpMax)));
 	if(zoneDistance) {
 		*zoneDistance = distance;
 	}
 	nearTime = (distance < NearDistance) ? nearTime + dt : 0.f;
 
 	// The weapon points through the fist along the controller (see alignHeldItem)
+	const VRPose & grip = g_vr->getInput().getHand(hand).grip;
 	Vec3f origin, blade;
 	if(!trackingRayToWorld(grip.position, grip.orientation, origin, blade)) {
 		return false;
 	}
-	float bladeForward = glm::dot(blade, forwardAxis);
+	float bladeForward = glm::dot(blade, angleToVectorXZ(player.angle.getYaw()));
 	float bladeUp = -blade.y;
-	return distance < radius && nearTime >= NearTime && bladeForward <= MaxBladeForward && bladeUp <= MaxBladeUp;
+
+	return distance <= 0.f && nearTime >= NearTime && bladeForward <= MaxBladeForward && bladeUp <= MaxBladeUp;
 }
 
 //! Yaw of an OpenXR orientation in degrees, positive turns left like the Arx convention
@@ -830,9 +873,12 @@ void updateVRControls() {
 	} else if(float zoneDistance; !isAtSheathToSheathe(g_weaponHand, &zoneDistance) || !g_sheatheArmed) {
 		/*
 		 * Armed once the hand really went away from the neck after drawing: armed 40 cm from the sheath, the hand
-		 * coming back after the draw (logged: 25 cm in front, up to 30 cm from the zone) put the weapon away again (user)
+		 * coming back after the draw (logged: 25 cm in front, up to 30 cm from the zone) put the weapon away again (user).
+		 * The zone was 10 cm around its middle then, now it is a larger place measured from the headset: seated, the hand
+		 * held in front stayed within 19 cm of it, 30 cm never armed it (logged, user). Coming back after the draw also
+		 * needs time near the place and the blade pointing back (see isAtSheathToSheathe).
 		 */
-		const float ArmDistance = 40.f; // cm from the middle of the zone
+		const float ArmDistance = 10.f; // cm from the place (see isAtSheathToSheathe)
 		if(zoneDistance > ArmDistance) {
 			g_sheatheArmed = true;
 		}
