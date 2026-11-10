@@ -788,6 +788,7 @@ struct BladeContact {
 	Vec3f point;        // Where the blade touched the body
 	float pitch = 45.f; // Angle of the cut to the horizontal in degrees (45 for stabs and a blade that did not move)
 	float speed = 0.f;  // How far the blade moved across itself at the contact this frame
+	Vec3f motion = Vec3f(0.f); // The direction of the cut (normalized), zero for stabs and a blade that did not move
 };
 
 /*!
@@ -866,8 +867,10 @@ bool findBladeContact(const Entity & target, const Vec3f (&base)[2], const Vec3f
 		}
 		contact.speed = glm::length(motion);
 		contact.pitch = 45.f;
+		contact.motion = Vec3f(0.f);
 		if(contact.speed > 0.5f) {
 			contact.pitch = glm::degrees(std::asin(glm::clamp(std::abs(motion.y) / contact.speed, 0.f, 1.f)));
+			contact.motion = motion / contact.speed;
 		}
 		
 		return true;
@@ -951,6 +954,7 @@ bool ARX_EQUIPMENT_Strike_Check(Entity * io_source, Entity * io_weapon, float ra
 					 * it (see g_strikePitch).
 					 */
 					float strikePitch = -1.f;
+					Vec3f strikeMotion(0.f);
 					if(io_source == entities.player()) {
 						Vec3f base[2];
 						Vec3f tip[2];
@@ -962,6 +966,7 @@ bool ARX_EQUIPMENT_Strike_Check(Entity * io_source, Entity * io_weapon, float ra
 							hitpoint = contact.vertex;
 							curdist = glm::distance(contact.point, target->obj->vertexWorldPositions[hitpoint].v);
 							strikePitch = contact.pitch;
+							strikeMotion = contact.motion;
 						}
 					}
 					
@@ -973,8 +978,10 @@ bool ARX_EQUIPMENT_Strike_Check(Entity * io_source, Entity * io_weapon, float ra
 					if(!(flags & 1)) {
 						
 						g_strikePitch = strikePitch;
+						g_strikeMotion = strikeMotion;
 						dmgs = ARX_EQUIPMENT_ComputeDamages(io_source, target, ratioaim, &pos);
 						g_strikePitch = -1.f;
+						g_strikeMotion = Vec3f(0.f);
 						// VR: a hit taken by the shield sparks instead of bleeding
 						shieldHit = g_hitBlockedByShield;
 						

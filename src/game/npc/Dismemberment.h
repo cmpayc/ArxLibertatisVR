@@ -55,6 +55,13 @@ extern bool g_playerPunching;
 extern float g_strikePitch;
 
 /*!
+ * VR: while the hit of a sword is dealt, the direction of its cut in the world (the movement of the blade across itself
+ * where it touched the body, normalized), else zero. A body lying dead is cut across its own limbs instead of the
+ * horizontal (see g_strikePitch).
+ */
+extern Vec3f g_strikeMotion;
+
+/*!
  * Brutal mode ([misc] brutal_mode): the slow motion after a limb was cut off in a kill and the blood pouring from the
  * wounds, once per frame
  */

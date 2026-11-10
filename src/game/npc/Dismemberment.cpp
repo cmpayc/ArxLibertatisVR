@@ -463,18 +463,83 @@ void ARX_NPC_UpdateBrutalEffects() {
 
 
 float g_strikePitch = -1.f;
+Vec3f g_strikeMotion(0.f);
+
+//! The bone of the model with this name, if any
+static VertexGroupId findBone(const EERIE_3DOBJ & object, std::string_view name) {
+	for(VertexGroupId group : object.grouplist.handles()) {
+		if(object.grouplist[group].name == name) {
+			return group;
+		}
+	}
+	return { };
+}
+
+/*!
+ * The direction of the bone a part comes off at (cut_head: the neck, cut_rarm: the forearm, cut_lleg: the shin, ...),
+ * in the world as the body lies now, zero if the model has no such bones
+ */
+static Vec3f getPartAxis(const EERIE_3DOBJ & object, std::string_view part) {
+
+	std::string_view from;
+	std::string_view to;
+	if(part == "cut_head") {
+		from = "neck";
+		to = "head";
+	} else if(part == "cut_torso") {
+		from = "all";
+		to = "neck";
+	} else if(part == "cut_rarm") {
+		from = "right_elbow";
+		to = "right_wrist";
+	} else if(part == "cut_larm") {
+		from = "left_elbow";
+		to = "left_wrist";
+	} else if(part == "cut_rleg") {
+		from = "right_knee";
+		to = "right_ankle";
+	} else if(part == "cut_lleg") {
+		from = "left_knee";
+		to = "left_ankle";
+	} else {
+		return Vec3f(0.f);
+	}
+	
+	VertexGroupId start = findBone(object, from);
+	VertexGroupId end = findBone(object, to);
+	if(!start || !end) {
+		return Vec3f(0.f);
+	}
+	Vec3f axis = object.vertexWorldPositions[object.grouplist[end].origin].v
+	             - object.vertexWorldPositions[object.grouplist[start].origin].v;
+	return (glm::length(axis) > 1.f) ? glm::normalize(axis) : Vec3f(0.f);
+}
 
 /*!
  * Can the strike sever this part (cut_head, cut_torso, ...): a VR sword only severs what it cuts across, the head, the
  * torso and the legs with a horizontal cut, the arms with a vertical one (see g_strikePitch). Other hits can sever all.
+ *
+ * A body lying dead (not the blow that kills, which hits the NPC still standing) is cut across the bone of the part
+ * itself: lying on the ground the neck and the legs are horizontal, a cut across them comes from above (user: the
+ * direction rules did not work on dead NPCs). The arms too: they lie in any direction.
  */
-static bool canSever(std::string_view part) {
+static bool canSever(const Entity & target, std::string_view part, bool killingBlow) {
 
 	const float Margin = 35.f;      // degrees: the head, the torso and the legs (swings felt flat measured 31)
 	const float ArmMinPitch = 45.f; // degrees: more vertical than horizontal (64 degree cuts did not count with 65)
 	
 	if(g_strikePitch < 0.f) {
 		return true;
+	}
+	
+	bool dead = (target.ioflags & IO_NPC) && target._npcdata->lifePool.current <= 0.f && !killingBlow;
+	if(dead && g_strikeMotion != Vec3f(0.f)) {
+		Vec3f axis = getPartAxis(*target.obj, part);
+		if(axis != Vec3f(0.f)) {
+			// Across the bone: at most Margin degrees from the plane perpendicular to it
+			float along = glm::degrees(std::asin(glm::clamp(std::abs(glm::dot(g_strikeMotion, axis)), 0.f, 1.f)));
+			return along <= Margin;
+		}
 	}
 	
 	if(part == "cut_larm" || part == "cut_rarm") {
@@ -500,13 +565,7 @@ static VertexGroupId getUpperLimb(const EERIE_3DOBJ & object, std::string_view p
 		return { };
 	}
 	
-	for(VertexGroupId group : object.grouplist.handles()) {
-		if(object.grouplist[group].name == bone) {
-			return group;
-		}
-	}
-	
-	return { };
+	return findBone(object, bone);
 }
 
 static DismembermentFlags GetCutFlag(std::string_view str) {
@@ -715,7 +774,7 @@ void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity 
 		if(candidate.distance >= nearest + SameDistance) {
 			continue;
 		}
-		if(!canSever(target->obj->selections[candidate.selection].name)) {
+		if(!canSever(*target, target->obj->selections[candidate.selection].name, killingBlow)) {
 			continue;
 		}
 		if(!numsel || target->obj->selections[candidate.selection].selected.size()
