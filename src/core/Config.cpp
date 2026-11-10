@@ -142,6 +142,7 @@ constexpr const bool
 	mouseLookToggle = true,
 	autoDescription = true,
 	forceToggle = false,
+	physics = true,
 	ragdolls = true,
 	joltItemPhysics = true,
 	limbSlicing = true,
@@ -445,6 +446,7 @@ constexpr const std::string_view actions[NUM_ACTION_KEY] = {
 // Misc options
 constexpr const std::string_view
 	forceToggle = "forcetoggle",
+	physics = "physics",
 	ragdolls = "ragdolls",
 	joltItemPhysics = "jolt_item_physics",
 	limbSlicing = "limb_slicing",
@@ -727,6 +729,7 @@ bool Config::save() {
 	// misc
 	writer.beginSection(Section::Misc);
 	writer.writeKey(Key::forceToggle, misc.forceToggle);
+	writer.writeKey(Key::physics, misc.physics);
 	writer.writeKey(Key::ragdolls, misc.ragdolls);
 	writer.writeKey(Key::joltItemPhysics, misc.joltItemPhysics);
 	writer.writeKey(Key::limbSlicing, misc.limbSlicing);
@@ -933,6 +936,7 @@ bool Config::init(const fs::path & file) {
 	
 	// Get miscellaneous settings
 	misc.forceToggle = reader.getKey(Section::Misc, Key::forceToggle, Default::forceToggle);
+	misc.physics = reader.getKey(Section::Misc, Key::physics, Default::physics);
 	misc.ragdolls = reader.getKey(Section::Misc, Key::ragdolls, Default::ragdolls);
 	misc.joltItemPhysics = reader.getKey(Section::Misc, Key::joltItemPhysics, Default::joltItemPhysics);
 	misc.limbSlicing = reader.getKey(Section::Misc, Key::limbSlicing, Default::limbSlicing);

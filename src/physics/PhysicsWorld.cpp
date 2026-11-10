@@ -47,6 +47,7 @@
 #include <Jolt/Physics/PhysicsSettings.h>
 #include <Jolt/RegisterTypes.h>
 
+#include "core/Config.h"
 #include "game/Entity.h"
 #include "game/EntityManager.h"
 #include "graphics/GraphicsTypes.h"
@@ -596,7 +597,7 @@ void shutdownPhysicsWorld() {
 }
 
 bool isPhysicsWorldReady() noexcept {
-	return detail::g_world != nullptr;
+	return detail::g_world != nullptr && config.misc.physics; // Turned off in the options: not used at all
 }
 
 void clearPhysicsLevel() {
@@ -617,6 +618,17 @@ void updatePhysicsWorld(GameDuration frameDuration) {
 	if(!detail::g_world) {
 		return;
 	}
+
+	// Turned off in the options: the bodies go away once (ragdolls, items), the game's own physics takes over
+	static bool s_enabled = true;
+	if(!config.misc.physics) {
+		if(s_enabled) {
+			clearPhysicsLevel();
+			s_enabled = false;
+		}
+		return;
+	}
+	s_enabled = true;
 
 	detail::World & world = *detail::g_world;
 

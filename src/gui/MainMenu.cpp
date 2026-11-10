@@ -2018,7 +2018,24 @@ public:
 
 	void init() override {
 
+		m_options.clear(); // The page can be built again (new resolution)
+		m_allNpcs = nullptr;
+
 		reserveBottom();
+
+		{
+			// All of the physics: off, the options below are not used (and greyed out)
+			std::string_view label = getLocalised("system_menus_options_physics_enabled", "Physics");
+			auto cb = std::make_unique<CheckboxWidget>(checkboxSize(), hFontMenu, label);
+			cb->setChecked(config.misc.physics);
+			cb->stateChanged = [this](bool checked) {
+				config.misc.physics = checked;
+				updateEnabled();
+			};
+			addCenter(std::move(cb));
+		}
+
+		addCenter(std::make_unique<Spacer>(hFontMenu->getLineHeight() / 2));
 
 		{
 			std::string_view label = getLocalised("system_menus_options_physics_ragdolls", "Ragdolls");
@@ -2027,6 +2044,7 @@ public:
 			cb->stateChanged = [](bool checked) noexcept {
 				config.misc.ragdolls = checked;
 			};
+			m_options.push_back(cb.get());
 			addCenter(std::move(cb));
 		}
 
@@ -2037,6 +2055,7 @@ public:
 			cb->stateChanged = [](bool checked) noexcept {
 				config.misc.joltItemPhysics = checked;
 			};
+			m_options.push_back(cb.get());
 			addCenter(std::move(cb));
 		}
 
@@ -2049,10 +2068,9 @@ public:
 			cb->setChecked(config.misc.limbSlicing);
 			cb->stateChanged = [this](bool checked) {
 				config.misc.limbSlicing = checked;
-				if(m_allNpcs) {
-					m_allNpcs->setEnabled(checked);
-				}
+				updateEnabled();
 			};
+			m_options.push_back(cb.get());
 			addCenter(std::move(cb));
 		}
 
@@ -2065,7 +2083,6 @@ public:
 			cb->stateChanged = [](bool checked) noexcept {
 				config.misc.limbSlicingAllNpcs = checked;
 			};
-			cb->setEnabled(config.misc.limbSlicing);
 			m_allNpcs = cb.get();
 			addCenter(std::move(cb));
 		}
@@ -2080,15 +2097,29 @@ public:
 			cb->stateChanged = [](bool checked) noexcept {
 				config.misc.brutalMode = checked;
 			};
+			m_options.push_back(cb.get());
 			addCenter(std::move(cb));
 		}
 
 		addBackButton(Page_Options);
 
+		updateEnabled();
+
 	}
 
 private:
 
+	//! The options are only available with the physics on, slicing all NPCs only with limb slicing
+	void updateEnabled() {
+		for(Widget * option : m_options) {
+			option->setEnabled(config.misc.physics);
+		}
+		if(m_allNpcs) {
+			m_allNpcs->setEnabled(config.misc.physics && config.misc.limbSlicing);
+		}
+	}
+
+	std::vector<Widget *> m_options; //!< All but the physics itself and slicing all NPCs
 	Widget * m_allNpcs = nullptr;
 
 };

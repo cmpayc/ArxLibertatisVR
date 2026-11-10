@@ -100,7 +100,7 @@ bool g_playerPunching = false;
 
 static bool isSlicing(const Entity * source) {
 	
-	if(!source || !config.misc.limbSlicing) {
+	if(!source || !config.misc.physics || !config.misc.limbSlicing) {
 		return false;
 	}
 	
@@ -422,7 +422,8 @@ void brutalBlood(Entity & npc, VertexSelectionId selection, Entity * part, const
 
 void ARX_NPC_UpdateBrutalEffects() {
 
-	if(g_brutalSlowdown > 0.f && (g_platformTime.frameStart() >= g_brutalSlowMotionEnd || !config.misc.brutalMode)) {
+	if(g_brutalSlowdown > 0.f && (g_platformTime.frameStart() >= g_brutalSlowMotionEnd || !config.misc.physics
+	                              || !config.misc.brutalMode)) {
 		g_gameTime.setSpeed(std::min(g_gameTime.speed() + g_brutalSlowdown, 1.f));
 		g_brutalSlowdown = 0.f;
 	}
@@ -654,7 +655,7 @@ void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity 
 		physics::cutRagdoll(*target);
 		ARX_SOUND_PlaySFX(g_snd.DISMEMBER, &target->pos, 1.0f);
 		Entity * part = ARX_NPC_SpawnMember(target, numsel, isSlicing(source), *pos);
-		if(config.misc.brutalMode) {
+		if(config.misc.physics && config.misc.brutalMode) {
 			brutalBlood(*target, numsel, part, *pos);
 			if(killingBlow && source == entities.player()) {
 				startBrutalSlowMotion();

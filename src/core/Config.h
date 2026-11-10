@@ -330,6 +330,9 @@ public:
 		
 		bool forceToggle; // should be in input?
 
+		//! Jolt physics at all (needs ARX_HAVE_JOLT): off, none of the options below is used, the game's own physics only
+		bool physics;
+
 		bool ragdolls; //!< Dead NPCs fall as physics ragdolls (needs ARX_HAVE_JOLT)
 		
 		bool joltItemPhysics; //!< Thrown and dropped items are Jolt rigid bodies, else the standard physics boxes

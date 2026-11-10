@@ -928,7 +928,7 @@ void ARX_PHYSICS_Apply() {
 			}
 
 			// Brutal mode: a smashed limb bursts into much more blood, where it is (the vertices are model space)
-			if(config.misc.brutalMode) {
+			if(config.misc.physics && config.misc.brutalMode) {
 				for(int nn = 0; nn < 10; nn++) {
 					Vec3f p = io->pos + Random::getIterator(io->obj->vertexlist)->v;
 					Vec3f up = glm::normalize(arx::randomVec(-1.f, 1.f) + Vec3f(0.f, -1.f, 0.f)); // Y points down
