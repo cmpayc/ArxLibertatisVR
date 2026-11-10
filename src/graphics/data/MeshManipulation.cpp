@@ -51,6 +51,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include <cstdlib>
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -546,6 +547,66 @@ static std::unique_ptr<EERIE_3DOBJ> CreateIntermediaryMesh(const EERIE_3DOBJ * o
 	return work;
 }
 
+/*!
+ * Keep the eye point (view_attach, where the first person camera is) of a tweaked mesh where the base mesh has it, on
+ * the bone of the vertices around it. The armor meshes do not keep it: a helmet replaces the head with the eye point,
+ * the plate armor has its own in its chest part, 25 cm too low (the camera was at the chest without VR, user).
+ */
+static void keepViewPoint(const EERIE_3DOBJ & base, EERIE_3DOBJ & result) {
+
+	VertexId baseView = getNamedVertex(&base, "view_attach");
+	if(!baseView) {
+		return;
+	}
+	const EERIE_VERTEX & eye = base.vertexlist[baseView];
+	if(VertexId view = getNamedVertex(&result, "view_attach"); view && result.vertexlist[view].v == eye.v) {
+		return;
+	}
+
+	// The vertex of the result nearest to the eye that moves with a bone (the head)
+	std::vector<bool> grouped(result.vertexlist.size(), false);
+	for(const VertexGroup & group : result.grouplist) {
+		for(VertexId vertex : group.indexes) {
+			grouped[size_t(vertex)] = true;
+		}
+	}
+	VertexId nearest;
+	float distance = std::numeric_limits<float>::max();
+	for(VertexId vertex : result.vertexlist.handles()) {
+		float d = arx::distance2(result.vertexlist[vertex].v, eye.v);
+		if(grouped[size_t(vertex)] && d < distance) {
+			nearest = vertex;
+			distance = d;
+		}
+	}
+	if(!nearest) {
+		return;
+	}
+
+	// A vertex of its own at the eye, in the same groups
+	result.vertexlist.push_back(eye);
+	VertexId added = result.vertexlist.last();
+	result.vertexWorldPositions.resize(result.vertexlist.size());
+	result.vertexClipPositions.resize(result.vertexlist.size());
+	result.vertexColors.resize(result.vertexlist.size());
+	for(VertexGroup & group : result.grouplist) {
+		if(std::find(group.indexes.begin(), group.indexes.end(), nearest) != group.indexes.end()) {
+			group.indexes.push_back(added);
+		}
+	}
+
+	for(EERIE_ACTIONLIST & action : result.actionlist) {
+		if(action.name == "view_attach") {
+			action.idx = added;
+			return;
+		}
+	}
+	EERIE_ACTIONLIST & action = result.actionlist.emplace_back();
+	action.name = "view_attach";
+	action.idx = added;
+
+}
+
 void EERIE_MESH_TWEAK_Do(Entity * io, TweakType tw, const res::path & path) {
 	
 	if(!io || !io->obj) {
@@ -601,6 +662,8 @@ void EERIE_MESH_TWEAK_Do(Entity * io, TweakType tw, const res::path & path) {
 				return;
 			}
 		}
+		
+		keepViewPoint(io->tweaky ? *io->tweaky : *io->obj, *result);
 		
 		EERIE_Object_Precompute_Fast_Access(result.get());
 		
