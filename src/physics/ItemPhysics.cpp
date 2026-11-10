@@ -844,9 +844,13 @@ public:
 	return JPH::RMat44::sRotationTranslation(toJolt(rotation).Normalized(), toJolt(position));
 }
 
-//! \return true if a shape placed there goes into what stops held items (more than a touch)
+/*!
+ * \return true if a shape placed there goes into what stops held items (more than a touch)
+ * \param npc      If given: set to the living NPC it goes into, if any
+ * \param contact  Where it goes into that NPC
+ */
 bool isPenetrating(const JPH::Shape & shape, const Vec3f & position, const glm::quat & rotation,
-                   const HeldItemFilter & filter) {
+                   const HeldItemFilter & filter, EntityHandle * npc = nullptr, Vec3f * contact = nullptr) {
 	const float Tolerance = 0.005f; // m
 	JPH::RMat44 transform = getJoltTransform(position, rotation)
 	                        * JPH::Mat44::sTranslation(shape.GetCenterOfMass());
@@ -854,13 +858,24 @@ bool isPenetrating(const JPH::Shape & shape, const Vec3f & position, const glm::
 	JPH::AllHitCollisionCollector<JPH::CollideShapeCollector> collector;
 	system().GetNarrowPhaseQuery().CollideShape(&shape, JPH::Vec3::sReplicate(1.f), transform, settings,
 	                                            JPH::RVec3::sZero(), collector, { }, { }, filter);
+	bool penetrating = false;
 	for(const JPH::CollideShapeResult & hit : collector.mHits) {
-		BodyKind kind = bodyKind(system().GetBodyInterface().GetUserData(hit.mBodyID2));
+		JPH::uint64 userData = system().GetBodyInterface().GetUserData(hit.mBodyID2);
+		BodyKind kind = bodyKind(userData);
 		if(kind != BodyKind::RestingItem && hit.mPenetrationDepth > Tolerance) {
-			return true;
+			penetrating = true;
+			if(!npc) {
+				break;
+			}
+			if(kind == BodyKind::Npc && !*npc) {
+				*npc = bodyEntity(userData);
+				if(contact) {
+					*contact = fromJolt(JPH::Vec3(hit.mContactPointOn2));
+				}
+			}
 		}
 	}
-	return false;
+	return penetrating;
 }
 
 /*!
@@ -1254,15 +1269,28 @@ bool constrainHeldItem(Entity & item, Vec3f & position, glm::quat & rotation, fl
 	// Far from the hand (it went through a wall, or the player teleported): it follows the hand again
 	if(closerThan(start, position, HeldReleaseDistance)) {
 
-		// A rotation that turns it into something is not done
-		if(isPenetrating(shape, start, rotation, filter) && !isPenetrating(shape, start, startRotation, filter)) {
+		g_sweepNpcHit = HeldItemNpcHit();
+		g_sweepNpcHitFraction = 1.f;
+
+		/*
+		 * A rotation that turns it into something is not done. Turning it into an NPC hits him: swung with both hands
+		 * an object mostly turns around the hands, its far end hit NPCs without a hit (9 of 10 missed with a stool,
+		 * user).
+		 */
+		EntityHandle rotationNpc;
+		Vec3f rotationContact(0.f);
+		if(isPenetrating(shape, start, rotation, filter, &rotationNpc, &rotationContact)
+		   && !isPenetrating(shape, start, startRotation, filter)) {
 			rotation = startRotation;
 			stopped = true;
+			if(rotationNpc) {
+				g_sweepNpcHit.npc = rotationNpc;
+				g_sweepNpcHit.position = rotationContact;
+				g_sweepNpcHitFraction = 0.f;
+			}
 		}
 
 		// Moved until it touches something, then along it
-		g_sweepNpcHit = HeldItemNpcHit();
-		g_sweepNpcHitFraction = 1.f;
 		Vec3f current = start;
 		Vec3f motion = position - start;
 		for(int i = 0; i < 3 && glm::length(motion) > 0.01f; i++) {

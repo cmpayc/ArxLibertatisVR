@@ -471,7 +471,10 @@ void updateHeldItemSwing(Entity & io, VRHand hand, Entity & item, float dt) {
 	const float MaxHeldItemRatio = 0.2f;
 	const GameDuration HeldItemHitInterval = 500ms;
 	static GameInstant lastHit[VRHandCount];
-	if(g_gameTime.now() - lastHit[hand] < HeldItemHitInterval) {
+	// After the last hit, not before it: loading a save turns the game time back (no hit at all for as long as the
+	// last game went on, user)
+	GameDuration sinceHit = g_gameTime.now() - lastHit[hand];
+	if(sinceHit >= 0 && sinceHit < HeldItemHitInterval) {
 		swing.hit = true;
 		return;
 	}
