@@ -2095,12 +2095,14 @@ add_style_check_target(style "${STYLE_CHECKED_SOURCES}" ARX)
 # Install Arx Libertatis data files
 # TODO these should be zipped up once we support that
 install(DIRECTORY data/core/ DESTINATION "${INSTALL_DATADIR}")
-# Also tell arx where to find the not yet installed data
-# This is required to run arx from the build directory without installing
-set(arx_core_dir "${PROJECT_SOURCE_DIR}/data/core")
-get_filename_component(arx_core_dir "${arx_core_dir}" ABSOLUTE)
-file(TO_NATIVE_PATH "${arx_core_dir}" arx_core_dir)
-file(GENERATE OUTPUT "$<TARGET_FILE_DIR:arx>/data.dirs" CONTENT "${arx_core_dir}\n")
+# Also give arx the not yet installed data: copied next to it (its "data" folder), so that the build folder can be
+# copied to another computer and run there (it only pointed to this source folder, the localisation was missing there)
+# (on every build: also when only the data files changed)
+add_custom_target(arx_core_data
+	COMMAND "${CMAKE_COMMAND}" -E copy_directory "${PROJECT_SOURCE_DIR}/data/core" "$<TARGET_FILE_DIR:arx>/data"
+	COMMENT "Copying the Arx Libertatis data files next to arx"
+	VERBATIM)
+add_dependencies(arx arx_core_data)
 
 # Install the data install script
 if(INSTALL_SCRIPTS AND NOT WIN32)
