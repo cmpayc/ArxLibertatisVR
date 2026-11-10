@@ -462,6 +462,53 @@ void ARX_NPC_UpdateBrutalEffects() {
 
 
 
+float g_strikePitch = -1.f;
+
+/*!
+ * Can the strike sever this part (cut_head, cut_torso, ...): a VR sword only severs what it cuts across, the head, the
+ * torso and the legs with a horizontal cut, the arms with a vertical one (see g_strikePitch). Other hits can sever all.
+ */
+static bool canSever(std::string_view part) {
+
+	const float Margin = 35.f;      // degrees: the head, the torso and the legs (swings felt flat measured 31)
+	const float ArmMinPitch = 45.f; // degrees: more vertical than horizontal (64 degree cuts did not count with 65)
+	
+	if(g_strikePitch < 0.f) {
+		return true;
+	}
+	
+	if(part == "cut_larm" || part == "cut_rarm") {
+		return g_strikePitch >= ArmMinPitch;
+	}
+	
+	return g_strikePitch <= Margin;
+}
+
+//! The bone of the upper arm or the thigh above the part that comes off (cut_rarm, cut_lleg, ...), if any
+static VertexGroupId getUpperLimb(const EERIE_3DOBJ & object, std::string_view part) {
+
+	std::string_view bone;
+	if(part == "cut_rarm") {
+		bone = "right_arm";
+	} else if(part == "cut_larm") {
+		bone = "left_arm";
+	} else if(part == "cut_rleg") {
+		bone = "right_hip";
+	} else if(part == "cut_lleg") {
+		bone = "left_hip";
+	} else {
+		return { };
+	}
+	
+	for(VertexGroupId group : object.grouplist.handles()) {
+		if(object.grouplist[group].name == bone) {
+			return group;
+		}
+	}
+	
+	return { };
+}
+
 static DismembermentFlags GetCutFlag(std::string_view str) {
 	
 	if(str == "cut_head") {
@@ -474,7 +521,7 @@ static DismembermentFlags GetCutFlag(std::string_view str) {
 		return FLAG_CUT_LARM;
 	}
 	if(str == "cut_rarm") {
-		return FLAG_CUT_HEAD;
+		return FLAG_CUT_RARM; // The original returned FLAG_CUT_HEAD: the right arm could never be cut
 	}
 	if(str == "cut_lleg") {
 		return FLAG_CUT_LLEG;
@@ -604,6 +651,12 @@ void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity 
 	
 	MaterialId gore = getGoreMaterial(*target->obj);
 	
+	struct CutCandidate {
+		VertexSelectionId selection;
+		float distance;
+	};
+	std::vector<CutCandidate> candidates;
+	
 	VertexSelectionId numsel;
 	for(VertexSelectionId selection : target->obj->selections.handles()) {
 		
@@ -628,22 +681,57 @@ void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity 
 		}
 		
 		if(out < 3) {
-			VertexId vertex = target->obj->selections[selection].selected[0];
-			float dist = arx::distance2(*pos, target->obj->vertexWorldPositions[vertex].v);
-			if(dist < mindistSqr) {
-				mindistSqr = dist;
-				numsel = selection;
+			// The distance to the nearest vertex of the part (the original used its first vertex, which can be anywhere)
+			float dist = std::numeric_limits<float>::max();
+			for(VertexId vertex : target->obj->selections[selection].selected) {
+				dist = std::min(dist, arx::distance2(*pos, target->obj->vertexWorldPositions[vertex].v));
 			}
+			// The arms come off at the elbow and the legs at the knee, but a hit on the upper arm or the thigh is a hit
+			// on that limb too (those belong to the torso part, which only a horizontal cut severs)
+			if(VertexGroupId upper = getUpperLimb(*target->obj, target->obj->selections[selection].name)) {
+				for(VertexId vertex : target->obj->grouplist[upper].indexes) {
+					dist = std::min(dist, arx::distance2(*pos, target->obj->vertexWorldPositions[vertex].v));
+				}
+			}
+			candidates.push_back({ selection, std::sqrt(dist) });
 		}
 		
 	}
 	
-	if(!numsel) {
+	if(candidates.empty()) {
 		return; // Nothing to cut...
 	}
 	
+	/*
+	 * The torso shares its vertices with the head and the arms: of the parts this close to the hit, the smaller one is
+	 * the one hit. A VR sword severs only what it cuts across (g_strikePitch): of those parts, one it can sever.
+	 */
+	const float SameDistance = 5.f;
+	float nearest = std::numeric_limits<float>::max();
+	for(const CutCandidate & candidate : candidates) {
+		nearest = std::min(nearest, candidate.distance);
+	}
+	for(const CutCandidate & candidate : candidates) {
+		if(candidate.distance >= nearest + SameDistance) {
+			continue;
+		}
+		if(!canSever(target->obj->selections[candidate.selection].name)) {
+			continue;
+		}
+		if(!numsel || target->obj->selections[candidate.selection].selected.size()
+		              < target->obj->selections[numsel].selected.size()) {
+			numsel = candidate.selection;
+			mindistSqr = square(candidate.distance);
+		}
+	}
+	
+	if(!numsel) {
+		return; // Not cut across the part hit
+	}
+	
 	bool hid = false;
-	if(mindistSqr < square(60)) { // can only cut a close part...
+	const float MaxCutDistance = 30.f; // Only the part hit (the original allowed 60 from its first vertex)
+	if(mindistSqr < square(MaxCutDistance)) { // can only cut a close part...
 		DismembermentFlags fl = GetCutFlag(target->obj->selections[numsel].name);
 		if(fl && !(target->_npcdata->cuts & fl)) {
 			target->_npcdata->cuts |= fl;

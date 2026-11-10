@@ -40,6 +40,14 @@ struct TransformInfo;
 //! \return true if VR handles the combat (the game's strike and bow animations are skipped)
 [[nodiscard]] bool isVRMeleeActive();
 
+/*!
+ * The blade of the weapon held in VR, from the grip to its farthest point, in the world: where it was the last frame
+ * (index 0) and this frame (index 1), the same if it was not held the last frame
+ *
+ * \return false without a weapon held in VR
+ */
+[[nodiscard]] bool getVRBladeSweep(Vec3f (&base)[2], Vec3f (&tip)[2]);
+
 //! \return true while the bow is drawn: both triggers are used for archery (not for magic or use)
 [[nodiscard]] bool isVRArcheryActive();
 

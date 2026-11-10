@@ -48,6 +48,13 @@ void ARX_NPC_TryToCutSomething(Entity * target, const Vec3f * pos, const Entity 
 extern bool g_playerPunching;
 
 /*!
+ * VR: while the hit of a sword is dealt, the angle of its cut to the horizontal in degrees (the movement of the blade
+ * across itself where it touched the body), else negative. Only a cut across a part severs it: the head, the torso and
+ * the legs need a horizontal cut (up to 35 degrees), the arms a vertical one (from 45 degrees).
+ */
+extern float g_strikePitch;
+
+/*!
  * Brutal mode ([misc] brutal_mode): the slow motion after a limb was cut off in a kill and the blood pouring from the
  * wounds, once per frame
  */

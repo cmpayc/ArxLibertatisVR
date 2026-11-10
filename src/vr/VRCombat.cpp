@@ -117,6 +117,18 @@ struct StrikeSample {
 };
 std::deque<StrikeSample> g_strikeSamples;
 
+/*!
+ * The blade of the held weapon in the world, this frame and the last, so that the hits of a swing are where the blade
+ * really crossed the body, also between two frames (see getVRBladeSweep)
+ */
+struct BladeSweep {
+	bool current = false;  // Updated this frame
+	bool previous = false; // Updated the last frame too
+	Vec3f base[2];         // The grip: last frame, this frame
+	Vec3f tip[2];          // The point of the weapon farthest from the grip
+};
+BladeSweep g_bladeSweep;
+
 void addStrikeSample(float duration, float distance, float speed) {
 	g_strikeSamples.push_back({ duration, distance, speed });
 	float total = 0.f;
@@ -292,6 +304,7 @@ void resetSwings() {
 		swing = Swing();
 	}
 	g_strikeSamples.clear();
+	g_bladeSweep = BladeSweep();
 }
 
 std::string_view strikeName(WeaponType type) {
@@ -339,6 +352,34 @@ void landStrike(Entity & io, VRHand hand) {
 	g_vr->getInput().vibrate(hand, 0.5f + 0.5f * strength, 0.08f + 0.1f * strength);
 }
 
+void updateBladeSweep(const Entity & weapon) {
+	
+	const EERIE_3DOBJ & obj = *weapon.obj;
+	VertexId attach = obj.fastaccess.primary_attach;
+	if(!attach || size_t(attach) >= obj.vertexlist.size()
+	   || obj.vertexWorldPositions.size() != obj.vertexlist.size()) {
+		g_bladeSweep = BladeSweep();
+		return;
+	}
+	
+	VertexId tip = attach;
+	float reach = 0.f;
+	for(VertexId vertex : obj.vertexlist.handles()) {
+		float distance = arx::distance2(obj.vertexlist[vertex].v, obj.vertexlist[attach].v);
+		if(distance > reach) {
+			reach = distance;
+			tip = vertex;
+		}
+	}
+	
+	g_bladeSweep.previous = g_bladeSweep.current;
+	g_bladeSweep.base[0] = g_bladeSweep.base[1];
+	g_bladeSweep.tip[0] = g_bladeSweep.tip[1];
+	g_bladeSweep.base[1] = obj.vertexWorldPositions[attach].v;
+	g_bladeSweep.tip[1] = obj.vertexWorldPositions[tip].v;
+	g_bladeSweep.current = true;
+}
+
 void updateWeaponSwing(Entity & io, Entity & weapon, WeaponType type, float dt) {
 
 	const VRHand hand = getVRWeaponHand(); // The hand holding the weapon
@@ -347,8 +388,11 @@ void updateWeaponSwing(Entity & io, Entity & weapon, WeaponType type, float dt) 
 	if(!state.grip.valid) {
 		swing = Swing();
 		g_strikeSamples.clear();
+		g_bladeSweep = BladeSweep();
 		return;
 	}
+	
+	updateBladeSweep(weapon);
 
 	// Near the tip of the blade, which points through the fist (OpenXR grip: -z)
 	float reach = getReach(*weapon.obj) * weapon.scale * 0.8f / (100.f * config.vr.worldScale);
@@ -1069,6 +1113,19 @@ bool getVRTorchLight(Vec3f & position) {
 
 bool isVRMeleeActive() {
 	return isVRMotionControlled() && g_vr;
+}
+
+bool getVRBladeSweep(Vec3f (&base)[2], Vec3f (&tip)[2]) {
+	
+	if(!isVRMeleeActive() || !g_bladeSweep.current) {
+		return false;
+	}
+	
+	base[1] = g_bladeSweep.base[1];
+	tip[1] = g_bladeSweep.tip[1];
+	base[0] = g_bladeSweep.previous ? g_bladeSweep.base[0] : base[1];
+	tip[0] = g_bladeSweep.previous ? g_bladeSweep.tip[0] : tip[1];
+	return true;
 }
 
 bool blockVRShieldHit(const Entity & attacker, float & damage) {

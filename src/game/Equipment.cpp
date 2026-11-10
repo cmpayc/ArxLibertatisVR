@@ -47,6 +47,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <limits>
 #include <vector>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -63,6 +64,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 #include "game/NPC.h"
 #include "game/Player.h"
 #include "game/Spells.h"
+#include "game/npc/Dismemberment.h"
 
 #include "gui/Dragging.h"
 #include "gui/Interface.h"
@@ -632,6 +634,250 @@ static float ARX_EQUIPMENT_GetSpecialValue(Entity * io, long val) {
 	return -1;
 }
 
+namespace {
+
+/*!
+ * Closest points of the segments p1-q1 and p2-q2 (Ericson, Real-Time Collision Detection 5.1.9)
+ *
+ * \param s  The fraction of p1-q1 at its closest point
+ * \param c2 The closest point of p2-q2
+ * \return The squared distance
+ */
+float closestSegmentSegment(const Vec3f & p1, const Vec3f & q1, const Vec3f & p2, const Vec3f & q2, float & s,
+                            Vec3f & c2) {
+
+	const float Epsilon = 1e-6f;
+	Vec3f d1 = q1 - p1;
+	Vec3f d2 = q2 - p2;
+	Vec3f r = p1 - p2;
+	float a = glm::dot(d1, d1);
+	float e = glm::dot(d2, d2);
+	float f = glm::dot(d2, r);
+	float t = 0.f;
+	s = 0.f;
+	if(a <= Epsilon && e <= Epsilon) {
+		c2 = p2;
+		return arx::distance2(p1, p2);
+	}
+	if(a <= Epsilon) {
+		t = glm::clamp(f / e, 0.f, 1.f);
+	} else {
+		float c = glm::dot(d1, r);
+		if(e <= Epsilon) {
+			s = glm::clamp(-c / a, 0.f, 1.f);
+		} else {
+			float bb = glm::dot(d1, d2);
+			float denominator = a * e - bb * bb;
+			s = (denominator != 0.f) ? glm::clamp((bb * f - c * e) / denominator, 0.f, 1.f) : 0.f;
+			t = (bb * s + f) / e;
+			if(t < 0.f) {
+				t = 0.f;
+				s = glm::clamp(-c / a, 0.f, 1.f);
+			} else if(t > 1.f) {
+				t = 1.f;
+				s = glm::clamp((bb - c) / a, 0.f, 1.f);
+			}
+		}
+	}
+	c2 = p2 + d2 * t;
+	return arx::distance2(p1 + d1 * s, c2);
+}
+
+//! The point of the triangle abc closest to p (Ericson, Real-Time Collision Detection 5.1.5)
+Vec3f closestPointTriangle(const Vec3f & p, const Vec3f & a, const Vec3f & b, const Vec3f & c) {
+
+	Vec3f ab = b - a;
+	Vec3f ac = c - a;
+	Vec3f ap = p - a;
+	float d1 = glm::dot(ab, ap);
+	float d2 = glm::dot(ac, ap);
+	if(d1 <= 0.f && d2 <= 0.f) {
+		return a;
+	}
+	
+	Vec3f bp = p - b;
+	float d3 = glm::dot(ab, bp);
+	float d4 = glm::dot(ac, bp);
+	if(d3 >= 0.f && d4 <= d3) {
+		return b;
+	}
+	
+	float vc = d1 * d4 - d3 * d2;
+	if(vc <= 0.f && d1 >= 0.f && d3 <= 0.f) {
+		return a + ab * (d1 / (d1 - d3));
+	}
+	
+	Vec3f cp = p - c;
+	float d5 = glm::dot(ab, cp);
+	float d6 = glm::dot(ac, cp);
+	if(d6 >= 0.f && d5 <= d6) {
+		return c;
+	}
+	
+	float vb = d5 * d2 - d1 * d6;
+	if(vb <= 0.f && d2 >= 0.f && d6 <= 0.f) {
+		return a + ac * (d2 / (d2 - d6));
+	}
+	
+	float va = d3 * d6 - d5 * d4;
+	if(va <= 0.f && (d4 - d3) >= 0.f && (d5 - d6) >= 0.f) {
+		return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+	}
+	
+	float denominator = 1.f / (va + vb + vc);
+	return a + ab * (vb * denominator) + ac * (vc * denominator);
+}
+
+/*!
+ * Squared distance between the segment pq and the triangle abc
+ *
+ * \param s     The fraction of pq at the closest point
+ * \param point The closest point of the triangle
+ */
+float segmentTriangleDistance(const Vec3f & p, const Vec3f & q, const Vec3f & a, const Vec3f & b, const Vec3f & c,
+                              float & s, Vec3f & point) {
+
+	// The segment crosses the triangle (Moeller-Trumbore)
+	Vec3f direction = q - p;
+	Vec3f ab = b - a;
+	Vec3f ac = c - a;
+	Vec3f h = glm::cross(direction, ac);
+	float det = glm::dot(ab, h);
+	if(std::abs(det) > 1e-8f) {
+		float inverse = 1.f / det;
+		Vec3f ap = p - a;
+		float u = glm::dot(ap, h) * inverse;
+		Vec3f qv = glm::cross(ap, ab);
+		float v = glm::dot(direction, qv) * inverse;
+		float t = glm::dot(ac, qv) * inverse;
+		if(u >= 0.f && v >= 0.f && u + v <= 1.f && t >= 0.f && t <= 1.f) {
+			s = t;
+			point = p + direction * t;
+			return 0.f;
+		}
+	}
+	
+	float best = std::numeric_limits<float>::max();
+	for(int end = 0; end < 2; end++) {
+		const Vec3f & from = end ? q : p;
+		Vec3f closest = closestPointTriangle(from, a, b, c);
+		float distance = arx::distance2(from, closest);
+		if(distance < best) {
+			best = distance;
+			s = float(end);
+			point = closest;
+		}
+	}
+	const Vec3f * corners[] = { &a, &b, &c, &a };
+	for(int edge = 0; edge < 3; edge++) {
+		float along = 0.f;
+		Vec3f closest;
+		float distance = closestSegmentSegment(p, q, *corners[edge], *corners[edge + 1], along, closest);
+		if(distance < best) {
+			best = distance;
+			s = along;
+			point = closest;
+		}
+	}
+	
+	return best;
+}
+
+struct BladeContact {
+	VertexId vertex;    // The vertex of the body nearest to the contact
+	Vec3f point;        // Where the blade touched the body
+	float pitch = 45.f; // Angle of the cut to the horizontal in degrees (45 for stabs and a blade that did not move)
+	float speed = 0.f;  // How far the blade moved across itself at the contact this frame
+};
+
+/*!
+ * Where the blade crossed the body of the target first, between the last frame and this one (a fast swing moves the
+ * blade further than the limbs are thick between two frames)
+ */
+bool findBladeContact(const Entity & target, const Vec3f (&base)[2], const Vec3f (&tip)[2], BladeContact & contact) {
+
+	const float ContactDistance = 4.f; // The thickness of the blade and of the clothes
+	const float StepDistance = 2.f;    // The blade is checked at least every 2 cm of its movement
+	const auto & vertices = target.obj->vertexWorldPositions;
+	
+	// Only the triangles near the moving blade
+	Vec3f low = glm::min(glm::min(base[0], base[1]), glm::min(tip[0], tip[1])) - Vec3f(ContactDistance);
+	Vec3f high = glm::max(glm::max(base[0], base[1]), glm::max(tip[0], tip[1])) + Vec3f(ContactDistance);
+	std::vector<const EERIE_FACE *> faces;
+	for(const EERIE_FACE & face : target.obj->facelist) {
+		if(face.facetype & POLY_HIDE) {
+			continue;
+		}
+		const Vec3f & a = vertices[face.vid[0]].v;
+		const Vec3f & b = vertices[face.vid[1]].v;
+		const Vec3f & c = vertices[face.vid[2]].v;
+		Vec3f faceLow = glm::min(glm::min(a, b), c);
+		Vec3f faceHigh = glm::max(glm::max(a, b), c);
+		if(glm::all(glm::lessThanEqual(faceLow, high)) && glm::all(glm::greaterThanEqual(faceHigh, low))) {
+			faces.push_back(&face);
+		}
+	}
+	if(faces.empty()) {
+		return false;
+	}
+	
+	float movement = std::max(glm::distance(base[0], base[1]), glm::distance(tip[0], tip[1]));
+	int steps = glm::clamp(int(std::ceil(movement / StepDistance)), 1, 32);
+	for(int step = 0; step <= steps; step++) {
+		
+		float t = float(step) / float(steps);
+		Vec3f p = glm::mix(base[0], base[1], t);
+		Vec3f q = glm::mix(tip[0], tip[1], t);
+		
+		float best = square(ContactDistance);
+		const EERIE_FACE * hit = nullptr;
+		float along = 0.f;
+		Vec3f point(0.f);
+		for(const EERIE_FACE * face : faces) {
+			float s = 0.f;
+			Vec3f closest;
+			float distance = segmentTriangleDistance(p, q, vertices[face->vid[0]].v, vertices[face->vid[1]].v,
+			                                         vertices[face->vid[2]].v, s, closest);
+			if(distance <= best) {
+				best = distance;
+				hit = face;
+				along = s;
+				point = closest;
+			}
+		}
+		if(!hit) {
+			continue;
+		}
+		
+		contact.point = point;
+		contact.vertex = hit->vid[0];
+		for(VertexId vertex : hit->vid) {
+			if(arx::distance2(vertices[vertex].v, point) < arx::distance2(vertices[contact.vertex].v, point)) {
+				contact.vertex = vertex;
+			}
+		}
+		
+		// The direction of the cut: the movement of the blade at the contact, without its part along the blade (stabs)
+		Vec3f motion = glm::mix(base[1], tip[1], along) - glm::mix(base[0], tip[0], along);
+		Vec3f axis = q - p;
+		if(glm::length(axis) > 0.f) {
+			axis = glm::normalize(axis);
+			motion -= axis * glm::dot(motion, axis);
+		}
+		contact.speed = glm::length(motion);
+		contact.pitch = 45.f;
+		if(contact.speed > 0.5f) {
+			contact.pitch = glm::degrees(std::asin(glm::clamp(std::abs(motion.y) / contact.speed, 0.f, 1.f)));
+		}
+		
+		return true;
+	}
+	
+	return false;
+}
+
+} // anonymous namespace
+
 // flags & 1 = blood spawn only
 bool ARX_EQUIPMENT_Strike_Check(Entity * io_source, Entity * io_weapon, float ratioaim, long flags, EntityHandle targ) {
 	
@@ -697,6 +943,28 @@ bool ARX_EQUIPMENT_Strike_Check(Entity * io_source, Entity * io_weapon, float ra
 						continue;
 					}
 					
+					/*
+					 * VR: the game's hit spheres catch anything within about half a meter, and the point hit is the one
+					 * nearest to the sphere: a swing at the leg cut the hand hanging beside it, a sword passing by the
+					 * head cut it off. The hand moves the weapon itself, so it hits only where the blade really crossed
+					 * the body (later in the swing, or not at all if it passes by), and only a cut across a limb severs
+					 * it (see g_strikePitch).
+					 */
+					float strikePitch = -1.f;
+					if(io_source == entities.player()) {
+						Vec3f base[2];
+						Vec3f tip[2];
+						if(getVRBladeSweep(base, tip)) {
+							BladeContact contact;
+							if(!findBladeContact(*target, base, tip, contact)) {
+								continue; // Not hit yet: it can be hit later in the swing
+							}
+							hitpoint = contact.vertex;
+							curdist = glm::distance(contact.point, target->obj->vertexWorldPositions[hitpoint].v);
+							strikePitch = contact.pitch;
+						}
+					}
+					
 					Color color = (target->ioflags & IO_NPC) ? target->_npcdata->blood_color : Color::white;
 					Vec3f pos = target->obj->vertexWorldPositions[hitpoint].v;
 					
@@ -704,7 +972,9 @@ bool ARX_EQUIPMENT_Strike_Check(Entity * io_source, Entity * io_weapon, float ra
 					bool shieldHit = false;
 					if(!(flags & 1)) {
 						
+						g_strikePitch = strikePitch;
 						dmgs = ARX_EQUIPMENT_ComputeDamages(io_source, target, ratioaim, &pos);
+						g_strikePitch = -1.f;
 						// VR: a hit taken by the shield sparks instead of bleeding
 						shieldHit = g_hitBlockedByShield;
 						
