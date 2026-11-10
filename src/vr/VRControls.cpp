@@ -164,31 +164,86 @@ float getSheathDistance(VRHand hand) {
 }
 
 /*!
- * Sheathing needs the hand over the shoulder, not only near it: a hand held up in front (backing into a wall, logged
- * 25-30 cm from the sheath) put the weapon away. Not much lower than the sheath and not in front of the chest.
+ * Sheathing needs the hand at the neck, on its side, with the blade pointing back over the shoulder: near the sheath
+ * (over the shoulder) was also where backswings went, which put the weapon away during fights (logged: 27-30 cm from
+ * the sheath, user). The strikes almost never go behind the back: there the zone is larger.
+ *
+ * Swings also end there (side 18-25 cm, from 17 cm behind to 8 cm in front, recorded with the user marking them): what
+ * differs is where the hand comes from. Swings come from far, 32-47 cm from the zone 0.45 s before; putting the weapon
+ * away stayed within 21 cm. Called once per frame while the weapon is drawn.
+ *
+ * \param zoneDistance If given: how far the hand is from the middle of the zone (cm), large if it cannot sheathe
  */
-bool isAtSheathToSheathe(VRHand hand) {
-	/*
-	 * The hand is at the same place when sheathing and when holding the weapon up near the shoulder (logged: above the
-	 * sheath and 17-25 cm in front of it, the sheath being on the back): what differs is the weapon. Put over the
-	 * shoulder, its blade points backwards; held up on guard, up or forwards.
-	 */
-	const float MaxBelow = 2.f; // cm (y points down): sheathing was always above the sheath
-	const float MaxBladeForward = 0.f; // Cosine with the body's forward direction: pointing backwards
-	const float MaxBladeUp = 0.7f; // Cosine with up: not mostly upwards
-	Vec3f offset;
-	if(!getSheathOffset(hand, offset) || glm::length(offset) >= SheathRadius) {
+bool isAtSheathToSheathe(VRHand hand, float * zoneDistance = nullptr) {
+
+	// cm at the model's size, relative to the neck: to the side of the hand, forwards, up (user)
+	const float SideOffset = 12.5f;
+	const float ForwardOffset = 5.f;
+	const float Radius = 10.f;
+	const float BehindRadius = 8.f;     // added once the hand is this far...
+	const float BehindDistance = 10.f;  // ...behind the neck
+	const float BehindWeight = 0.4f;    // Going backwards counts less
+	const float MaxBladeForward = 0.f;  // Cosine with the body's forward direction: pointing backwards
+	const float MaxBladeUp = 0.7f;      // Cosine with up: not mostly upwards
+	const float NearDistance = 30.f;    // cm from the middle of the zone...
+	const float NearTime = 0.45f;       // ...for this long (s) before it sheathes
+	static float nearTime = 0.f;
+
+	if(zoneDistance) {
+		*zoneDistance = 1e6f;
+	}
+	const float dt = g_vr->getFrameDuration();
+
+	// Must also be able to reach the sheath (a weapon, controls not blocked, nothing held), and not held with both hands
+	// on the handle (swung over the shoulder, user)
+	Vec3f sheath;
+	float handle;
+	VRHand second = (hand == VRHandLeft) ? VRHandRight : VRHandLeft;
+	if(!getSheathOffset(hand, sheath) || getVRWeaponHandleOffset(second, handle)) {
+		nearTime = 0.f;
 		return false;
 	}
-	// The weapon points through the fist along the controller (see alignHeldItem)
+
+	// The real hand (the wrist joint of the controller, see getSheathOffset) and the neck (see BodyTracking::neck)
 	const VRPose & grip = g_vr->getInput().getHand(hand).grip;
+	const XrView & view0 = g_vr->getView(0);
+	const XrView & view1 = g_vr->getView(1);
+	glm::quat head(view0.pose.orientation.w, view0.pose.orientation.x, view0.pose.orientation.y,
+	               view0.pose.orientation.z);
+	Vec3f eyes((view0.pose.position.x + view1.pose.position.x) * 0.5f,
+	           (view0.pose.position.y + view1.pose.position.y) * 0.5f,
+	           (view0.pose.position.z + view1.pose.position.z) * 0.5f);
+	Vec3f wrist, neck;
+	if(!trackingPointToWorld(grip.position + grip.orientation * config.vr.handOffset, wrist)
+	   || !trackingPointToWorld(eyes + head * Vec3f(0.f, -0.10f, 0.08f), neck)) {
+		return false;
+	}
+	Vec3f offset = (wrist - neck) / getVRBodyScale();
+	Vec3f forwardAxis = angleToVectorXZ(player.angle.getYaw());
+	Vec3f rightAxis = angleToVectorXZ(player.angle.getYaw() - 90.f);
+	float side = glm::dot(offset, rightAxis) * ((hand == VRHandRight) ? 1.f : -1.f);
+	float forward = glm::dot(offset, forwardAxis);
+	float up = -offset.y; // y points down
+
+	float behind = forward - ForwardOffset;
+	if(behind < 0.f) {
+		behind *= BehindWeight;
+	}
+	float radius = Radius + BehindRadius * glm::clamp(-forward / BehindDistance, 0.f, 1.f);
+	float distance = glm::length(Vec3f(side - SideOffset, behind, up));
+	if(zoneDistance) {
+		*zoneDistance = distance;
+	}
+	nearTime = (distance < NearDistance) ? nearTime + dt : 0.f;
+
+	// The weapon points through the fist along the controller (see alignHeldItem)
 	Vec3f origin, blade;
 	if(!trackingRayToWorld(grip.position, grip.orientation, origin, blade)) {
 		return false;
 	}
-	float bladeForward = glm::dot(blade, angleToVectorXZ(player.angle.getYaw()));
+	float bladeForward = glm::dot(blade, forwardAxis);
 	float bladeUp = -blade.y;
-	return offset.y <= MaxBelow && bladeForward <= MaxBladeForward && bladeUp <= MaxBladeUp;
+	return distance < radius && nearTime >= NearTime && bladeForward <= MaxBladeForward && bladeUp <= MaxBladeUp;
 }
 
 //! Yaw of an OpenXR orientation in degrees, positive turns left like the Arx convention
@@ -772,9 +827,16 @@ void updateVRControls() {
 				break;
 			}
 		}
-	} else if(float sheathDistance = getSheathDistance(g_weaponHand); sheathDistance > SheathRadius + 10.f) {
-		g_sheatheArmed = true;
-	} else if(g_sheatheArmed && isAtSheathToSheathe(g_weaponHand)) {
+	} else if(float zoneDistance; !isAtSheathToSheathe(g_weaponHand, &zoneDistance) || !g_sheatheArmed) {
+		/*
+		 * Armed once the hand really went away from the neck after drawing: armed 40 cm from the sheath, the hand
+		 * coming back after the draw (logged: 25 cm in front, up to 30 cm from the zone) put the weapon away again (user)
+		 */
+		const float ArmDistance = 40.f; // cm from the middle of the zone
+		if(zoneDistance > ArmDistance) {
+			g_sheatheArmed = true;
+		}
+	} else {
 		g_sheatheArmed = false;
 		if(g_combatSuspended || g_weaponKeptForMagic) {
 			// Out of the combat mode already: only put the weapon on the back, and stay out of it after the spell
