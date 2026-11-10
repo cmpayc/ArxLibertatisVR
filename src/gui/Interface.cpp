@@ -1234,7 +1234,12 @@ void ArxGame::managePlayerControls() {
 		}
 	}
 
-	if((player.Interface & INTER_COMBATMODE) && GInput->actionNowReleased(CONTROLS_CUST_FREELOOK)) {
+	/*
+	 * In VR with the controllers the weapon is drawn and put away at the sheath: the right click (the free look button)
+	 * is the off hand grip on a panel, which put the weapon on the back when the second hand took the weapon while the
+	 * pointer was on a panel (user)
+	 */
+	if((player.Interface & INTER_COMBATMODE) && GInput->actionNowReleased(CONTROLS_CUST_FREELOOK) && !isVRModeActive()) {
 		ARX_INTERFACE_setCombatMode(COMBAT_MODE_OFF);
 	}
 	
