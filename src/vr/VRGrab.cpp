@@ -704,6 +704,15 @@ void consumeEntity(VRHand handId, Entity & entity, bool dragged) {
 	hand.mouthUsed = true;
 	hand.mouthTime = 0.f;
 	bool gone = entity.show != SHOW_FLAG_IN_SCENE || ARX_INTERACTIVE_IsDestroyIOdelayed(&entity);
+	if(entity.show != SHOW_FLAG_IN_SCENE && !ARX_INTERACTIVE_IsDestroyIOdelayed(&entity)) {
+		/*
+		 * Hidden by its script to be shown again later (the beer of the tavern, teleported back onto the table):
+		 * upright again, as the level placed it, not tilted like it was drunk from (it was shown again lying in the
+		 * table, user). Its body in the hand goes away with it.
+		 */
+		entity.angle = entity.initangle;
+		physics::releaseHeldItem(entity);
+	}
 	if(!gone) {
 		// One of a stack: the rest stays in the hand, what replaces the one used goes into the inventory
 		if(replacement && canStore(*replacement) && entities.player()->inventory->insert(replacement)) {
