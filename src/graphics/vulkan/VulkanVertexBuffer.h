@@ -124,18 +124,16 @@ public:
 	void drawIndexed(Renderer::Primitive primitive, size_t count, size_t offset,
 	                 const unsigned short * indices, size_t nbindices) const override {
 
-		ARX_UNUSED(count);
-
 		arx_assert(offset < capacity());
 		arx_assert(offset + count <= capacity());
 		arx_assert(indices != nullptr);
 
-		if(nbindices == 0) {
+		if(count == 0 || nbindices == 0) {
 			return;
 		}
 
 		m_renderer->drawBufferIndexed(VulkanVertexType<Vertex>::value, primitive, m_shadow.data(), usedCount(),
-		                              offset, indices, nbindices, frameCopy());
+		                              offset, count, indices, nbindices, frameCopy());
 	}
 
 private:

@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -74,28 +75,6 @@ const size_t TextureSlotCount = 4;
 
 struct BlitConstants {
 	float rect[4]; // The part of the source textures covered by the viewport: offset and size
-};
-
-// Same layout as the constant buffers in D3D11Shaders.h (-fvk-use-dx-layout keeps the Direct3D packing rules)
-
-struct VSConstants {
-	float transform[16];
-	float jitter[4];
-	float camera[4]; // World position of the camera
-	float modelToWorld[16]; // From pre-transformed model vertices to world space, for per-pixel highlights
-	float worldToClip[16]; // From world space to clip space in the 3D scene, for tessellated models
-	float prevTransform[16]; // Like transform for the positions of the previous frame (differs for VR eyes)
-};
-
-struct PSConstants {
-	s32 stages[3][4];
-	float fogColor[4];
-	float fogParams[4];
-	float relief[4];
-	float specular[4];
-	float surface[4];
-	float effect[4];
-	float material[4];
 };
 
 const size_t MaxPixelLights = 128;
@@ -235,6 +214,7 @@ fs::path pipelineCachePath() {
 
 bool VulkanRenderer::DescriptorKey::operator==(const DescriptorKey & o) const {
 	return vsConstants == o.vsConstants && psConstants == o.psConstants
+	       && lightConstants == o.lightConstants
 	       && std::equal(std::begin(views), std::end(views), std::begin(o.views))
 	       && std::equal(std::begin(samplers), std::end(samplers), std::begin(o.samplers));
 }
@@ -335,10 +315,32 @@ bool VulkanRenderer::createPipelineResources() {
 		vmaFlushAllocation(m_allocator, m_fullRectAllocation, 0, VK_WHOLE_SIZE);
 	}
 
+	// Static zeroed LightConstants bound whenever no per-pixel lights are active
+	{
+		VkBufferCreateInfo info = {};
+		info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+		info.size = sizeof(LightConstants);
+		info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+		info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		VmaAllocationCreateInfo allocation = {};
+		allocation.usage = VMA_MEMORY_USAGE_AUTO;
+		allocation.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+		VmaAllocationInfo allocationInfo = {};
+		if(vmaCreateBuffer(m_allocator, &info, &allocation, &m_emptyLightConstants, &m_emptyLightAllocation,
+		                   &allocationInfo) != VK_SUCCESS) {
+			LogError << "Failed to create the Vulkan empty light constants";
+			return false;
+		}
+		std::memset(allocationInfo.pMappedData, 0, sizeof(LightConstants));
+		vmaFlushAllocation(m_allocator, m_emptyLightAllocation, 0, VK_WHOLE_SIZE);
+	}
+
 	// No per-pixel lights until setPixelLights(), the shader still reads the light count
 	m_lightData.assign(sizeof(LightConstants), 0);
 	m_lightDataSize = sizeof(LightConstants::count);
 	m_lights = FrameCopy();
+	m_stereoVSCache[0] = StereoVSCache();
+	m_stereoVSCache[1] = StereoVSCache();
 
 	// Texture slots without a texture still need a valid image
 	{
@@ -355,21 +357,41 @@ bool VulkanRenderer::createPipelineResources() {
 	return true;
 }
 
+void VulkanRenderer::savePipelineCache() {
+
+	if(!m_device || !m_pipelineCache || !m_pipelineCacheDirty) {
+		return;
+	}
+
+	size_t size = 0;
+	fs::path cachePath = pipelineCachePath();
+	if(cachePath.empty() || vkGetPipelineCacheData(m_device, m_pipelineCache, &size, nullptr) != VK_SUCCESS
+	   || size == 0) {
+		return;
+	}
+
+	std::string data(size, '\0');
+	if(vkGetPipelineCacheData(m_device, m_pipelineCache, &size, data.data()) != VK_SUCCESS) {
+		return;
+	}
+	data.resize(size);
+
+	fs::path tempPath = cachePath.parent() / "vulkan-pipelines.bin.tmp";
+	if(fs::write(tempPath, data) && fs::rename(tempPath, cachePath, true)) {
+		m_pipelineCacheDirty = false;
+	} else {
+		fs::remove(tempPath);
+	}
+
+}
+
 void VulkanRenderer::releasePipelineResources() {
 
 	if(m_pipelineCache) {
-		size_t size = 0;
-		fs::path cachePath = pipelineCachePath();
-		if(!cachePath.empty() && vkGetPipelineCacheData(m_device, m_pipelineCache, &size, nullptr) == VK_SUCCESS
-		   && size > 0) {
-			std::string data(size, '\0');
-			if(vkGetPipelineCacheData(m_device, m_pipelineCache, &size, data.data()) == VK_SUCCESS) {
-				data.resize(size);
-				fs::write(cachePath, data);
-			}
-		}
+		savePipelineCache();
 		vkDestroyPipelineCache(m_device, m_pipelineCache, nullptr);
 		m_pipelineCache = VK_NULL_HANDLE;
+		m_pipelineCacheDirty = false;
 	}
 
 	for(const auto & entry : m_pipelines) {
@@ -391,7 +413,17 @@ void VulkanRenderer::releasePipelineResources() {
 	if(m_fullRectConstants) {
 		vmaDestroyBuffer(m_allocator, m_fullRectConstants, m_fullRectAllocation);
 		m_fullRectConstants = VK_NULL_HANDLE;
+		m_fullRectAllocation = VK_NULL_HANDLE;
 	}
+
+	if(m_emptyLightConstants) {
+		vmaDestroyBuffer(m_allocator, m_emptyLightConstants, m_emptyLightAllocation);
+		m_emptyLightConstants = VK_NULL_HANDLE;
+		m_emptyLightAllocation = VK_NULL_HANDLE;
+	}
+
+	m_stereoVSCache[0] = StereoVSCache();
+	m_stereoVSCache[1] = StereoVSCache();
 
 	vkDestroyPipeline(m_device, m_reliefPipeline, nullptr);
 	m_reliefPipeline = VK_NULL_HANDLE;
@@ -582,6 +614,8 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 	if(vkCreateGraphicsPipelines(m_device, m_pipelineCache, 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
 		LogError << "Failed to create Vulkan pipeline " << key;
 		pipeline = VK_NULL_HANDLE;
+	} else {
+		m_pipelineCacheDirty = true;
 	}
 
 	// Also remember failures so that they are not retried for every draw
@@ -634,6 +668,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	 */
 	BlendingFactor blendSrc = m_state.getBlendSrc();
 	BlendingFactor blendDst = m_state.getBlendDst();
+	bool stencilMark = m_sceneEffectsExcluded && m_inScene && m_sceneStencilView;
 	TestMode alphaTest = TestNone;
 	if(m_state.getAlphaCutout()) {
 		arx_assert_msg(blendSrc != BlendInvSrcAlpha && blendDst != BlendSrcAlpha,
@@ -642,7 +677,9 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			alphaTest = useSS ? TestSS : useA2C ? TestA2C : TestStrict;
 		} else if(blendSrc == BlendOne && blendDst == BlendOne) {
 			blendSrc = BlendSrcAlpha;
-			alphaTest = TestConservative; // optimization only, could use TestNone
+			alphaTest = (!m_state.getDepthWrite() && !stencilMark) ? TestNone : TestConservative;
+		} else if(blendSrc == BlendSrcAlpha && (blendDst == BlendOne || blendDst == BlendInvSrcAlpha)) {
+			alphaTest = (!m_state.getDepthWrite() && !stencilMark) ? TestNone : TestConservative;
 		} else if(blendSrc == BlendSrcAlpha || blendDst == BlendInvSrcAlpha) {
 			alphaTest = TestConservative;
 		} else {
@@ -673,25 +710,28 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	state.wireframe = m_wireframe;
 	state.samples = samples;
 	state.premultipliedAlpha = m_premultipliedAlpha && !m_inScene;
-	state.stencilMark = m_sceneEffectsExcluded && m_inScene && m_sceneStencilView;
+	state.stencilMark = stencilMark;
 
-	VkPipeline pipeline = getPipeline(state.key());
-	if(!pipeline) {
-		return false;
-	}
-	if(pipeline != m_boundPipeline) {
-		vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-		m_boundPipeline = pipeline;
+	uint64_t pipelineKey = state.key();
+	if(!m_boundPipeline || pipelineKey != m_boundPipelineKey) {
+		VkPipeline pipeline = getPipeline(pipelineKey);
+		if(!pipeline) {
+			return false;
+		}
+		if(pipeline != m_boundPipeline) {
+			vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+			m_boundPipeline = pipeline;
+		}
+		m_boundPipelineKey = pipelineKey;
 	}
 
 	// Dynamic state
 
-	if(!m_dynamicStateValid) {
+	bool stereo = stereoActive();
 
+	if(!stereo && !m_viewportValid) {
 		// The game uses window pixels, the scaled 3D scene is smaller (see drawViews for the stereo scene)
-		Vec2i size = targetSize();
 		Vec2f scale = targetScale();
-		Rect bounds(size.x, size.y);
 
 		// Negative height: the y axis points up in clip space like in OpenGL and Direct3D
 		VkViewport viewport;
@@ -702,16 +742,21 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		viewport.minDepth = 0.f;
 		viewport.maxDepth = 1.f;
 		vkCmdSetViewport(commands, 0, 1, &viewport);
+		m_viewportValid = true;
+	}
+
+	if(!m_scissorValid) {
+		Vec2i size = targetSize();
+		Rect bounds(size.x, size.y);
 
 		// Screen-space scissor rectangles do not map to the stereo views
-		Rect scissor = (m_scissor.isValid() && !stereoActive()) ? (toTargetRect(m_scissor) & bounds) : bounds;
+		Rect scissor = (m_scissor.isValid() && !stereo) ? (toTargetRect(m_scissor) & bounds) : bounds;
 		VkRect2D rect = { { 0, 0 }, { 0, 0 } };
 		if(scissor.isValid() && scissor.width() > 0 && scissor.height() > 0) {
 			rect = { { scissor.left, scissor.top }, { uint32_t(scissor.width()), uint32_t(scissor.height()) } };
 		}
 		vkCmdSetScissor(commands, 0, 1, &rect);
-
-		m_dynamicStateValid = true;
+		m_scissorValid = true;
 	}
 
 	if(state.depthBias) {
@@ -727,17 +772,23 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	VkDeviceSize alignment = std::max<VkDeviceSize>(m_properties.limits.minUniformBufferOffsetAlignment, 16);
 
 	{
-		// Pre-transformed vertices of models in the 3D scene go back to world space with the scene camera (the
-		// center camera in VR, which projected them), for the per-pixel highlights. World coordinates are large,
-		// so this is computed in double precision.
-		glm::mat4x4 modelToWorld(1.f);
-		if(type == VertexTL && m_drawingScene) {
-			modelToWorld = glm::mat4x4(glm::inverse(glm::dmat4(m_projection) * glm::dmat4(m_view))
-			                           * glm::dmat4(screenTransform()));
-		}
+		auto getModelToWorld = [&]() -> glm::mat4x4 {
+			if(type == VertexTL && m_drawingScene) {
+				if(m_modelToWorldDirty) {
+					// Pre-transformed vertices of models in the 3D scene go back to world space with the scene camera
+					// (the center camera in VR, which projected them), for the per-pixel highlights. World coordinates
+					// are large, so this is computed in double precision.
+					m_modelToWorld = glm::mat4x4(glm::inverse(glm::dmat4(m_projection) * glm::dmat4(m_view))
+					                             * glm::dmat4(screenTransform()));
+					m_modelToWorldDirty = false;
+				}
+				return m_modelToWorld;
+			}
+			return glm::mat4x4(1.f);
+		};
 
-		auto fill = [&](VSConstants & constants, const glm::mat4x4 & transform, const glm::mat4x4 & view,
-		                const glm::mat4x4 & projection) {
+		auto fill = [](VSConstants & constants, const glm::mat4x4 & transform, const glm::mat4x4 & view,
+		               const glm::mat4x4 & projection, const glm::mat4x4 & modelToWorld) {
 			std::memcpy(constants.transform, &transform, sizeof(constants.transform));
 			std::memcpy(constants.prevTransform, &transform, sizeof(constants.prevTransform));
 			std::fill(std::begin(constants.jitter), std::end(constants.jitter), 0.f);
@@ -752,35 +803,57 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			std::memcpy(constants.worldToClip, &worldToClip, sizeof(constants.worldToClip));
 		};
 
-		// The eyes of the stereo scene have their own constants, both in one allocation, see drawViews()
-		const size_t MaxViews = 2; // See m_stereoVSOffsets
-		size_t views = stereoActive() ? std::min(m_stereoViews.size(), MaxViews) : 1;
-		VSConstants constants[MaxViews];
-		if(stereoActive()) {
-			for(size_t eye = 0; eye < views; eye++) {
-				const StereoView & view = m_stereoViews[eye];
-				// Pre-transformed vertices are re-projected from the center camera into the eye
-				glm::mat4x4 transform = (type == VertexTL) ? view.screenToClip : view.projection * view.view;
-				fill(constants[eye], transform, view.view, view.projection);
+		if(stereo) {
+			// The eyes of the stereo scene have their own constants, both in one allocation, see drawViews()
+			const size_t MaxViews = 2; // See m_stereoVSOffsets
+			size_t slot = (type == VertexTL) ? 0 : 1;
+			StereoVSCache & cache = m_stereoVSCache[slot];
+			bool valid = (cache.frame == m_frameSerial && cache.buffer != VK_NULL_HANDLE
+			              && (slot != 0 || (cache.drawingScene == m_drawingScene
+			                                && (!m_drawingScene || !m_modelToWorldDirty))));
+			if(valid) {
+				m_vsConstants.buffer = cache.buffer;
+				m_vsConstants.offset = cache.offsets[0];
+				m_stereoVSOffsets[0] = cache.offsets[0];
+				m_stereoVSOffsets[1] = cache.offsets[1];
+				m_vsConstantsValid = false;
+			} else {
+				glm::mat4x4 modelToWorld = getModelToWorld();
+				size_t views = std::min(m_stereoViews.size(), MaxViews);
+				VkDeviceSize stride = (sizeof(VSConstants) + alignment - 1) / alignment * alignment;
+				if(!allocate(m_frames[m_frameIndex].constants, stride * views, alignment, m_vsConstants)) {
+					return false;
+				}
+				for(size_t eye = 0; eye < views; eye++) {
+					const StereoView & view = m_stereoViews[eye];
+					// Pre-transformed vertices are re-projected from the center camera into the eye
+					glm::mat4x4 transform = (type == VertexTL) ? view.screenToClip : view.projection * view.view;
+					VSConstants constants;
+					fill(constants, transform, view.view, view.projection, modelToWorld);
+					std::memcpy(static_cast<u8 *>(m_vsConstants.data) + eye * stride, &constants, sizeof(VSConstants));
+					m_stereoVSOffsets[eye] = uint32_t(m_vsConstants.offset + eye * stride);
+				}
+				cache.frame = m_frameSerial;
+				cache.buffer = m_vsConstants.buffer;
+				cache.offsets[0] = m_stereoVSOffsets[0];
+				cache.offsets[1] = (views > 1) ? m_stereoVSOffsets[1] : m_stereoVSOffsets[0];
+				cache.drawingScene = m_drawingScene;
+				m_vsConstantsValid = false;
 			}
 		} else {
+			glm::mat4x4 modelToWorld = getModelToWorld();
 			glm::mat4x4 transform = (type == VertexTL) ? screenTransform() : m_projection * m_view;
-			fill(constants[0], transform, m_view, m_projection);
-		}
-		size_t size = views * sizeof(VSConstants);
-
-		if(!m_vsConstants.buffer || m_vsConstantsData.size() != size
-		   || std::memcmp(m_vsConstantsData.data(), constants, size) != 0) {
-			VkDeviceSize stride = (sizeof(VSConstants) + alignment - 1) / alignment * alignment;
-			if(!allocate(m_frames[m_frameIndex].constants, stride * views, alignment, m_vsConstants)) {
-				return false;
+			VSConstants constants;
+			fill(constants, transform, m_view, m_projection, modelToWorld);
+			if(!m_vsConstants.buffer || !m_vsConstantsValid
+			   || std::memcmp(&m_vsConstantsData, &constants, sizeof(constants)) != 0) {
+				if(!allocate(m_frames[m_frameIndex].constants, sizeof(VSConstants), alignment, m_vsConstants)) {
+					return false;
+				}
+				std::memcpy(m_vsConstants.data, &constants, sizeof(VSConstants));
+				m_vsConstantsData = constants;
+				m_vsConstantsValid = true;
 			}
-			for(size_t eye = 0; eye < views; eye++) {
-				std::memcpy(static_cast<u8 *>(m_vsConstants.data) + eye * stride, &constants[eye], sizeof(VSConstants));
-				m_stereoVSOffsets[eye] = uint32_t(m_vsConstants.offset + eye * stride);
-			}
-			m_vsConstantsData.assign(reinterpret_cast<const u8 *>(constants),
-			                         reinterpret_cast<const u8 *>(constants) + size);
 		}
 	}
 
@@ -789,11 +862,16 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	{
 		PSConstants constants = {};
 
+		if(!m_defaultSampler) {
+			m_defaultSampler = getSampler(TextureStage::WrapClamp, TextureStage::FilterNearest,
+			                              TextureStage::FilterNearest, false, 0.f);
+		}
+
 		for(size_t i = 0; i < TextureStageCount; i++) {
 			VulkanTextureStage * stage = GetTextureStage(i);
 			VulkanTexture * texture = stage->getActiveTexture();
 			descriptors.views[i] = texture ? texture->view() : m_whiteTexture->view();
-			descriptors.samplers[i] = texture ? stage->getSampler(texture) : stage->getSampler(m_whiteTexture.get());
+			descriptors.samplers[i] = texture ? stage->getSampler(texture) : m_defaultSampler;
 			constants.stages[i][0] = s32(stage->getColorOp());
 			constants.stages[i][1] = s32(stage->getAlphaOp());
 			constants.stages[i][2] = texture ? 1 : 0;
@@ -861,19 +939,23 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		// Models are already lit in their vertex colors and only get highlights
 		constants.surface[3] = (type == VertexTL) ? 1.f : 0.f;
 
-		if(!m_psConstants.buffer || m_psConstantsData.size() != sizeof(constants)
-		   || std::memcmp(m_psConstantsData.data(), &constants, sizeof(constants)) != 0) {
+		if(!m_psConstants.buffer || !m_psConstantsValid
+		   || std::memcmp(&m_psConstantsData, &constants, sizeof(constants)) != 0) {
 			if(!allocate(m_frames[m_frameIndex].constants, sizeof(constants), alignment, m_psConstants)) {
 				return false;
 			}
 			std::memcpy(m_psConstants.data, &constants, sizeof(constants));
-			m_psConstantsData.assign(reinterpret_cast<const u8 *>(&constants),
-			                         reinterpret_cast<const u8 *>(&constants) + sizeof(constants));
+			m_psConstantsData = constants;
+			m_psConstantsValid = true;
 		}
 	}
 
 	// The lights of the frame, copied once per frame and again when they change
-	if(m_lights.frame != m_frameSerial || !m_lights.buffer) {
+	if(m_lightDataSize == sizeof(LightConstants::count)) {
+		m_lights.frame = m_frameSerial;
+		m_lights.buffer = m_emptyLightConstants;
+		m_lights.offset = 0;
+	} else if(m_lights.frame != m_frameSerial || !m_lights.buffer || m_lights.buffer == m_emptyLightConstants) {
 		RingAllocation lights;
 		if(!allocate(m_frames[m_frameIndex].constants, sizeof(LightConstants), alignment, lights)) {
 			return false;
@@ -943,9 +1025,14 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	}
 
 	// Dynamic offsets in the order of the bindings
-	if(setChanged || m_boundConstantOffsets[0] != uint32_t(m_vsConstants.offset)
-	   || m_boundConstantOffsets[1] != uint32_t(m_psConstants.offset)
-	   || m_boundConstantOffsets[2] != uint32_t(m_lights.offset)) {
+	if(stereo) {
+		// drawViews() binds the descriptor set with each eye's VS constant offset
+		m_boundConstantOffsets[0] = std::numeric_limits<uint32_t>::max();
+		m_boundConstantOffsets[1] = uint32_t(m_psConstants.offset);
+		m_boundConstantOffsets[2] = uint32_t(m_lights.offset);
+	} else if(setChanged || m_boundConstantOffsets[0] != uint32_t(m_vsConstants.offset)
+	          || m_boundConstantOffsets[1] != uint32_t(m_psConstants.offset)
+	          || m_boundConstantOffsets[2] != uint32_t(m_lights.offset)) {
 		m_boundConstantOffsets[0] = uint32_t(m_vsConstants.offset);
 		m_boundConstantOffsets[1] = uint32_t(m_psConstants.offset);
 		m_boundConstantOffsets[2] = uint32_t(m_lights.offset);
@@ -1122,6 +1209,8 @@ VkPipeline VulkanRenderer::getReliefPipeline() {
 		// Do not try again for every texture
 		vkDestroyShaderModule(m_device, m_reliefPixelShader, nullptr);
 		m_reliefPixelShader = VK_NULL_HANDLE;
+	} else {
+		m_pipelineCacheDirty = true;
 	}
 
 	return m_reliefPipeline;

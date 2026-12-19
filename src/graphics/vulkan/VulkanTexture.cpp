@@ -52,15 +52,81 @@ bool VulkanTexture::create() {
 	m_isNPOT = (getSize() != nextPowerOfTwo);
 
 	m_material = guessTextureMaterial(getFileName().string());
+	m_hasSurfaceEffects = (m_material.glow > 0.f || m_material.crystal > 0.f || m_material.ice > 0.f);
 
 	return true;
 }
 
+struct TextureFormatInfo {
+	VkFormat format;
+	VkComponentMapping components;
+	VkDeviceSize bytesPerPixel;
+};
+
+static TextureFormatInfo selectTextureFormat(Image::Format format, bool intensity) {
+
+	switch(format) {
+
+		case Image::Format_L8: {
+			return {
+				VK_FORMAT_R8_UNORM,
+				{
+					VK_COMPONENT_SWIZZLE_R,
+					VK_COMPONENT_SWIZZLE_R,
+					VK_COMPONENT_SWIZZLE_R,
+					intensity ? VK_COMPONENT_SWIZZLE_R : VK_COMPONENT_SWIZZLE_ONE
+				},
+				1
+			};
+		}
+
+		case Image::Format_A8: {
+			return {
+				VK_FORMAT_R8_UNORM,
+				{
+					VK_COMPONENT_SWIZZLE_ZERO,
+					VK_COMPONENT_SWIZZLE_ZERO,
+					VK_COMPONENT_SWIZZLE_ZERO,
+					VK_COMPONENT_SWIZZLE_R
+				},
+				1
+			};
+		}
+
+		case Image::Format_L8A8: {
+			return {
+				VK_FORMAT_R8G8_UNORM,
+				{
+					VK_COMPONENT_SWIZZLE_R,
+					VK_COMPONENT_SWIZZLE_R,
+					VK_COMPONENT_SWIZZLE_R,
+					VK_COMPONENT_SWIZZLE_G
+				},
+				2
+			};
+		}
+
+		default: {
+			return {
+				VK_FORMAT_R8G8B8A8_UNORM,
+				{
+					VK_COMPONENT_SWIZZLE_IDENTITY,
+					VK_COMPONENT_SWIZZLE_IDENTITY,
+					VK_COMPONENT_SWIZZLE_IDENTITY,
+					VK_COMPONENT_SWIZZLE_IDENTITY
+				},
+				4
+			};
+		}
+
+	}
+
+}
+
 /*!
- * Expand an image to RGBA8 using the same component mapping as the OpenGL
- * fixed-function pipeline uses for the corresponding texture base format.
+ * Copy or expand an image into the staging buffer format selected by selectTextureFormat().
  */
-static void convertToRGBA(const Image & image, bool intensity, u8 * out) {
+static void convertTextureData(const Image & image, u8 * out) {
 
 	size_t pixels = image.getWidth() * image.getHeight();
 
@@ -69,27 +135,14 @@ static void convertToRGBA(const Image & image, bool intensity, u8 * out) {
 
 	switch(image.getFormat()) {
 
-		case Image::Format_L8: {
-			for(size_t i = 0; i < pixels; i++, o += 4) {
-				o[0] = o[1] = o[2] = in[i];
-				o[3] = intensity ? in[i] : 255;
-			}
-			break;
-		}
-
+		case Image::Format_L8:
 		case Image::Format_A8: {
-			for(size_t i = 0; i < pixels; i++, o += 4) {
-				o[0] = o[1] = o[2] = 0;
-				o[3] = in[i];
-			}
+			std::memcpy(o, in, pixels);
 			break;
 		}
 
 		case Image::Format_L8A8: {
-			for(size_t i = 0; i < pixels; i++, o += 4, in += 2) {
-				o[0] = o[1] = o[2] = in[0];
-				o[3] = in[1];
-			}
+			std::memcpy(o, in, pixels * 2);
 			break;
 		}
 
@@ -169,10 +222,11 @@ void VulkanTexture::upload() {
 	uint32_t width = uint32_t(size.x);
 	uint32_t height = uint32_t(size.y);
 	uint32_t levels = hasMipmaps() ? vulkanMipLevels(width, height) : 1;
+	TextureFormatInfo formatInfo = selectTextureFormat(m_image.getFormat(), isIntensity());
 
 	VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	info.imageType = VK_IMAGE_TYPE_2D;
-	info.format = VK_FORMAT_R8G8B8A8_UNORM;
+	info.format = formatInfo.format;
 	info.extent = { width, height, 1 };
 	info.mipLevels = levels;
 	info.arrayLayers = 1;
@@ -198,6 +252,7 @@ void VulkanTexture::upload() {
 	view.image = m_texture;
 	view.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	view.format = info.format;
+	view.components = formatInfo.components;
 	view.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1 };
 	if(vkCreateImageView(m_renderer->device(), &view, nullptr, &m_view) != VK_SUCCESS) {
 		LogError << "Failed to create Vulkan texture view for " << getFileName();
@@ -206,14 +261,14 @@ void VulkanTexture::upload() {
 		return;
 	}
 
-	VkDeviceSize bytes = VkDeviceSize(width) * height * 4;
+	VkDeviceSize bytes = VkDeviceSize(width) * height * formatInfo.bytesPerPixel;
 	VkBuffer staging = VK_NULL_HANDLE;
 	void * data = m_renderer->createStagingBuffer(bytes, staging);
 	if(!data) {
 		releaseImage();
 		return;
 	}
-	convertToRGBA(m_image, isIntensity(), static_cast<u8 *>(data));
+	convertTextureData(m_image, static_cast<u8 *>(data));
 
 	VkCommandBuffer commands = m_renderer->beginUpload();
 

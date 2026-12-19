@@ -145,6 +145,10 @@ public:
 	bool supportsColorGrading() const override { return true; }
 	void setColorGrading(std::string_view preset) override;
 	void setSceneEffectsExcluded(bool excluded) override { m_sceneEffectsExcluded = excluded; }
+	bool needsModelNormals() const override {
+		return m_specularStrength > 0.f || m_pixelLighting || reliefMapsEnabled();
+	}
+	void savePipelineCache() override;
 
 	bool reliefMapsEnabled() const {
 		return (m_normalMapStrength > 0.f || m_parallaxStrength > 0.f) && m_reliefPixelShader;
@@ -186,7 +190,8 @@ public:
 	void drawBuffer(VertexType type, Primitive primitive, const void * vertices, size_t count, size_t first,
 	                size_t drawCount, FrameCopy * copy);
 	void drawBufferIndexed(VertexType type, Primitive primitive, const void * vertices, size_t count,
-	                       size_t baseVertex, const unsigned short * indices, size_t nindices, FrameCopy * copy);
+	                       size_t baseVertex, size_t drawVertexCount, const unsigned short * indices, size_t nindices,
+	                       FrameCopy * copy);
 
 	void onTextureDestroyed(VulkanTexture * texture);
 
@@ -213,6 +218,7 @@ public:
 	//! \return a sampler for the texture stage settings, cached
 	VkSampler getSampler(TextureStage::WrapMode wrapMode, TextureStage::FilterMode minFilter,
 	                     TextureStage::FilterMode magFilter, bool mipmaps, float lodBias);
+	uint64_t samplerGeneration() const { return m_samplerGeneration; }
 
 	/*!
 	 * Release a resource once the GPU no longer uses it
@@ -259,6 +265,8 @@ public:
 	bool copyOutputToTexture(Texture * texture, const Rect & area);
 	//! Copy the window into an image of the VR runtime, for frames drawn directly to the window
 	void copyWindowToImage(VkImage image);
+	//! Destroy cached VkImageViews for OpenXR swapchain images before xrDestroySwapchain()
+	void releaseRuntimeImageViews(const std::vector<VkImage> & images);
 
 	//! Write premultiplied alpha coverage to the alpha channel, like the Direct3D 11 backend
 	void setPremultipliedAlphaOutput(bool enable);
@@ -351,6 +359,34 @@ private:
 		bool operator==(const DescriptorKey & o) const;
 	};
 
+	// Same layout as the constant buffers in D3D11Shaders.h (-fvk-use-dx-layout keeps the Direct3D packing rules)
+	struct VSConstants {
+		float transform[16];
+		float jitter[4];
+		float camera[4]; // World position of the camera
+		float modelToWorld[16]; // From pre-transformed model vertices to world space, for per-pixel highlights
+		float worldToClip[16]; // From world space to clip space in the 3D scene, for tessellated models
+		float prevTransform[16]; // Like transform for the positions of the previous frame (differs for VR eyes)
+	};
+
+	struct PSConstants {
+		s32 stages[3][4];
+		float fogColor[4];
+		float fogParams[4];
+		float relief[4];
+		float specular[4];
+		float surface[4];
+		float effect[4];
+		float material[4];
+	};
+
+	struct StereoVSCache {
+		uint64_t frame = 0;
+		VkBuffer buffer = VK_NULL_HANDLE;
+		uint32_t offsets[2] = {};
+		bool drawingScene = false;
+	};
+
 	//! The batch being recorded
 	struct UploadContext : UploadBatch {
 		VkFence fence = VK_NULL_HANDLE; //!< For flushUploads()
@@ -365,10 +401,10 @@ private:
 	void destroyUploadBatch(UploadBatch & batch);
 
 	/*
-	 * Command buffers in flight. In VR a frame is submitted in parts (each copy into an OpenXR image is submitted
-	 * before the image is released, about 4 per frame): with only 2 the CPU waited for the GPU within every frame.
+	 * Command buffers in flight. VR consolidates stereo and UI copies into one submit per frame (plus occasional
+	 * desktop present or snapshot submits), so 4 slots avoid mid-frame waits while halving ring buffer memory.
 	 */
-	static constexpr size_t FramesInFlight = 8;
+	static constexpr size_t FramesInFlight = 4;
 	//! Staging memory after which the uploads are submitted early (while loading levels)
 	static constexpr VkDeviceSize MaxPendingUploadSize = VkDeviceSize(64) * 1024 * 1024;
 
@@ -476,6 +512,8 @@ private:
 	 * has finished all earlier work
 	 */
 	void drawToRuntimeImage(ImageTarget & source, const Vec2i & sourceSize, const Rect & area, VkImage image);
+	VkImageView getRuntimeImageView(VkImage image);
+	void clearRuntimeImageViews();
 	VkPipeline getReliefPipeline();
 	VkDescriptorSet allocateUploadDescriptorSet(VkDescriptorSetLayout layout);
 	//! Generate or release the relief maps of all textures after the setting changed
@@ -550,6 +588,8 @@ private:
 	vulkan::Stats m_stats;
 	UploadContext m_upload;
 	std::unordered_map<uint64_t, VkSampler> m_samplers;
+	uint64_t m_samplerGeneration;
+	VkSampler m_defaultSampler;
 	size_t m_frameIndex;
 	bool m_frameActive;
 	bool m_renderingActive;
@@ -565,6 +605,8 @@ private:
 	Rect m_scissor;
 	glm::mat4x4 m_view;
 	glm::mat4x4 m_projection;
+	glm::mat4x4 m_modelToWorld;
+	bool m_modelToWorldDirty;
 	Color4f m_fogColor;
 	float m_fogStart;
 	float m_fogEnd;
@@ -579,6 +621,7 @@ private:
 	VkDescriptorSetLayout m_descriptorSetLayout;
 	VkPipelineLayout m_pipelineLayout;
 	VkPipelineCache m_pipelineCache;
+	bool m_pipelineCacheDirty;
 	std::unordered_map<uint64_t, VkPipeline> m_pipelines;
 	VkShaderModule m_blitVertexShader;
 	VkShaderModule m_blitPixelShader;
@@ -603,10 +646,12 @@ private:
 	Vec2i m_stereoEyeSize; //!< One eye in the scene target, with the render scale
 	ImageTarget m_stereoOutput;
 	uint32_t m_stereoVSOffsets[2]; //!< The VS constants of each eye, see drawViews()
+	StereoVSCache m_stereoVSCache[2]; //!< 0 = VertexTL, 1 = VertexWorld / VertexWorld3
 	Vec2i m_outputSize;
 	ImageTarget m_outputColor;
 	ImageTarget m_outputDepth;
 	ImageTarget m_outputResolved; //!< Only with MSAA, resolved at the end of rendering
+	std::unordered_map<VkImage, VkImageView> m_runtimeImageViews; //!< Cached views for OpenXR swapchain images
 	bool m_outputActive;
 	bool m_premultipliedAlpha;
 
@@ -622,6 +667,8 @@ private:
 	VkPipeline m_reliefPipeline;
 	VkBuffer m_fullRectConstants; //!< BlitConstants for vsBlit covering the whole source
 	VmaAllocation m_fullRectAllocation;
+	VkBuffer m_emptyLightConstants; //!< Zeroed LightConstants used when no per-pixel lights are active
+	VmaAllocation m_emptyLightAllocation;
 
 	// Effects of the 3D scene, like the Direct3D 11 backend
 	bool m_pixelLighting;
@@ -638,19 +685,23 @@ private:
 
 	// State bound in the command buffer of the current frame
 	VkPipeline m_boundPipeline;
+	uint64_t m_boundPipelineKey;
 	VkBuffer m_boundVertexBuffer;
 	VkDeviceSize m_boundVertexOffset;
 	VkBuffer m_boundIndexBuffer;
 	VkDeviceSize m_boundIndexOffset;
-	bool m_dynamicStateValid;
+	bool m_viewportValid;
+	bool m_scissorValid;
 	float m_boundDepthBias;
 	DescriptorKey m_boundDescriptors;
 	VkDescriptorSet m_boundDescriptorSet;
 	uint32_t m_boundConstantOffsets[3]; //!< VS, PS and light constants
 	RingAllocation m_vsConstants;
 	RingAllocation m_psConstants;
-	std::vector<u8> m_vsConstantsData;
-	std::vector<u8> m_psConstantsData;
+	VSConstants m_vsConstantsData;
+	bool m_vsConstantsValid;
+	PSConstants m_psConstantsData;
+	bool m_psConstantsValid;
 
 };
 

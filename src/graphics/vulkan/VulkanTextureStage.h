@@ -20,6 +20,8 @@
 #ifndef ARX_GRAPHICS_VULKAN_VULKANTEXTURESTAGE_H
 #define ARX_GRAPHICS_VULKAN_VULKANTEXTURESTAGE_H
 
+#include <cstdint>
+
 #include <volk.h>
 
 #include "graphics/texture/TextureStage.h"
@@ -66,6 +68,10 @@ private:
 	TextureOp m_alphaOp;
 
 	float m_lodBias;
+
+	mutable uint64_t m_cachedSamplerKey;
+	mutable VkSampler m_cachedSampler;
+	mutable uint64_t m_cachedSamplerGeneration;
 
 	friend class VulkanRenderer;
 

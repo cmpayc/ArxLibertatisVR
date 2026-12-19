@@ -306,6 +306,9 @@ public:
 		//! MSAA samples of the 3D scene in VR with antialiasing on: 2 or 4 (2 is cheaper on standalone headsets)
 		int msaaSamples;
 
+		//! Headset display refresh rate in Hz (0 = system default, requires XR_FB_display_refresh_rate)
+		int refreshRate;
+
 		//! A shield raised towards a melee attacker blocks part of the hit, more with the Defense skill (VRCombat)
 		bool shieldBlock;
 

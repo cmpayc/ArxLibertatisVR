@@ -103,11 +103,11 @@ constexpr const int
 	levelOfDetail = Standalone ? 0 : 2, // Low on standalone headsets: fewer lights per object, splats and decals
 	vsync = -1,
 	fpsLimit = -1,
-	maxAnisotropicFiltering = 9001,
+	maxAnisotropicFiltering = Standalone ? 4 : 9001,
 	characterSmoothing = Standalone ? 0 : 2,
 	objectSmoothing = Standalone ? 0 : 2,
 	shadows = Standalone ? 2 : 3,
-	alphaCutoutAntialiasing = 2,
+	alphaCutoutAntialiasing = Standalone ? 0 : 2,
 	cinematicWidescreenMode = CinematicFadeEdges,
 	hudScaleFilter = UIFilterBilinear,
 	fontWeight = 2,
@@ -121,7 +121,8 @@ constexpr const int
 	quickLevelTransition = JumpToChangeLevel,
 	vrSnapTurnAngle = 30,
 	vrVignette = Standalone ? 2 : 0,
-	vrMSAASamples = Standalone ? 2 : 4;
+	vrMSAASamples = Standalone ? 2 : 4,
+	vrRefreshRate = 0;
 
 constexpr const bool
 	fullscreen = true,
@@ -393,7 +394,8 @@ constexpr const std::string_view
 	vrDesktopView = "desktop_view",
 	vrWindowResolution = "window_resolution",
 	vrVignette = "vignette",
-	vrMSAASamples = "msaa_samples";
+	vrMSAASamples = "msaa_samples",
+	vrRefreshRate = "refresh_rate";
 
 // Input key options
 constexpr const std::string_view actions[NUM_ACTION_KEY] = {
@@ -719,6 +721,7 @@ bool Config::save() {
 	}
 	writer.writeKey(Key::vrVignette, vr.vignette);
 	writer.writeKey(Key::vrMSAASamples, vr.msaaSamples);
+	writer.writeKey(Key::vrRefreshRate, vr.refreshRate);
 
 	// key
 	writer.beginSection(Section::Key);
@@ -928,6 +931,7 @@ bool Config::init(const fs::path & file) {
 	vr.windowResolution = parseResolution(vrWindowResolution, Vec2i(1280, 720));
 	vr.vignette = glm::clamp(reader.getKey(Section::VR, Key::vrVignette, Default::vrVignette), 0, 3);
 	vr.msaaSamples = (reader.getKey(Section::VR, Key::vrMSAASamples, Default::vrMSAASamples) <= 2) ? 2 : 4;
+	vr.refreshRate = std::max(reader.getKey(Section::VR, Key::vrRefreshRate, Default::vrRefreshRate), 0);
 
 	// Get action key settings
 	for(size_t i = 0; i < NUM_ACTION_KEY; i++) {

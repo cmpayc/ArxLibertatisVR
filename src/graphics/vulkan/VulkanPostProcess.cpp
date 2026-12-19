@@ -360,6 +360,8 @@ VkPipeline VulkanRenderer::getPostPipeline(VkShaderModule pixelShader, const cha
 	if(vkCreateGraphicsPipelines(m_device, m_pipelineCache, 1, &info, nullptr, &pipeline) != VK_SUCCESS) {
 		LogError << "Failed to create the Vulkan pipeline for " << entry;
 		pipeline = VK_NULL_HANDLE;
+	} else {
+		m_pipelineCacheDirty = true;
 	}
 
 	// Also remember failures so that they are not retried for every frame
@@ -478,14 +480,12 @@ void VulkanRenderer::postPass(ImageTarget & target, VkFormat format, const Vec2i
 
 }
 
-void VulkanRenderer::drawToRuntimeImage(ImageTarget & source, const Vec2i & sourceSize, const Rect & area,
-                                        VkImage image) {
+VkImageView VulkanRenderer::getRuntimeImageView(VkImage image) {
 
-	if(!source.image || !image || area.width() <= 0 || area.height() <= 0 || sourceSize.x <= 0 || sourceSize.y <= 0) {
-		return;
+	auto it = m_runtimeImageViews.find(image);
+	if(it != m_runtimeImageViews.end()) {
+		return it->second;
 	}
-
-	beginFrame();
 
 	/*
 	 * The runtime image is sRGB (see VRGraphicsVulkan::selectColorFormat) and created with a mutable format: drawn
@@ -496,19 +496,82 @@ void VulkanRenderer::drawToRuntimeImage(ImageTarget & source, const Vec2i & sour
 	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	viewInfo.format = m_colorFormat;
 	viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-	ImageTarget target;
-	target.image = image;
-	target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	if(vkCreateImageView(m_device, &viewInfo, nullptr, &target.view) != VK_SUCCESS) {
+	VkImageView view = VK_NULL_HANDLE;
+	if(vkCreateImageView(m_device, &viewInfo, nullptr, &view) != VK_SUCCESS) {
 		LogError << "Failed to create a Vulkan view of an OpenXR image";
+		return VK_NULL_HANDLE;
+	}
+
+	m_runtimeImageViews.emplace(image, view);
+	return view;
+}
+
+void VulkanRenderer::releaseRuntimeImageViews(const std::vector<VkImage> & images) {
+
+	if(images.empty() || m_runtimeImageViews.empty()) {
+		return;
+	}
+
+	bool anyFound = false;
+	for(VkImage image : images) {
+		if(m_runtimeImageViews.find(image) != m_runtimeImageViews.end()) {
+			anyFound = true;
+			break;
+		}
+	}
+	if(!anyFound) {
+		return;
+	}
+
+	if(m_device) {
+		submitCommands();
+		vkDeviceWaitIdle(m_device);
+	}
+	for(VkImage image : images) {
+		auto it = m_runtimeImageViews.find(image);
+		if(it != m_runtimeImageViews.end()) {
+			if(m_device && it->second) {
+				vkDestroyImageView(m_device, it->second, nullptr);
+			}
+			m_runtimeImageViews.erase(it);
+		}
+	}
+
+}
+
+void VulkanRenderer::clearRuntimeImageViews() {
+
+	if(m_runtimeImageViews.empty()) {
+		return;
+	}
+
+	if(m_device) {
+		submitCommands();
+		vkDeviceWaitIdle(m_device);
+		for(const auto & entry : m_runtimeImageViews) {
+			if(entry.second) {
+				vkDestroyImageView(m_device, entry.second, nullptr);
+			}
+		}
+	}
+	m_runtimeImageViews.clear();
+
+}
+
+void VulkanRenderer::drawToRuntimeImage(ImageTarget & source, const Vec2i & sourceSize, const Rect & area,
+                                        VkImage image) {
+
+	if(!source.image || !image || area.width() <= 0 || area.height() <= 0 || sourceSize.x <= 0 || sourceSize.y <= 0) {
+		return;
+	}
+
+	beginFrame();
+
+	VkImageView view = getRuntimeImageView(image);
+	if(!view) {
 		copyToRuntimeImage(source, area, image);
 		return;
 	}
-	VkDevice device = m_device;
-	VkImageView view = target.view;
-	deferRelease([device, view]() {
-		vkDestroyImageView(device, view, nullptr);
-	});
 
 	Vec2i size(area.width(), area.height());
 	Vec4f sourceRect(float(area.left) / float(sourceSize.x), float(area.top) / float(sourceSize.y),
@@ -518,7 +581,7 @@ void VulkanRenderer::drawToRuntimeImage(ImageTarget & source, const Vec2i & sour
 	transition(source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
 
 	VkRenderingAttachmentInfoKHR attachment = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
-	attachment.imageView = target.view;
+	attachment.imageView = view;
 	attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;

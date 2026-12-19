@@ -45,7 +45,8 @@ uint32_t vulkanMipLevels(uint32_t width, uint32_t height);
 typedef boost::intrusive::list_base_hook<boost::intrusive::link_mode<boost::intrusive::auto_unlink>> VulkanTextureListHook;
 
 /*!
- * Texture of the Vulkan renderer: a device-local RGBA8 image with mipmaps generated on the GPU
+ * Texture of the Vulkan renderer: a device-local image (RGBA8, R8, or R8G8 with component swizzles)
+ * with mipmaps generated on the GPU
  *
  * Each upload goes into a new image, the previous one is released once the frames using it finished.
  * Like with the other backends, draws recorded before the upload still see the old contents.

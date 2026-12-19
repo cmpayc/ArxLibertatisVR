@@ -151,6 +151,8 @@ VulkanRenderer::VulkanRenderer()
 	, m_sceneSamples(VK_SAMPLE_COUNT_1_BIT)
 	, m_stereoSamples(VK_SAMPLE_COUNT_1_BIT)
 	, m_frameSerial(0)
+	, m_samplerGeneration(1)
+	, m_defaultSampler(VK_NULL_HANDLE)
 	, m_frameIndex(0)
 	, m_frameActive(false)
 	, m_renderingActive(false)
@@ -162,6 +164,8 @@ VulkanRenderer::VulkanRenderer()
 	, m_maximumSupportedAnisotropy(1.f)
 	, m_view(1.f)
 	, m_projection(1.f)
+	, m_modelToWorld(1.f)
+	, m_modelToWorldDirty(true)
 	, m_fogColor(Color4f::black)
 	, m_fogStart(0.f)
 	, m_fogEnd(0.f)
@@ -171,6 +175,7 @@ VulkanRenderer::VulkanRenderer()
 	, m_descriptorSetLayout(VK_NULL_HANDLE)
 	, m_pipelineLayout(VK_NULL_HANDLE)
 	, m_pipelineCache(VK_NULL_HANDLE)
+	, m_pipelineCacheDirty(false)
 	, m_blitVertexShader(VK_NULL_HANDLE)
 	, m_blitPixelShader(VK_NULL_HANDLE)
 	, m_bloomPrefilterShader(VK_NULL_HANDLE)
@@ -182,6 +187,7 @@ VulkanRenderer::VulkanRenderer()
 	, m_stereoSize(0)
 	, m_stereoEyeSize(0)
 	, m_stereoVSOffsets()
+	, m_stereoVSCache()
 	, m_outputSize(0)
 	, m_outputActive(false)
 	, m_premultipliedAlpha(false)
@@ -194,6 +200,8 @@ VulkanRenderer::VulkanRenderer()
 	, m_reliefPipeline(VK_NULL_HANDLE)
 	, m_fullRectConstants(VK_NULL_HANDLE)
 	, m_fullRectAllocation(VK_NULL_HANDLE)
+	, m_emptyLightConstants(VK_NULL_HANDLE)
+	, m_emptyLightAllocation(VK_NULL_HANDLE)
 	, m_pixelLighting(false)
 	, m_normalMapStrength(0.f)
 	, m_parallaxStrength(0.f)
@@ -203,14 +211,20 @@ VulkanRenderer::VulkanRenderer()
 	, m_effectTime(0.f)
 	, m_lightDataSize(0)
 	, m_boundPipeline(VK_NULL_HANDLE)
+	, m_boundPipelineKey(0)
 	, m_boundVertexBuffer(VK_NULL_HANDLE)
 	, m_boundVertexOffset(0)
 	, m_boundIndexBuffer(VK_NULL_HANDLE)
 	, m_boundIndexOffset(0)
-	, m_dynamicStateValid(false)
+	, m_viewportValid(false)
+	, m_scissorValid(false)
 	, m_boundDepthBias(1.f)
 	, m_boundDescriptorSet(VK_NULL_HANDLE)
 	, m_boundConstantOffsets()
+	, m_vsConstantsData()
+	, m_vsConstantsValid(false)
+	, m_psConstantsData()
+	, m_psConstantsValid(false)
 {
 	g_vulkanRenderer = this;
 
@@ -251,6 +265,7 @@ VulkanRenderer::~VulkanRenderer() {
 
 		releaseSizeDependentResources();
 		releaseSwapchain();
+		clearRuntimeImageViews();
 		clearSamplers();
 		releasePostProcessResources();
 		releasePipelineResources();
@@ -906,6 +921,7 @@ bool VulkanRenderer::createSwapchain() {
 		if(hadTargets) {
 			releaseSizeDependentResources();
 		}
+		clearRuntimeImageViews();
 		m_colorFormat = format.format;
 		if(hadTargets) {
 			createSizeDependentResources();
@@ -1614,10 +1630,14 @@ void VulkanRenderer::shutdown() {
 
 void VulkanRenderer::SetViewMatrix(const glm::mat4x4 & matView) {
 	m_view = matView;
+	m_modelToWorldDirty = true;
+	m_stereoVSCache[0].frame = 0;
 }
 
 void VulkanRenderer::SetProjectionMatrix(const glm::mat4x4 & matProj) {
 	m_projection = matProj;
+	m_modelToWorldDirty = true;
+	m_stereoVSCache[0].frame = 0;
 }
 
 void VulkanRenderer::ReleaseAllTextures() {
@@ -1657,12 +1677,14 @@ void VulkanRenderer::onTextureDestroyed(VulkanTexture * texture) {
 
 void VulkanRenderer::SetViewport(const Rect & viewport) {
 	m_viewport = viewport;
-	m_dynamicStateValid = false;
+	m_viewportValid = false;
+	m_modelToWorldDirty = true;
+	m_stereoVSCache[0].frame = 0;
 }
 
 void VulkanRenderer::SetScissor(const Rect & rect) {
 	m_scissor = rect;
-	m_dynamicStateValid = false;
+	m_scissorValid = false;
 }
 
 void VulkanRenderer::Clear(BufferFlags bufferFlags, Color clearColor, float clearDepth, size_t nrects,
@@ -1869,6 +1891,18 @@ VkSampler VulkanRenderer::getSampler(TextureStage::WrapMode wrapMode, TextureSta
 		anisotropy = unsigned(m_maximumAnisotropy);
 	}
 
+	float maxBias = m_properties.limits.maxSamplerLodBias;
+	#ifdef __ANDROID__
+	// Clamp extreme negative LOD bias (e.g. -2.2f on POLY_LATE_MIP NPCs) to avoid mip-0 texture stalls and VR shimmer
+	float minBias = std::max(-maxBias, -0.5f);
+	#else
+	float minBias = -maxBias;
+	#endif
+	lodBias = std::clamp(lodBias, minBias, maxBias);
+	if(lodBias == 0.f) {
+		lodBias = 0.f;
+	}
+
 	uint32_t biasBits;
 	std::memcpy(&biasBits, &lodBias, sizeof(biasBits));
 
@@ -1892,8 +1926,7 @@ VkSampler VulkanRenderer::getSampler(TextureStage::WrapMode wrapMode, TextureSta
 	// OpenGL uses GL_*_MIPMAP_LINEAR for mipmapped textures
 	info.mipmapMode = mipmaps ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
 	info.addressModeU = info.addressModeV = info.addressModeW = arxToVkWrapMode[wrapMode];
-	float maxBias = m_properties.limits.maxSamplerLodBias;
-	info.mipLodBias = std::clamp(lodBias, -maxBias, maxBias);
+	info.mipLodBias = lodBias;
 	info.anisotropyEnable = (anisotropy > 1) ? VK_TRUE : VK_FALSE;
 	info.maxAnisotropy = float(anisotropy);
 	info.compareOp = VK_COMPARE_OP_NEVER;
@@ -1911,6 +1944,9 @@ VkSampler VulkanRenderer::getSampler(TextureStage::WrapMode wrapMode, TextureSta
 }
 
 void VulkanRenderer::clearSamplers() {
+
+	m_samplerGeneration++;
+	m_defaultSampler = VK_NULL_HANDLE;
 
 	if(m_samplers.empty()) {
 		return;
@@ -1998,8 +2034,11 @@ bool VulkanRenderer::allocate(RingBuffer & ring, VkDeviceSize size, VkDeviceSize
 
 void VulkanRenderer::flushRing(RingBuffer & ring) {
 	// Does nothing for host-coherent memory
-	for(size_t i = 0; i <= ring.current && i < ring.chunks.size(); i++) {
+	for(size_t i = 0; i < ring.current && i < ring.chunks.size(); i++) {
 		vmaFlushAllocation(m_allocator, ring.chunks[i].allocation, 0, VK_WHOLE_SIZE);
+	}
+	if(ring.current < ring.chunks.size() && ring.pos > 0) {
+		vmaFlushAllocation(m_allocator, ring.chunks[ring.current].allocation, 0, ring.pos);
 	}
 }
 
@@ -2058,14 +2097,18 @@ VkDescriptorSet VulkanRenderer::allocateDescriptorSet(VkDescriptorSetLayout layo
 
 void VulkanRenderer::invalidateBoundState() {
 	m_boundPipeline = VK_NULL_HANDLE;
+	m_boundPipelineKey = 0;
 	m_boundVertexBuffer = VK_NULL_HANDLE;
 	m_boundIndexBuffer = VK_NULL_HANDLE;
-	m_dynamicStateValid = false;
+	m_viewportValid = false;
+	m_scissorValid = false;
 	// Never used: the bias is -depthOffset, and NaN comparisons don't work with fast floating-point math
 	m_boundDepthBias = 1.f;
 	m_boundDescriptorSet = VK_NULL_HANDLE;
 	m_vsConstants = RingAllocation();
+	m_vsConstantsValid = false;
 	m_psConstants = RingAllocation();
+	m_psConstantsValid = false;
 }
 
 template <class DrawFunction>
@@ -2094,7 +2137,7 @@ void VulkanRenderer::drawViews(const DrawFunction & draw) {
 	}
 
 	// The next draw sets the viewport and the constants again
-	m_dynamicStateValid = false;
+	m_viewportValid = false;
 	m_boundConstantOffsets[0] = std::numeric_limits<uint32_t>::max();
 
 }
@@ -2195,22 +2238,20 @@ void VulkanRenderer::drawBuffer(VertexType type, Primitive primitive, const void
 }
 
 void VulkanRenderer::drawBufferIndexed(VertexType type, Primitive primitive, const void * vertices, size_t count,
-                                       size_t baseVertex, const unsigned short * indices, size_t nindices,
-                                       FrameCopy * copy) {
+                                       size_t baseVertex, size_t drawVertexCount, const unsigned short * indices,
+                                       size_t nindices, FrameCopy * copy) {
 
-	if(nindices == 0 || !prepareDraw(type, primitive)) {
+	if(drawVertexCount == 0 || nindices == 0 || !prepareDraw(type, primitive)) {
 		return;
 	}
 
-	size_t used = size_t(*std::max_element(indices, indices + nindices)) + 1;
 	if(copy) {
-		if(!bindFrameCopy(type, vertices, std::max(count, baseVertex + used), *copy)) {
+		if(!bindFrameCopy(type, vertices, std::max(count, baseVertex + drawVertexCount), *copy)) {
 			return;
 		}
 	} else {
-		// Only copy the vertices used by the indices
 		const u8 * data = static_cast<const u8 *>(vertices) + baseVertex * vertexStride(type);
-		if(!bindVertices(type, data, used)) {
+		if(!bindVertices(type, data, drawVertexCount)) {
 			return;
 		}
 		baseVertex = 0;
@@ -2388,6 +2429,8 @@ void VulkanRenderer::setStereoViews(std::vector<StereoView> views, const Vec2i &
 	}
 
 	m_stereoViews = std::move(views);
+	m_stereoVSCache[0] = StereoVSCache();
+	m_stereoVSCache[1] = StereoVSCache();
 
 	if(!m_stereoViews.empty() && size != m_stereoSize) {
 		releaseImageTarget(m_stereoOutput);
@@ -2623,6 +2666,10 @@ void VulkanRenderer::present() {
 	if(PresentToWindow && (m_swapchainDirty || !m_swapchain)) {
 		vkDeviceWaitIdle(m_device);
 		createSwapchain();
+	}
+
+	if(!PresentToWindow && !m_frameActive && !m_upload.recording) {
+		return;
 	}
 
 	beginFrame();

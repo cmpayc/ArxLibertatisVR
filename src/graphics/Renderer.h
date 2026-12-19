@@ -509,6 +509,15 @@ public:
 	
 	//! Mark the following triangle lists as model batches that may be tessellated, until reset
 	virtual void setModelTessellation(bool enabled) { ARX_UNUSED(enabled); }
+
+	//! \return true if the renderer uses per-vertex previous clip positions for motion vectors
+	[[nodiscard]] virtual bool needsMotionVectors() const { return false; }
+
+	//! \return true if the renderer uses per-vertex model normals for lighting, reflections, shadows or tessellation
+	[[nodiscard]] virtual bool needsModelNormals() const { return false; }
+
+	//! Persist any newly compiled GPU pipeline cache to disk on the game thread
+	virtual void savePipelineCache() { }
 	
 	/*!
 	 * Set the lights for per-pixel lighting of world vertices with a non-zero normal.

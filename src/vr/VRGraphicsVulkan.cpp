@@ -71,6 +71,8 @@ public:
 	const char * getExtension() const override { return XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME; }
 	bool isDirect3D11() const override { return false; }
 	bool isVulkan() const override { return true; }
+	bool defersSwapchainRelease() const override { return true; }
+	void submitFrame() override;
 	//! The images are drawn into through a view with the renderer's (non-sRGB) format, see copyToRuntimeImage()
 	XrSwapchainUsageFlags getExtraSwapchainUsage() const override { return XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT; }
 
@@ -79,6 +81,7 @@ public:
 
 	s64 selectColorFormat(const std::vector<s64> & formats) const override;
 	bool enumerateImages(XrSwapchain swapchain, std::vector<u64> & images) override;
+	void releaseSwapchainImages(const std::vector<u64> & images) override;
 	// Vulkan images start at the top
 	bool areImageRectsFromTop(bool metaRuntime) const override { ARX_UNUSED(metaRuntime); return true; }
 	bool isPanelCopyFlipped() const override { return false; }
@@ -314,6 +317,25 @@ bool VRGraphicsVulkan::enumerateImages(XrSwapchain swapchain, std::vector<u64> &
 	return true;
 }
 
+void VRGraphicsVulkan::releaseSwapchainImages(const std::vector<u64> & images) {
+
+	if(images.empty()) {
+		return;
+	}
+
+	if(VulkanRenderer * renderer = getVulkanRenderer()) {
+		std::vector<VkImage> vkImages;
+		vkImages.reserve(images.size());
+		for(u64 image : images) {
+			if(image) {
+				vkImages.push_back(toImage(image));
+			}
+		}
+		renderer->releaseRuntimeImageViews(vkImages);
+	}
+
+}
+
 bool VRGraphicsVulkan::createStereoTarget(const Vec2i & eyeSize) {
 
 	// The renderer creates its stereo scene targets when the scene is drawn
@@ -351,9 +373,6 @@ void VRGraphicsVulkan::copyEyeToImage(size_t eye, u64 image) {
 
 	VulkanRenderer * renderer = getVulkanRenderer();
 	renderer->copyStereoEyeToImage(eye, toImage(image));
-
-	// The image is released next: the copy must be submitted before
-	renderer->submitCommands();
 
 }
 
@@ -423,9 +442,6 @@ void VRGraphicsVulkan::copyUIToImage(u64 image) {
 	VulkanRenderer * renderer = getVulkanRenderer();
 	renderer->copyOutputToImage(toImage(image));
 
-	// The image is released next: the copy must be submitted before
-	renderer->submitCommands();
-
 }
 
 bool VRGraphicsVulkan::copyUIToTexture(Texture * texture, const Rect & area) {
@@ -439,8 +455,13 @@ void VRGraphicsVulkan::copyWindowToImage(u64 image, const Vec2i & windowSize) {
 	VulkanRenderer * renderer = getVulkanRenderer();
 	renderer->copyWindowToImage(toImage(image));
 
-	// The image is released next: the copy must be submitted before
-	renderer->submitCommands();
+}
+
+void VRGraphicsVulkan::submitFrame() {
+
+	if(VulkanRenderer * renderer = getVulkanRenderer()) {
+		renderer->submitCommands();
+	}
 
 }
 
