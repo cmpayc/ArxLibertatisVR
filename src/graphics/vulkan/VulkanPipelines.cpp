@@ -44,7 +44,11 @@
 #include "vsTL.h"
 #include "vsWorld.h"
 #include "vsWorld3.h"
+#include "vsTLSimple.h"
+#include "vsWorldSimple.h"
 #include "psMain.h"
+#include "psSimple.h"
+#include "psCutout.h"
 #include "psMainSampleShading.h"
 #include "vsBlit.h"
 #include "psBlit.h"
@@ -140,6 +144,12 @@ const VkPrimitiveTopology arxToVkPrimitive[] = {
  *
  * The viewport, the scissor rectangle and the depth bias values are dynamic state.
  */
+enum ShaderVariant : unsigned {
+	ShaderFull = 0,
+	ShaderSimple = 1,
+	ShaderCutout = 2
+};
+
 struct PipelineState {
 
 	unsigned vertexType = 0;
@@ -156,13 +166,15 @@ struct PipelineState {
 	VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
 	bool premultipliedAlpha = false; //!< The VR interface layer, see setPremultipliedAlphaOutput()
 	bool stencilMark = false; //!< Set the scene stencil to 1: no effects there, see setSceneEffectsExcluded()
+	ShaderVariant shaderVariant = ShaderFull;
 
 	uint64_t key() const {
 		return uint64_t(vertexType) | (uint64_t(topology) << 2) | (uint64_t(blendSrc) << 5)
 		       | (uint64_t(blendDst) << 9) | (uint64_t(alphaToCoverage) << 13) | (uint64_t(sampleShading) << 14)
 		       | (uint64_t(cull) << 15) | (uint64_t(depthTest) << 16) | (uint64_t(depthWrite) << 17)
 		       | (uint64_t(depthBias) << 18) | (uint64_t(wireframe) << 19) | (uint64_t(samples) << 20)
-		       | (uint64_t(premultipliedAlpha) << 27) | (uint64_t(stencilMark) << 28);
+		       | (uint64_t(premultipliedAlpha) << 27) | (uint64_t(stencilMark) << 28)
+		       | (uint64_t(shaderVariant) << 29);
 	}
 
 	static PipelineState fromKey(uint64_t key) {
@@ -181,6 +193,7 @@ struct PipelineState {
 		state.samples = VkSampleCountFlagBits((key >> 20) & 127);
 		state.premultipliedAlpha = ((key >> 27) & 1) != 0;
 		state.stencilMark = ((key >> 28) & 1) != 0;
+		state.shaderVariant = ShaderVariant((key >> 29) & 3);
 		return state;
 	}
 
@@ -224,9 +237,16 @@ bool VulkanRenderer::createPipelineResources() {
 	m_vertexShaders[VertexTL] = createShaderModule(m_device, spirv_vsTL, sizeof(spirv_vsTL), "vsTL");
 	m_vertexShaders[VertexWorld] = createShaderModule(m_device, spirv_vsWorld, sizeof(spirv_vsWorld), "vsWorld");
 	m_vertexShaders[VertexWorld3] = createShaderModule(m_device, spirv_vsWorld3, sizeof(spirv_vsWorld3), "vsWorld3");
+	m_vertexShadersSimple[VertexTL] = createShaderModule(m_device, spirv_vsTLSimple, sizeof(spirv_vsTLSimple),
+	                                                     "vsTLSimple");
+	m_vertexShadersSimple[VertexWorld] = createShaderModule(m_device, spirv_vsWorldSimple, sizeof(spirv_vsWorldSimple),
+	                                                        "vsWorldSimple");
 	m_pixelShader = createShaderModule(m_device, spirv_psMain, sizeof(spirv_psMain), "psMain");
+	m_pixelShaderSimple = createShaderModule(m_device, spirv_psSimple, sizeof(spirv_psSimple), "psSimple");
+	m_pixelShaderCutout = createShaderModule(m_device, spirv_psCutout, sizeof(spirv_psCutout), "psCutout");
 	if(!m_vertexShaders[VertexTL] || !m_vertexShaders[VertexWorld] || !m_vertexShaders[VertexWorld3]
-	   || !m_pixelShader) {
+	   || !m_vertexShadersSimple[VertexTL] || !m_vertexShadersSimple[VertexWorld]
+	   || !m_pixelShader || !m_pixelShaderSimple || !m_pixelShaderCutout) {
 		return false;
 	}
 	m_blitVertexShader = createShaderModule(m_device, spirv_vsBlit, sizeof(spirv_vsBlit), "vsBlit");
@@ -439,8 +459,16 @@ void VulkanRenderer::releasePipelineResources() {
 		vkDestroyShaderModule(m_device, module, nullptr);
 		module = VK_NULL_HANDLE;
 	}
+	for(VkShaderModule & module : m_vertexShadersSimple) {
+		vkDestroyShaderModule(m_device, module, nullptr);
+		module = VK_NULL_HANDLE;
+	}
 	vkDestroyShaderModule(m_device, m_pixelShader, nullptr);
 	m_pixelShader = VK_NULL_HANDLE;
+	vkDestroyShaderModule(m_device, m_pixelShaderSimple, nullptr);
+	m_pixelShaderSimple = VK_NULL_HANDLE;
+	vkDestroyShaderModule(m_device, m_pixelShaderCutout, nullptr);
+	m_pixelShaderCutout = VK_NULL_HANDLE;
 	vkDestroyShaderModule(m_device, m_pixelShaderSampleShading, nullptr);
 	m_pixelShaderSampleShading = VK_NULL_HANDLE;
 
@@ -460,11 +488,17 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO }
 	};
 	static const char * const vertexEntries[VertexTypeCount] = { "vsTL", "vsWorld", "vsWorld3" };
+	bool simpleShader = (state.shaderVariant != ShaderFull);
+	arx_assert(!simpleShader || state.vertexType != VertexWorld3);
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = m_vertexShaders[state.vertexType];
+	stages[0].module = simpleShader ? m_vertexShadersSimple[state.vertexType] : m_vertexShaders[state.vertexType];
 	stages[0].pName = vertexEntries[state.vertexType];
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-	stages[1].module = state.sampleShading ? m_pixelShaderSampleShading : m_pixelShader;
+	switch(state.shaderVariant) {
+		case ShaderSimple: stages[1].module = m_pixelShaderSimple; break;
+		case ShaderCutout: stages[1].module = m_pixelShaderCutout; break;
+		default: stages[1].module = state.sampleShading ? m_pixelShaderSampleShading : m_pixelShader; break;
+	}
 	stages[1].pName = "psMain";
 
 	VkVertexInputBindingDescription binding = {};
@@ -482,8 +516,9 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 			addAttribute(0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexturedVertex, p));
 			addAttribute(1, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TexturedVertex, color));
 			addAttribute(2, VK_FORMAT_R32G32_SFLOAT, offsetof(TexturedVertex, uv));
-			addAttribute(3, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexturedVertex, prevP));
-			addAttribute(4, VK_FORMAT_R32G32B32_SFLOAT, offsetof(TexturedVertex, normal));
+			if(!simpleShader) {
+				addAttribute(3, VK_FORMAT_R32G32B32_SFLOAT, offsetof(TexturedVertex, normal));
+			}
 			break;
 		}
 		case VertexWorld: {
@@ -491,7 +526,9 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 			addAttribute(0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(SMY_VERTEX, p));
 			addAttribute(1, VK_FORMAT_R8G8B8A8_UNORM, offsetof(SMY_VERTEX, color));
 			addAttribute(2, VK_FORMAT_R32G32_SFLOAT, offsetof(SMY_VERTEX, uv));
-			addAttribute(3, VK_FORMAT_R32G32B32_SFLOAT, offsetof(SMY_VERTEX, normal));
+			if(!simpleShader) {
+				addAttribute(3, VK_FORMAT_R32G32B32_SFLOAT, offsetof(SMY_VERTEX, normal));
+			}
 			break;
 		}
 		case VertexWorld3: {
@@ -572,14 +609,9 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		blend.dstAlphaBlendFactor = coverage ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
 	}
 
-	// The scene targets written by psMain (SV_Target1-3) don't exist yet, see beginRendering()
-	const VkFormat formats[] = { m_colorFormat, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };
-	// Identical states do not need the independentBlend feature
-	const VkPipelineColorBlendAttachmentState blends[] = { blend, blend, blend, blend };
-
 	VkPipelineColorBlendStateCreateInfo colorBlend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
-	colorBlend.attachmentCount = uint32_t(std::size(blends));
-	colorBlend.pAttachments = blends;
+	colorBlend.attachmentCount = 1;
+	colorBlend.pAttachments = &blend;
 
 	const VkDynamicState dynamicStates[] = {
 		VK_DYNAMIC_STATE_VIEWPORT,
@@ -591,8 +623,8 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 	dynamic.pDynamicStates = dynamicStates;
 
 	VkPipelineRenderingCreateInfoKHR rendering = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
-	rendering.colorAttachmentCount = uint32_t(std::size(formats));
-	rendering.pColorAttachmentFormats = formats;
+	rendering.colorAttachmentCount = 1;
+	rendering.pColorAttachmentFormats = &m_colorFormat;
 	rendering.depthAttachmentFormat = m_depthFormat;
 	rendering.stencilAttachmentFormat = m_depthFormat;
 
@@ -694,6 +726,92 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		alphaReference = 0.5f;
 	}
 
+	// Texture stages and material parameters (read before getPipeline() to choose specialized shader variants)
+
+	DescriptorKey descriptors;
+	PSConstants psConstants = {};
+
+	if(!m_defaultSampler) {
+		m_defaultSampler = getSampler(TextureStage::WrapClamp, TextureStage::FilterNearest,
+		                              TextureStage::FilterNearest, false, 0.f);
+	}
+
+	VulkanTexture * stage0Texture = nullptr;
+	for(size_t i = 0; i < TextureStageCount; i++) {
+		VulkanTextureStage * stage = GetTextureStage(i);
+		VulkanTexture * texture = stage->getActiveTexture();
+		if(i == 0) {
+			stage0Texture = texture;
+		}
+		descriptors.views[i] = texture ? texture->view() : m_whiteTexture->view();
+		descriptors.samplers[i] = texture ? stage->getSampler(texture) : m_defaultSampler;
+		psConstants.stages[i][0] = s32(stage->getColorOp());
+		psConstants.stages[i][1] = s32(stage->getAlphaOp());
+		psConstants.stages[i][2] = texture ? 1 : 0;
+	}
+	descriptors.views[3] = m_whiteTexture->view();
+
+	// Material of the main texture, same as the Direct3D 11 backend (without the model tessellation)
+	if(stage0Texture) {
+
+		const TextureMaterial & material = stage0Texture->material();
+
+		// Relief map for normal mapping and parallax mapping of world geometry
+		if(type == VertexWorld && reliefMapsEnabled() && stage0Texture->reliefView()) {
+			descriptors.views[3] = stage0Texture->reliefView();
+			psConstants.stages[0][3] = 1;
+			psConstants.relief[0] = m_normalMapStrength * NormalMapSlopeScale;
+			psConstants.relief[1] = m_parallaxStrength * ParallaxDepthScale;
+		}
+
+		// Highlights from the material of the main texture
+		if((type == VertexWorld || (type == VertexTL && m_drawingScene)) && m_specularStrength > 0.f) {
+			psConstants.specular[0] = material.strength * m_specularStrength * SpecularScale;
+			psConstants.specular[1] = material.exponent;
+			psConstants.specular[2] = material.metallic;
+			psConstants.specular[3] = m_specularStrength * SpecularScale;
+			// Metal and leather parts of armor in the 3D scene
+			if(type == VertexTL) {
+				psConstants.material[0] = material.metalParts;
+				psConstants.material[1] = material.leather;
+			}
+		}
+
+		// Lava glows and flows in the 3D scene
+		if((type == VertexWorld || type == VertexTL) && m_drawingScene && material.glow > 0.f) {
+			psConstants.effect[0] = m_effectTime;
+			psConstants.effect[1] = material.glow;
+		}
+		// Ice looks deep, cold and sparkles in the 3D scene, crystals and gems (also items) look clear and deep
+		if(type == VertexWorld && m_drawingScene) {
+			psConstants.effect[2] = material.ice;
+		}
+		if((type == VertexWorld || type == VertexTL) && m_drawingScene) {
+			psConstants.effect[3] = material.crystal;
+		}
+
+	}
+
+	// Water is drawn without normals, with an animated texture
+	if(type == VertexWorld3 && m_waterSurface) {
+		psConstants.specular[0] = WaterMaterial.strength * m_specularStrength * SpecularScale;
+		psConstants.specular[1] = WaterMaterial.exponent;
+		psConstants.specular[2] = WaterMaterial.metallic;
+		psConstants.surface[2] = 1.f;
+	}
+
+	psConstants.fogColor[0] = m_fogColor.r;
+	psConstants.fogColor[1] = m_fogColor.g;
+	psConstants.fogColor[2] = m_fogColor.b;
+	psConstants.fogColor[3] = m_fogColor.a;
+	psConstants.fogParams[0] = m_fogStart;
+	psConstants.fogParams[1] = m_fogEnd;
+	psConstants.fogParams[2] = m_state.getFog() ? 1.f : 0.f;
+	psConstants.fogParams[3] = alphaReference;
+	psConstants.surface[1] = m_state.isBlendEnabled() ? 1.f : 0.f;
+	// Models are already lit in their vertex colors and only get highlights
+	psConstants.surface[3] = (type == VertexTL) ? 1.f : 0.f;
+
 	// Pipeline
 
 	PipelineState state;
@@ -711,6 +829,18 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	state.samples = samples;
 	state.premultipliedAlpha = m_premultipliedAlpha && !m_inScene;
 	state.stencilMark = stencilMark;
+
+	bool useSimple = (type != VertexWorld3 && !state.sampleShading
+	                  && psConstants.stages[0][3] == 0
+	                  && psConstants.stages[1][2] == 0 && psConstants.stages[2][2] == 0
+	                  && psConstants.specular[0] == 0.f && psConstants.material[0] == 0.f
+	                  && psConstants.effect[1] == 0.f && psConstants.effect[2] == 0.f && psConstants.effect[3] == 0.f
+	                  && !(m_pixelLighting && type == VertexWorld));
+	if(useSimple) {
+		state.shaderVariant = (alphaTest == TestNone) ? ShaderSimple : ShaderCutout;
+	} else {
+		state.shaderVariant = ShaderFull;
+	}
 
 	uint64_t pipelineKey = state.key();
 	if(!m_boundPipeline || pipelineKey != m_boundPipelineKey) {
@@ -788,10 +918,8 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		};
 
 		auto fill = [](VSConstants & constants, const glm::mat4x4 & transform, const glm::mat4x4 & view,
-		               const glm::mat4x4 & projection, const glm::mat4x4 & modelToWorld) {
+		               const glm::mat4x4 & modelToWorld) {
 			std::memcpy(constants.transform, &transform, sizeof(constants.transform));
-			std::memcpy(constants.prevTransform, &transform, sizeof(constants.prevTransform));
-			std::fill(std::begin(constants.jitter), std::end(constants.jitter), 0.f);
 			// The view matrix is a rotation and translation
 			Vec3f camera = -(glm::transpose(glm::mat3(view)) * Vec3f(view[3]));
 			constants.camera[0] = camera.x;
@@ -799,8 +927,6 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			constants.camera[2] = camera.z;
 			constants.camera[3] = 0.f;
 			std::memcpy(constants.modelToWorld, &modelToWorld, sizeof(constants.modelToWorld));
-			glm::mat4x4 worldToClip = projection * view;
-			std::memcpy(constants.worldToClip, &worldToClip, sizeof(constants.worldToClip));
 		};
 
 		if(stereo) {
@@ -829,7 +955,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 					// Pre-transformed vertices are re-projected from the center camera into the eye
 					glm::mat4x4 transform = (type == VertexTL) ? view.screenToClip : view.projection * view.view;
 					VSConstants constants;
-					fill(constants, transform, view.view, view.projection, modelToWorld);
+					fill(constants, transform, view.view, modelToWorld);
 					std::memcpy(static_cast<u8 *>(m_vsConstants.data) + eye * stride, &constants, sizeof(VSConstants));
 					m_stereoVSOffsets[eye] = uint32_t(m_vsConstants.offset + eye * stride);
 				}
@@ -844,7 +970,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			glm::mat4x4 modelToWorld = getModelToWorld();
 			glm::mat4x4 transform = (type == VertexTL) ? screenTransform() : m_projection * m_view;
 			VSConstants constants;
-			fill(constants, transform, m_view, m_projection, modelToWorld);
+			fill(constants, transform, m_view, modelToWorld);
 			if(!m_vsConstants.buffer || !m_vsConstantsValid
 			   || std::memcmp(&m_vsConstantsData, &constants, sizeof(constants)) != 0) {
 				if(!allocate(m_frames[m_frameIndex].constants, sizeof(VSConstants), alignment, m_vsConstants)) {
@@ -857,97 +983,14 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		}
 	}
 
-	DescriptorKey descriptors;
-
-	{
-		PSConstants constants = {};
-
-		if(!m_defaultSampler) {
-			m_defaultSampler = getSampler(TextureStage::WrapClamp, TextureStage::FilterNearest,
-			                              TextureStage::FilterNearest, false, 0.f);
+	if(!m_psConstants.buffer || !m_psConstantsValid
+	   || std::memcmp(&m_psConstantsData, &psConstants, sizeof(psConstants)) != 0) {
+		if(!allocate(m_frames[m_frameIndex].constants, sizeof(psConstants), alignment, m_psConstants)) {
+			return false;
 		}
-
-		for(size_t i = 0; i < TextureStageCount; i++) {
-			VulkanTextureStage * stage = GetTextureStage(i);
-			VulkanTexture * texture = stage->getActiveTexture();
-			descriptors.views[i] = texture ? texture->view() : m_whiteTexture->view();
-			descriptors.samplers[i] = texture ? stage->getSampler(texture) : m_defaultSampler;
-			constants.stages[i][0] = s32(stage->getColorOp());
-			constants.stages[i][1] = s32(stage->getAlphaOp());
-			constants.stages[i][2] = texture ? 1 : 0;
-		}
-		descriptors.views[3] = m_whiteTexture->view();
-
-		// Material of the main texture, same as the Direct3D 11 backend (without the model tessellation)
-		if(VulkanTexture * texture = GetTextureStage(0)->getActiveTexture()) {
-
-			const TextureMaterial & material = texture->material();
-
-			// Relief map for normal mapping and parallax mapping of world geometry
-			if(type == VertexWorld && reliefMapsEnabled() && texture->reliefView()) {
-				descriptors.views[3] = texture->reliefView();
-				constants.stages[0][3] = 1;
-				constants.relief[0] = m_normalMapStrength * NormalMapSlopeScale;
-				constants.relief[1] = m_parallaxStrength * ParallaxDepthScale;
-			}
-
-			// Highlights from the material of the main texture
-			if((type == VertexWorld || (type == VertexTL && m_drawingScene)) && m_specularStrength > 0.f) {
-				constants.specular[0] = material.strength * m_specularStrength * SpecularScale;
-				constants.specular[1] = material.exponent;
-				constants.specular[2] = material.metallic;
-				constants.specular[3] = m_specularStrength * SpecularScale;
-				// Metal and leather parts of armor in the 3D scene
-				if(type == VertexTL) {
-					constants.material[0] = material.metalParts;
-					constants.material[1] = material.leather;
-				}
-			}
-
-			// Lava glows and flows in the 3D scene
-			if((type == VertexWorld || type == VertexTL) && m_drawingScene && material.glow > 0.f) {
-				constants.effect[0] = m_effectTime;
-				constants.effect[1] = material.glow;
-			}
-			// Ice looks deep, cold and sparkles in the 3D scene, crystals and gems (also items) look clear and deep
-			if(type == VertexWorld && m_drawingScene) {
-				constants.effect[2] = material.ice;
-			}
-			if((type == VertexWorld || type == VertexTL) && m_drawingScene) {
-				constants.effect[3] = material.crystal;
-			}
-
-		}
-
-		// Water is drawn without normals, with an animated texture
-		if(type == VertexWorld3 && m_waterSurface) {
-			constants.specular[0] = WaterMaterial.strength * m_specularStrength * SpecularScale;
-			constants.specular[1] = WaterMaterial.exponent;
-			constants.specular[2] = WaterMaterial.metallic;
-			constants.surface[2] = 1.f;
-		}
-
-		constants.fogColor[0] = m_fogColor.r;
-		constants.fogColor[1] = m_fogColor.g;
-		constants.fogColor[2] = m_fogColor.b;
-		constants.fogColor[3] = m_fogColor.a;
-		constants.fogParams[0] = m_fogStart;
-		constants.fogParams[1] = m_fogEnd;
-		constants.fogParams[2] = m_state.getFog() ? 1.f : 0.f;
-		constants.fogParams[3] = alphaReference;
-		constants.surface[1] = m_state.isBlendEnabled() ? 1.f : 0.f;
-		// Models are already lit in their vertex colors and only get highlights
-		constants.surface[3] = (type == VertexTL) ? 1.f : 0.f;
-
-		if(!m_psConstants.buffer || !m_psConstantsValid
-		   || std::memcmp(&m_psConstantsData, &constants, sizeof(constants)) != 0) {
-			if(!allocate(m_frames[m_frameIndex].constants, sizeof(constants), alignment, m_psConstants)) {
-				return false;
-			}
-			std::memcpy(m_psConstants.data, &constants, sizeof(constants));
-			m_psConstantsData = constants;
-			m_psConstantsValid = true;
-		}
+		std::memcpy(m_psConstants.data, &psConstants, sizeof(psConstants));
+		m_psConstantsData = psConstants;
+		m_psConstantsValid = true;
 	}
 
 	// The lights of the frame, copied once per frame and again when they change

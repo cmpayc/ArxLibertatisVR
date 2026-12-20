@@ -202,11 +202,18 @@ void PopAllTriangleListOpaque(RenderState baseState, bool clear) {
 	
 	GRenderer->setModelTessellation(true);
 	
-	// TODO sort texture list according to material properties to reduce state changes
-	TextureContainer * pTex = GetTextureList();
-	while(pTex) {
-		PopOneTriangleList(baseState, pTex, clear);
-		pTex = pTex->m_pNext;
+	// Draw solid materials before alpha cutouts so opaque geometry populates depth/LRZ first
+	for(bool alphaCutout : { false, true }) {
+		TextureContainer * pTex = GetTextureList();
+		while(pTex) {
+			if(!pTex->m_modelBatch[BatchBucket_Opaque].empty()) {
+				bool cutout = pTex->m_pTexture && pTex->m_pTexture->hasAlpha();
+				if(cutout == alphaCutout) {
+					PopOneTriangleList(baseState, pTex, clear);
+				}
+			}
+			pTex = pTex->m_pNext;
+		}
 	}
 	
 	GRenderer->setModelTessellation(false);

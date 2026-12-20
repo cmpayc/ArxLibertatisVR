@@ -1380,7 +1380,7 @@ static void ARX_PORTALS_Frustrum_RenderRoomTCullSoft(RoomHandle roomIndex, const
 	
 }
 
-static void BackgroundRenderOpaque(RoomHandle roomIndex) {
+static void BackgroundRenderOpaque(RoomHandle roomIndex, bool alphaCutout) {
 	
 	ARX_PROFILE_FUNC();
 	
@@ -1393,10 +1393,15 @@ static void BackgroundRenderOpaque(RoomHandle roomIndex) {
 			continue;
 		}
 		
+		bool cutout = material.m_pTexture && material.m_pTexture->hasAlpha();
+		if(cutout != alphaCutout) {
+			continue;
+		}
+		
 		GRenderer->SetTexture(0, &material);
 		
 		RenderState baseState = render3D();
-		baseState.setAlphaCutout(material.m_pTexture && material.m_pTexture->hasAlpha());
+		baseState.setAlphaCutout(cutout);
 		UseRenderState state(baseState);
 		
 		if(material.userflags & POLY_METAL) {
@@ -1614,8 +1619,12 @@ void ARX_SCENE_Render() {
 	
 	if(g_rooms) {
 		ARX_VR_PERF(VRPerfBackground);
+		// Draw solid room geometry across all visible rooms before alpha cutouts to maximize Early-Z / LRZ
 		for(RoomHandle room : g_rooms->visibleRooms) {
-			BackgroundRenderOpaque(room);
+			BackgroundRenderOpaque(room, false);
+		}
+		for(RoomHandle room : g_rooms->visibleRooms) {
+			BackgroundRenderOpaque(room, true);
 		}
 	}
 	

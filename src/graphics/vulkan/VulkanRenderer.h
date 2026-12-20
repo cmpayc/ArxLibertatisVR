@@ -303,6 +303,22 @@ private:
 		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 	};
 
+	enum RenderTargetSlot {
+		TargetWindow,
+		TargetScene,
+		TargetOutput,
+		TargetCount
+	};
+
+	struct PendingClear {
+		bool color = false;
+		bool depth = false;
+		bool stencil = false;
+		VkClearColorValue colorValue = {};
+		float depthValue = 1.f;
+		uint32_t stencilValue = 0;
+	};
+
 	//! Host-visible memory for data used by one frame, grows by adding chunks
 	struct RingBuffer {
 		struct Chunk {
@@ -362,11 +378,8 @@ private:
 	// Same layout as the constant buffers in D3D11Shaders.h (-fvk-use-dx-layout keeps the Direct3D packing rules)
 	struct VSConstants {
 		float transform[16];
-		float jitter[4];
 		float camera[4]; // World position of the camera
 		float modelToWorld[16]; // From pre-transformed model vertices to world space, for per-pixel highlights
-		float worldToClip[16]; // From world space to clip space in the 3D scene, for tessellated models
-		float prevTransform[16]; // Like transform for the positions of the previous frame (differs for VR eyes)
 	};
 
 	struct PSConstants {
@@ -499,6 +512,9 @@ private:
 
 	//! \return true while the 3D scene is drawn into the stereo target
 	bool stereoActive() const { return m_inScene && !m_stereoViews.empty(); }
+	RenderTargetSlot currentTargetSlot() const {
+		return m_inScene ? TargetScene : m_outputActive ? TargetOutput : TargetWindow;
+	}
 	//! The size of the target that is rendered into
 	Vec2i targetSize() const { return m_inScene ? m_sceneSize : m_outputActive ? m_outputSize : m_size; }
 	//! Record a draw once, or once for each eye of the stereo scene with its constants and viewport
@@ -528,7 +544,10 @@ private:
 	void endFrame(VkSemaphore wait, VkPipelineStageFlags waitStage, VkSemaphore signal);
 	void beginRendering();
 	void endRendering();
-	void transition(ImageTarget & target, VkImageLayout layout, VkImageAspectFlags aspect);
+	void flushPendingClear(RenderTargetSlot slot);
+	//! \param waitStage for an image guarded by a semaphore: the stage at which the submit waits for it
+	void transition(ImageTarget & target, VkImageLayout layout, VkImageAspectFlags aspect,
+	                VkPipelineStageFlags waitStage = 0);
 
 	SDL_Window * m_window;
 
@@ -569,6 +588,7 @@ private:
 	// The 3D scene, rendered at a lower resolution, see beginScene()
 	float m_sceneScale;
 	bool m_inScene;
+	bool m_scenePassStarted = false; //!< Since beginScene(), the scene pass is never resumed (see beginRendering)
 	Vec2i m_sceneSize;
 	ImageTarget m_sceneColor;
 	ImageTarget m_sceneDepth;
@@ -576,7 +596,7 @@ private:
 	//! The stencil of m_sceneDepth, sampled by the effects: 1 where they are left out (see setSceneEffectsExcluded)
 	VkImageView m_sceneStencilView = VK_NULL_HANDLE;
 	bool m_sceneEffectsExcluded = false; //!< The draws mark their pixels in the scene stencil
-	bool m_clearSceneStencil = false; //!< The next rendering of the scene clears its stencil, see beginScene()
+	PendingClear m_pendingClear[TargetCount]; //!< Deferred full-target clears folded into VK_ATTACHMENT_LOAD_OP_CLEAR
 	VkSampleCountFlagBits m_sceneSamples;
 	VkSampleCountFlagBits m_stereoSamples; //!< For the VR stereo scene, independent of the window
 	VkSampleCountFlags m_stereoSampleCounts = 0; //!< Supported by the stereo scene targets
@@ -616,7 +636,10 @@ private:
 
 	// Shaders and pipelines
 	VkShaderModule m_vertexShaders[VertexTypeCount];
+	VkShaderModule m_vertexShadersSimple[VertexTypeCount];
 	VkShaderModule m_pixelShader;
+	VkShaderModule m_pixelShaderSimple;
+	VkShaderModule m_pixelShaderCutout;
 	VkShaderModule m_pixelShaderSampleShading;
 	VkDescriptorSetLayout m_descriptorSetLayout;
 	VkPipelineLayout m_pipelineLayout;

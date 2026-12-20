@@ -102,19 +102,68 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBits
                                              const VkDebugUtilsMessengerCallbackDataEXT * data, void * user) {
 	ARX_UNUSED(types), ARX_UNUSED(user);
 	const char * id = data->pMessageIdName ? data->pMessageIdName : "";
-	/*
-	 * psMain writes the scene targets (SV_Target1-3) also when they are not bound, these writes are discarded by the
-	 * attachments without an image (see VulkanRenderer::beginRendering)
-	 */
-	if(std::strcmp(id, "Undefined-Value-ShaderOutputNotConsumed-DynamicRendering") == 0) {
-		return VK_FALSE;
-	}
 	if(severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
 		LogError << "Vulkan: [" << id << "] " << data->pMessage;
 	} else {
 		LogWarning << "Vulkan: [" << id << "] " << data->pMessage;
 	}
 	return VK_FALSE;
+}
+
+struct LayoutSync {
+	VkPipelineStageFlags stage;
+	VkAccessFlags access;
+};
+
+LayoutSync srcLayoutSync(VkImageLayout layout) {
+	switch(layout) {
+		case VK_IMAGE_LAYOUT_UNDEFINED:
+			return { VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0 };
+		case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+			return { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT };
+		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+			return { VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+			         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT };
+		case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+			return { VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0 };
+		case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+			return { VK_PIPELINE_STAGE_TRANSFER_BIT, 0 };
+		case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+			return { VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT };
+		case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+			return { VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0 };
+		default:
+			return { VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT };
+	}
+}
+
+LayoutSync dstLayoutSync(VkImageLayout layout) {
+	switch(layout) {
+		case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+			return { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT };
+		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+			return { VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+			         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT };
+		case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+			return { VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT };
+		case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+			return { VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT };
+		case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+			return { VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT };
+		case VK_IMAGE_LAYOUT_PRESENT_SRC_KHR:
+			return { VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0 };
+		default:
+			return { VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+	}
+}
+
+bool isWriteLayout(VkImageLayout layout) {
+	return layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+	       || layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+	       || layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 }
 
 } // anonymous namespace
@@ -170,7 +219,10 @@ VulkanRenderer::VulkanRenderer()
 	, m_fogStart(0.f)
 	, m_fogEnd(0.f)
 	, m_vertexShaders()
+	, m_vertexShadersSimple()
 	, m_pixelShader(VK_NULL_HANDLE)
+	, m_pixelShaderSimple(VK_NULL_HANDLE)
+	, m_pixelShaderCutout(VK_NULL_HANDLE)
 	, m_pixelShaderSampleShading(VK_NULL_HANDLE)
 	, m_descriptorSetLayout(VK_NULL_HANDLE)
 	, m_pipelineLayout(VK_NULL_HANDLE)
@@ -969,6 +1021,9 @@ bool VulkanRenderer::createImageTarget(ImageTarget & target, VkFormat format, Vk
 	VmaAllocationCreateInfo allocation = {};
 	allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	allocation.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	if((usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0) {
+		allocation.preferredFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+	}
 
 	if(!checkVk(vmaCreateImage(m_allocator, &image, &allocation, &target.image, &target.allocation, nullptr),
 	            "vmaCreateImage")) {
@@ -1042,6 +1097,7 @@ void VulkanRenderer::releaseSizeDependentResources() {
 
 	endRendering();
 
+	m_pendingClear[TargetWindow] = PendingClear();
 	releaseImageTarget(m_colorTarget);
 	releaseImageTarget(m_depthTarget);
 
@@ -1053,19 +1109,23 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 
 	releaseSceneTargets();
 
-	// The multisampled scene is resolved at the end of rendering into an image that is sampled by the effects
+	// The multisampled scene is resolved in-pass into m_sceneResolved and stays in tile memory on tiled GPUs
 	VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	if(samples == VK_SAMPLE_COUNT_1_BIT) {
 		usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	} else {
+		usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 	}
-	// The effects read the stencil of the scene, if the depth format can be sampled (see setSceneEffectsExcluded)
-	VkFormatProperties depthProperties;
-	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_depthFormat, &depthProperties);
-	bool sampledStencil = (depthProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
-	VkImageUsageFlags depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-	if(sampledStencil) {
-		depthUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	// Only bloom samples the scene stencil (see setSceneEffectsExcluded); otherwise keep depth/stencil transient
+	bool sampledStencil = false;
+	if(m_bloom) {
+		VkFormatProperties depthProperties;
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_depthFormat, &depthProperties);
+		sampledStencil = (depthProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
 	}
+	VkImageUsageFlags depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+	                               | (sampledStencil ? VK_IMAGE_USAGE_SAMPLED_BIT
+	                                                 : VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
 	if(!createImageTarget(m_sceneColor, m_colorFormat, usage, VK_IMAGE_ASPECT_COLOR_BIT, size, samples)
 	   || !createImageTarget(m_sceneDepth, m_depthFormat, depthUsage,
 	                         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, size, samples)
@@ -1088,7 +1148,7 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 			m_sceneStencilView = VK_NULL_HANDLE;
 		}
 	}
-	if(!m_sceneStencilView) {
+	if(m_bloom && !m_sceneStencilView) {
 		LogWarning << "Vulkan scene stencil cannot be sampled: the held book gets the effects";
 	}
 
@@ -1120,6 +1180,8 @@ void VulkanRenderer::releaseSceneTargets() {
 		m_inScene = false;
 		invalidateBoundState();
 	}
+
+	m_pendingClear[TargetScene] = PendingClear();
 
 	if(m_sceneStencilView) {
 		VkDevice device = m_device;
@@ -1216,8 +1278,10 @@ void VulkanRenderer::beginScene() {
 	endRendering();
 
 	m_inScene = true;
+	m_scenePassStarted = false;
 	// No pixels without effects yet (see setSceneEffectsExcluded)
-	m_clearSceneStencil = true;
+	m_pendingClear[TargetScene].stencil = true;
+	m_pendingClear[TargetScene].stencilValue = 0;
 	invalidateBoundState();
 
 }
@@ -1231,10 +1295,13 @@ void VulkanRenderer::endScene() {
 		return;
 	}
 
+	flushPendingClear(TargetScene);
+
 	// Resolves the multisampled scene, see beginRendering()
 	endRendering();
 
 	m_inScene = false;
+	m_pendingClear[TargetScene] = PendingClear();
 	invalidateBoundState();
 
 	ImageTarget & scene = m_sceneResolved.image ? m_sceneResolved : m_sceneColor;
@@ -1410,19 +1477,26 @@ void VulkanRenderer::endFrame(VkSemaphore wait, VkPipelineStageFlags waitStage, 
 
 }
 
-void VulkanRenderer::transition(ImageTarget & target, VkImageLayout layout, VkImageAspectFlags aspect) {
+void VulkanRenderer::transition(ImageTarget & target, VkImageLayout layout, VkImageAspectFlags aspect,
+                                VkPipelineStageFlags waitStage) {
 
-	if(target.layout == layout) {
+	if(target.layout == layout && !isWriteLayout(layout)) {
 		return;
 	}
 
 	// After submitCommands() (copies into the OpenXR images) the frame continues in a new command buffer
 	beginFrame();
 
-	// TODO use precise stages and access masks once the renderer is complete
+	LayoutSync src = srcLayoutSync(target.layout);
+	if(waitStage) {
+		// Chain with the semaphore wait of the submit, TOP_OF_PIPE would not be ordered after it
+		src.stage = (target.layout == VK_IMAGE_LAYOUT_UNDEFINED) ? waitStage : (src.stage | waitStage);
+	}
+	LayoutSync dst = dstLayoutSync(layout);
+
 	VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-	barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-	barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+	barrier.srcAccessMask = src.access;
+	barrier.dstAccessMask = dst.access;
 	barrier.oldLayout = target.layout;
 	barrier.newLayout = layout;
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
@@ -1430,10 +1504,46 @@ void VulkanRenderer::transition(ImageTarget & target, VkImageLayout layout, VkIm
 	barrier.image = target.image;
 	barrier.subresourceRange = { aspect, 0, 1, 0, 1 };
 
-	vkCmdPipelineBarrier(m_frames[m_frameIndex].commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-	                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+	vkCmdPipelineBarrier(m_frames[m_frameIndex].commands, src.stage, dst.stage, 0, 0, nullptr, 0, nullptr, 1,
+	                     &barrier);
 
 	target.layout = layout;
+
+}
+
+void VulkanRenderer::flushPendingClear(RenderTargetSlot slot) {
+
+	PendingClear & pending = m_pendingClear[slot];
+	if(!pending.color && !(slot == TargetScene && m_sceneStencilView != VK_NULL_HANDLE && pending.stencil)) {
+		return;
+	}
+
+	if(slot == currentTargetSlot()) {
+		arx_assert(!m_renderingActive);
+		beginRendering();
+		endRendering();
+		return;
+	}
+
+	endRendering();
+
+	bool savedInScene = m_inScene;
+	bool savedOutputActive = m_outputActive;
+	m_inScene = (slot == TargetScene);
+	m_outputActive = (slot == TargetOutput);
+
+	bool hasTarget = (slot == TargetScene) ? (m_sceneColor.image != VK_NULL_HANDLE)
+	               : (slot == TargetOutput) ? (m_outputColor.image != VK_NULL_HANDLE)
+	               : (m_colorTarget.image != VK_NULL_HANDLE);
+	if(hasTarget) {
+		beginRendering();
+		endRendering();
+	} else {
+		pending = PendingClear();
+	}
+
+	m_inScene = savedInScene;
+	m_outputActive = savedOutputActive;
 
 }
 
@@ -1445,34 +1555,83 @@ void VulkanRenderer::beginRendering() {
 
 	beginFrame();
 
+	if(m_inScene) {
+		// The scene must stay a single pass: resuming it would discard the multisampled color and clear the depth
+		arx_assert(!m_scenePassStarted);
+		m_scenePassStarted = true;
+	}
+
 	// The 3D scene has its own targets (see beginScene), the VR interface layer too (see setOutputTargetActive)
 	bool output = !m_inScene && m_outputActive;
+	RenderTargetSlot slot = currentTargetSlot();
 	ImageTarget & colorTarget = m_inScene ? m_sceneColor : output ? m_outputColor : m_colorTarget;
 	ImageTarget & depthTarget = m_inScene ? m_sceneDepth : output ? m_outputDepth : m_depthTarget;
 	ImageTarget & resolveTarget = m_inScene ? m_sceneResolved : m_outputResolved;
 	Vec2i size = m_inScene ? m_sceneSize : output ? m_outputSize : m_size;
-
-	transition(colorTarget, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
-	transition(depthTarget, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-	           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
 	bool resolve = (m_inScene || output) && resolveTarget.image;
+
+	VkImageLayout colorOldLayout = colorTarget.layout;
+	VkImageLayout depthOldLayout = depthTarget.layout;
+
+	// Batch layout transitions and cross-frame WAW/RAW barriers for single-buffered attachments
+	VkImageMemoryBarrier barriers[3];
+	uint32_t barrierCount = 0;
+	VkPipelineStageFlags srcStage = 0;
+	VkPipelineStageFlags dstStage = 0;
+	auto addTransition = [&](ImageTarget & target, VkImageLayout newLayout, VkImageAspectFlags aspect) {
+		if(target.layout == newLayout && !isWriteLayout(newLayout)) {
+			return;
+		}
+		LayoutSync src = srcLayoutSync(target.layout);
+		LayoutSync dst = dstLayoutSync(newLayout);
+		srcStage |= src.stage;
+		dstStage |= dst.stage;
+		VkImageMemoryBarrier & barrier = barriers[barrierCount++];
+		barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+		barrier.srcAccessMask = src.access;
+		barrier.dstAccessMask = dst.access;
+		barrier.oldLayout = target.layout;
+		barrier.newLayout = newLayout;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image = target.image;
+		barrier.subresourceRange = { aspect, 0, 1, 0, 1 };
+		target.layout = newLayout;
+	};
+	addTransition(colorTarget, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+	addTransition(depthTarget, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+	              VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
 	if(resolve) {
-		transition(resolveTarget, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+		addTransition(resolveTarget, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+	}
+	if(barrierCount > 0) {
+		if(srcStage != VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) {
+			srcStage &= ~VkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+		}
+		vkCmdPipelineBarrier(m_frames[m_frameIndex].commands, srcStage, dstStage, 0, 0, nullptr, 0, nullptr,
+		                     barrierCount, barriers);
 	}
 
-	/*
-	 * psMain also writes the motion, surface and shading targets of the 3D scene (SV_Target1-3), these writes are
-	 * discarded by attachments without an image
-	 */
-	VkRenderingAttachmentInfoKHR colors[4];
-	for(VkRenderingAttachmentInfoKHR & attachment : colors) {
-		attachment = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
-	}
-	VkRenderingAttachmentInfoKHR & color = colors[0];
+	PendingClear pending = m_pendingClear[slot];
+	m_pendingClear[slot] = PendingClear();
+
+	// The multisampled scene is resolved in-pass and never resumed; output color can be resumed after captureHeldPanel
+	bool colorTransient = m_inScene && resolve;
+	// Scene depth without bloom and UI depth are transient (never stored); never LOAD_OP_LOAD a discarded target
+	bool depthTransient = (m_inScene && !m_sceneStencilView) || output;
+
+	VkRenderingAttachmentInfoKHR color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
 	color.imageView = colorTarget.view;
 	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-	color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	if(pending.color) {
+		color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		color.clearValue.color = pending.colorValue;
+	} else if(colorTransient || colorOldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+		color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	} else {
+		color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	}
+	color.storeOp = colorTransient ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
 	if(resolve) {
 		// Resolving while rendering keeps the samples in tile memory on tiled GPUs
 		color.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
@@ -1483,22 +1642,26 @@ void VulkanRenderer::beginRendering() {
 	VkRenderingAttachmentInfoKHR depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
 	depth.imageView = depthTarget.view;
 	depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-	depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-	depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	depth.storeOp = depthTransient ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
 
-	// The stencil of the scene starts without marked pixels, the depth is cleared by the game
-	VkRenderingAttachmentInfoKHR stencil = depth;
-	if(m_inScene && m_clearSceneStencil) {
-		stencil.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-		stencil.clearValue.depthStencil = { 1.f, 0 };
-		m_clearSceneStencil = false;
+	// Pair depth and stencil CLEAR together on packed D24S8 to keep tile fast-clear and full-tile discard on Adreno
+	bool clearDepthStencil = depthTransient || m_inScene || pending.depth || pending.stencil
+	                         || depthOldLayout == VK_IMAGE_LAYOUT_UNDEFINED;
+	if(clearDepthStencil) {
+		depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		depth.clearValue.depthStencil = { pending.depth ? pending.depthValue : 1.f,
+		                                  pending.stencil ? pending.stencilValue : 0 };
+	} else {
+		depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 	}
+
+	VkRenderingAttachmentInfoKHR stencil = depth;
 
 	VkRenderingInfoKHR info = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
 	info.renderArea = { { 0, 0 }, { uint32_t(size.x), uint32_t(size.y) } };
 	info.layerCount = 1;
-	info.colorAttachmentCount = uint32_t(std::size(colors));
-	info.pColorAttachments = colors;
+	info.colorAttachmentCount = 1;
+	info.pColorAttachments = &color;
 	info.pDepthAttachment = &depth;
 	info.pStencilAttachment = &stencil;
 
@@ -1694,6 +1857,52 @@ void VulkanRenderer::Clear(BufferFlags bufferFlags, Color clearColor, float clea
 		return;
 	}
 
+	if(nrects != 0 && stereoActive()) {
+		/*
+		 * Screen rectangles do not map to the stereo views, and clearing the whole target instead would erase the
+		 * scene (cinematic borders clear the depth buffer to 0). These are only used for letterboxing.
+		 */
+		return;
+	}
+
+	// Defer full-target clears outside an active pass so beginRendering() folds them into VK_ATTACHMENT_LOAD_OP_CLEAR
+	if(nrects == 0 && !m_renderingActive) {
+		PendingClear & pending = m_pendingClear[currentTargetSlot()];
+		if(bufferFlags & ColorBuffer) {
+			Color4f color(clearColor);
+			pending.color = true;
+			pending.colorValue = { { color.r, color.g, color.b, color.a } };
+		}
+		if(bufferFlags & DepthBuffer) {
+			pending.depth = true;
+			pending.depthValue = clearDepth;
+			pending.stencil = true;
+			pending.stencilValue = 0;
+		}
+		return;
+	}
+
+	Vec2i size = targetSize();
+	Rect bounds(size.x, size.y);
+
+	std::vector<VkClearRect> rects;
+	if(nrects == 0) {
+		rects.push_back({ { { 0, 0 }, { uint32_t(size.x), uint32_t(size.y) } }, 0, 1 });
+	} else {
+		rects.reserve(nrects);
+		for(size_t i = 0; i < nrects; i++) {
+			// The rectangles are in window pixels, also for the scaled scene
+			Rect r = toTargetRect(rect[i]) & bounds;
+			if(r.isValid() && r.width() > 0 && r.height() > 0) {
+				rects.push_back({ { { r.left, r.top }, { uint32_t(r.width()), uint32_t(r.height()) } }, 0, 1 });
+			}
+		}
+	}
+
+	if(rects.empty()) {
+		return;
+	}
+
 	beginRendering();
 
 	Color4f color(clearColor);
@@ -1713,33 +1922,7 @@ void VulkanRenderer::Clear(BufferFlags bufferFlags, Color clearColor, float clea
 		attachment.clearValue.depthStencil = { clearDepth, 0 };
 	}
 
-	Vec2i size = targetSize();
-	Rect bounds(size.x, size.y);
-
-	if(nrects != 0 && stereoActive()) {
-		/*
-		 * Screen rectangles do not map to the stereo views, and clearing the whole target instead would erase the
-		 * scene (cinematic borders clear the depth buffer to 0). These are only used for letterboxing.
-		 */
-		return;
-	}
-
-	std::vector<VkClearRect> rects;
-	if(nrects == 0) {
-		rects.push_back({ { { 0, 0 }, { uint32_t(size.x), uint32_t(size.y) } }, 0, 1 });
-	} else {
-		for(size_t i = 0; i < nrects; i++) {
-			// The rectangles are in window pixels, also for the scaled scene
-			Rect r = toTargetRect(rect[i]) & bounds;
-			if(r.isValid() && r.width() > 0 && r.height() > 0) {
-				rects.push_back({ { { r.left, r.top }, { uint32_t(r.width()), uint32_t(r.height()) } }, 0, 1 });
-			}
-		}
-	}
-
-	if(!rects.empty()) {
-		vkCmdClearAttachments(m_frames[m_frameIndex].commands, count, attachments, uint32_t(rects.size()), rects.data());
-	}
+	vkCmdClearAttachments(m_frames[m_frameIndex].commands, count, attachments, uint32_t(rects.size()), rects.data());
 
 }
 
@@ -2302,6 +2485,7 @@ bool VulkanRenderer::getSnapshot(Image & image) {
 	 */
 	beginFrame();
 	endRendering();
+	flushPendingClear(TargetWindow);
 
 	uint32_t width = uint32_t(m_size.x);
 	uint32_t height = uint32_t(m_size.y);
@@ -2426,6 +2610,7 @@ void VulkanRenderer::setStereoViews(std::vector<StereoView> views, const Vec2i &
 		endRendering();
 		m_inScene = false;
 		m_drawingScene = false;
+		m_pendingClear[TargetScene] = PendingClear();
 	}
 
 	m_stereoViews = std::move(views);
@@ -2454,7 +2639,8 @@ bool VulkanRenderer::createOutputTarget(const Vec2i & size) {
 	VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
 	                          | (multisampled ? 0 : VK_IMAGE_USAGE_SAMPLED_BIT);
 	if(!createImageTarget(m_outputColor, m_colorFormat, usage, VK_IMAGE_ASPECT_COLOR_BIT, size, m_msaaSamples)
-	   || !createImageTarget(m_outputDepth, m_depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+	   || !createImageTarget(m_outputDepth, m_depthFormat,
+	                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
 	                         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, size, m_msaaSamples)
 	   || (multisampled
 	       && !createImageTarget(m_outputResolved, m_colorFormat,
@@ -2475,6 +2661,7 @@ void VulkanRenderer::destroyOutputTarget() {
 
 	setOutputTargetActive(false);
 
+	m_pendingClear[TargetOutput] = PendingClear();
 	releaseImageTarget(m_outputColor);
 	releaseImageTarget(m_outputDepth);
 	releaseImageTarget(m_outputResolved);
@@ -2554,6 +2741,7 @@ void VulkanRenderer::copyStereoEyeToImage(size_t eye, VkImage image) {
 void VulkanRenderer::copyOutputToImage(VkImage image) {
 
 	setOutputTargetActive(false);
+	flushPendingClear(TargetOutput);
 
 	ImageTarget & source = m_outputResolved.image ? m_outputResolved : m_outputColor;
 	drawToRuntimeImage(source, m_outputSize, Rect(m_outputSize.x, m_outputSize.y), image);
@@ -2569,6 +2757,7 @@ bool VulkanRenderer::copyOutputToTexture(Texture * texture, const Rect & area) {
 
 	beginFrame();
 	endRendering();
+	flushPendingClear(TargetOutput);
 
 	ImageTarget & source = m_outputResolved.image ? m_outputResolved : m_outputColor;
 	transition(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -2601,6 +2790,7 @@ void VulkanRenderer::copyWindowToImage(VkImage image) {
 
 	beginFrame();
 	endRendering();
+	flushPendingClear(TargetWindow);
 
 	Rect area(m_size.x, m_size.y);
 
@@ -2699,11 +2889,15 @@ void VulkanRenderer::present() {
 
 	VkCommandBuffer commands = frame.commands;
 
+	flushPendingClear(TargetWindow);
+
 	transition(m_colorTarget, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
 
 	ImageTarget swapchainImage;
 	swapchainImage.image = m_swapchainImages[index];
-	transition(swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+	// Only after the presentation engine has released the image: same stage as the imageAcquired wait in endFrame()
+	constexpr VkPipelineStageFlags acquireWaitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+	transition(swapchainImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, acquireWaitStage);
 
 	VkImageSubresourceLayers layers = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
 	if(m_swapchainExtent.width == uint32_t(m_size.x) && m_swapchainExtent.height == uint32_t(m_size.y)) {
@@ -2727,7 +2921,7 @@ void VulkanRenderer::present() {
 	transition(swapchainImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
 
 	VkSemaphore renderFinished = m_renderFinished[index];
-	endFrame(frame.imageAcquired, VK_PIPELINE_STAGE_TRANSFER_BIT, renderFinished);
+	endFrame(frame.imageAcquired, acquireWaitStage, renderFinished);
 	if(m_deviceLost) {
 		return;
 	}
