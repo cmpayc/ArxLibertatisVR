@@ -51,8 +51,6 @@
 
 namespace {
 
-const size_t TextureStageCount = 3;
-
 // A standalone headset only shows the OpenXR layers: the Android surface is never presented to, as a FIFO present to
 // the hidden surface could block the frame loop
 #ifdef __ANDROID__
@@ -236,7 +234,8 @@ VulkanRenderer::VulkanRenderer()
 	, m_pixelShaderCutout(VK_NULL_HANDLE)
 	, m_pixelShaderWorldRelief(VK_NULL_HANDLE)
 	, m_pixelShaderSampleShading(VK_NULL_HANDLE)
-	, m_descriptorSetLayout(VK_NULL_HANDLE)
+	, m_constantsSetLayout(VK_NULL_HANDLE)
+	, m_materialSetLayout(VK_NULL_HANDLE)
 	, m_pipelineLayout(VK_NULL_HANDLE)
 	, m_pipelineCache(VK_NULL_HANDLE)
 	, m_pipelineCacheDirty(false)
@@ -276,6 +275,7 @@ VulkanRenderer::VulkanRenderer()
 	, m_lightDataSize(0)
 	, m_boundPipeline(VK_NULL_HANDLE)
 	, m_boundPipelineKey(0)
+	, m_boundTLSimple(false)
 	, m_boundVertexBuffer(VK_NULL_HANDLE)
 	, m_boundVertexOffset(0)
 	, m_boundIndexBuffer(VK_NULL_HANDLE)
@@ -283,7 +283,8 @@ VulkanRenderer::VulkanRenderer()
 	, m_viewportValid(false)
 	, m_scissorValid(false)
 	, m_boundDepthBias(1.f)
-	, m_boundDescriptorSet(VK_NULL_HANDLE)
+	, m_boundConstantsSet(VK_NULL_HANDLE)
+	, m_boundMaterialSet(VK_NULL_HANDLE)
 	, m_boundConstantOffsets()
 	, m_vsConstantsData()
 	, m_vsConstantsValid(false)
@@ -310,6 +311,11 @@ VulkanRenderer::~VulkanRenderer() {
 
 	if(isInitialized()) {
 		shutdown();
+	}
+
+	// Persistent room vertex buffers can outlive the renderer on error paths; release before destroying VMA
+	while(!m_persistentVertexBuffers.empty()) {
+		releasePersistentVertexBuffer(**m_persistentVertexBuffers.begin());
 	}
 
 	// Textures can outlive the renderer, their images are released with the device
@@ -346,6 +352,11 @@ VulkanRenderer::~VulkanRenderer() {
 			destroyUploadBatch(batch);
 		}
 		m_upload.spare.clear();
+
+		for(VkDescriptorPool pool : m_materialDescriptorPools) {
+			vkDestroyDescriptorPool(m_device, pool, nullptr);
+		}
+		m_materialDescriptorPools.clear();
 
 		for(Frame & frame : m_frames) {
 			releaseRing(frame.vertices);
@@ -1601,6 +1612,7 @@ void VulkanRenderer::beginFrame() {
 		vkResetDescriptorPool(m_device, pool, 0);
 	}
 	frame.descriptorPool = 0;
+	frame.constantsSets.clear();
 
 	VkCommandBufferBeginInfo begin = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2483,6 +2495,8 @@ void VulkanRenderer::clearSamplers() {
 	m_samplerGeneration++;
 	m_defaultSampler = VK_NULL_HANDLE;
 
+	clearMaterialDescriptors();
+
 	if(m_samplers.empty()) {
 		return;
 	}
@@ -2593,11 +2607,12 @@ VkDescriptorSet VulkanRenderer::allocateDescriptorSet(VkDescriptorSetLayout layo
 	while(true) {
 
 		if(frame.descriptorPool == frame.descriptorPools.size()) {
-			const uint32_t sets = 1024;
+			// Set 1 lives in m_materialDescriptorPools; per-frame pools only serve Set 0 UBOs and post-processing passes
+			const uint32_t sets = 128;
 			const VkDescriptorPoolSize sizes[] = {
 				{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3 * sets },
-				{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4 * sets },
-				{ VK_DESCRIPTOR_TYPE_SAMPLER, 3 * sets },
+				{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, uint32_t(TextureSlotCount) * sets },
+				{ VK_DESCRIPTOR_TYPE_SAMPLER, uint32_t(TextureStageCount) * sets },
 				{ VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, sets },
 			};
 			VkDescriptorPoolCreateInfo info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -2631,16 +2646,223 @@ VkDescriptorSet VulkanRenderer::allocateDescriptorSet(VkDescriptorSetLayout layo
 
 }
 
+VkDescriptorSet VulkanRenderer::allocateMaterialDescriptorSet(VkDescriptorPool & outPool) {
+
+	outPool = VK_NULL_HANDLE;
+
+	for(VkDescriptorPool pool : m_materialDescriptorPools) {
+		VkDescriptorSetAllocateInfo info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+		info.descriptorPool = pool;
+		info.descriptorSetCount = 1;
+		info.pSetLayouts = &m_materialSetLayout;
+		VkDescriptorSet set = VK_NULL_HANDLE;
+		VkResult result = vkAllocateDescriptorSets(m_device, &info, &set);
+		if(result == VK_SUCCESS) {
+			outPool = pool;
+			return set;
+		}
+		if(result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL) {
+			checkVk(result, "vkAllocateDescriptorSets");
+			return VK_NULL_HANDLE;
+		}
+	}
+
+	const uint32_t sets = 512;
+	const VkDescriptorPoolSize sizes[] = {
+		{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, uint32_t(TextureSlotCount) * sets },
+		{ VK_DESCRIPTOR_TYPE_SAMPLER, uint32_t(TextureStageCount) * sets },
+	};
+	VkDescriptorPoolCreateInfo poolInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+	poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+	poolInfo.maxSets = sets;
+	poolInfo.poolSizeCount = uint32_t(std::size(sizes));
+	poolInfo.pPoolSizes = sizes;
+	VkDescriptorPool pool = VK_NULL_HANDLE;
+	if(!checkVk(vkCreateDescriptorPool(m_device, &poolInfo, nullptr, &pool), "vkCreateDescriptorPool")) {
+		return VK_NULL_HANDLE;
+	}
+	m_materialDescriptorPools.push_back(pool);
+
+	VkDescriptorSetAllocateInfo allocInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+	allocInfo.descriptorPool = pool;
+	allocInfo.descriptorSetCount = 1;
+	allocInfo.pSetLayouts = &m_materialSetLayout;
+	VkDescriptorSet set = VK_NULL_HANDLE;
+	if(!checkVk(vkAllocateDescriptorSets(m_device, &allocInfo, &set), "vkAllocateDescriptorSets")) {
+		return VK_NULL_HANDLE;
+	}
+	outPool = pool;
+	return set;
+
+}
+
+VkDescriptorSet VulkanRenderer::getMaterialDescriptorSet(const MaterialDescriptorKey & key) {
+
+	auto it = m_materialDescriptors.find(key);
+	if(it != m_materialDescriptors.end()) {
+		return it->second.set;
+	}
+
+	VkDescriptorPool pool = VK_NULL_HANDLE;
+	VkDescriptorSet set = allocateMaterialDescriptorSet(pool);
+	if(!set) {
+		return VK_NULL_HANDLE;
+	}
+
+	VkDescriptorImageInfo images[TextureSlotCount];
+	for(size_t i = 0; i < TextureSlotCount; i++) {
+		images[i] = { VK_NULL_HANDLE, key.views[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	}
+	VkDescriptorImageInfo samplers[TextureStageCount];
+	for(size_t i = 0; i < TextureStageCount; i++) {
+		samplers[i] = { key.samplers[i], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+	}
+
+	VkWriteDescriptorSet writes[2];
+	writes[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	writes[0].dstSet = set;
+	writes[0].dstBinding = MaterialTextureBinding;
+	writes[0].descriptorCount = uint32_t(TextureSlotCount);
+	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	writes[0].pImageInfo = images;
+	writes[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+	writes[1].dstSet = set;
+	writes[1].dstBinding = MaterialSamplerBinding;
+	writes[1].descriptorCount = uint32_t(TextureStageCount);
+	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+	writes[1].pImageInfo = samplers;
+	vkUpdateDescriptorSets(m_device, uint32_t(std::size(writes)), writes, 0, nullptr);
+
+	m_materialDescriptors.emplace(key, MaterialDescriptorEntry{ set, pool });
+
+	VkImageView whiteView = m_whiteTexture ? m_whiteTexture->view() : VK_NULL_HANDLE;
+	for(size_t i = 0; i < std::size(key.views); i++) {
+		VkImageView view = key.views[i];
+		if(view && view != whiteView) {
+			bool duplicate = false;
+			for(size_t j = 0; j < i; j++) {
+				if(key.views[j] == view) {
+					duplicate = true;
+					break;
+				}
+			}
+			if(!duplicate) {
+				m_materialDescriptorsByView[view].push_back(key);
+			}
+		}
+	}
+
+	return set;
+
+}
+
+void VulkanRenderer::invalidateMaterialDescriptors(VkImageView view) {
+
+	if(!view || m_materialDescriptorsByView.empty()) {
+		return;
+	}
+
+	auto it = m_materialDescriptorsByView.find(view);
+	if(it == m_materialDescriptorsByView.end()) {
+		return;
+	}
+
+	std::vector<MaterialDescriptorKey> keys = std::move(it->second);
+	m_materialDescriptorsByView.erase(it);
+
+	VkImageView whiteView = m_whiteTexture ? m_whiteTexture->view() : VK_NULL_HANDLE;
+	std::vector<MaterialDescriptorEntry> evicted;
+	evicted.reserve(keys.size());
+	for(const MaterialDescriptorKey & key : keys) {
+		auto descIt = m_materialDescriptors.find(key);
+		if(descIt != m_materialDescriptors.end()) {
+			if(m_boundMaterialSet == descIt->second.set) {
+				m_boundMaterialSet = VK_NULL_HANDLE;
+			}
+			evicted.push_back(descIt->second);
+			m_materialDescriptors.erase(descIt);
+
+			for(size_t i = 0; i < std::size(key.views); i++) {
+				VkImageView other = key.views[i];
+				if(!other || other == view || other == whiteView) {
+					continue;
+				}
+				bool duplicate = false;
+				for(size_t j = 0; j < i; j++) {
+					if(key.views[j] == other) {
+						duplicate = true;
+						break;
+					}
+				}
+				if(duplicate) {
+					continue;
+				}
+				auto otherIt = m_materialDescriptorsByView.find(other);
+				if(otherIt != m_materialDescriptorsByView.end()) {
+					std::vector<MaterialDescriptorKey> & bucket = otherIt->second;
+					for(size_t k = 0; k < bucket.size(); k++) {
+						if(bucket[k] == key) {
+							bucket[k] = bucket.back();
+							bucket.pop_back();
+							break;
+						}
+					}
+					if(bucket.empty()) {
+						m_materialDescriptorsByView.erase(otherIt);
+					}
+				}
+			}
+		}
+	}
+
+	if(!evicted.empty()) {
+		VkDevice device = m_device;
+		deferRelease([device, evicted = std::move(evicted)]() {
+			for(const MaterialDescriptorEntry & entry : evicted) {
+				vkFreeDescriptorSets(device, entry.pool, 1, &entry.set);
+			}
+		});
+	}
+
+}
+
+void VulkanRenderer::clearMaterialDescriptors() {
+
+	m_boundMaterialSet = VK_NULL_HANDLE;
+	m_materialDescriptorsByView.clear();
+
+	if(m_materialDescriptors.empty()) {
+		return;
+	}
+
+	std::vector<MaterialDescriptorEntry> evicted;
+	evicted.reserve(m_materialDescriptors.size());
+	for(const auto & entry : m_materialDescriptors) {
+		evicted.push_back(entry.second);
+	}
+	m_materialDescriptors.clear();
+
+	VkDevice device = m_device;
+	deferRelease([device, evicted = std::move(evicted)]() {
+		for(const MaterialDescriptorEntry & entry : evicted) {
+			vkFreeDescriptorSets(device, entry.pool, 1, &entry.set);
+		}
+	});
+
+}
+
 void VulkanRenderer::invalidateBoundState() {
 	m_boundPipeline = VK_NULL_HANDLE;
 	m_boundPipelineKey = 0;
+	m_boundTLSimple = false;
 	m_boundVertexBuffer = VK_NULL_HANDLE;
 	m_boundIndexBuffer = VK_NULL_HANDLE;
 	m_viewportValid = false;
 	m_scissorValid = false;
 	// Never used: the bias is -depthOffset, and NaN comparisons don't work with fast floating-point math
 	m_boundDepthBias = 1.f;
-	m_boundDescriptorSet = VK_NULL_HANDLE;
+	m_boundConstantsSet = VK_NULL_HANDLE;
+	m_boundMaterialSet = VK_NULL_HANDLE;
 	m_vsConstants = RingAllocation();
 	m_vsConstantsValid = false;
 	m_psConstants = RingAllocation();
@@ -2667,8 +2889,11 @@ void VulkanRenderer::drawViews(const DrawFunction & draw) {
 		};
 		vkCmdSetViewport(commands, 0, 1, &viewport);
 		uint32_t offsets[3] = { m_stereoVSOffsets[eye], m_boundConstantOffsets[1], m_boundConstantOffsets[2] };
-		vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1,
-		                        &m_boundDescriptorSet, uint32_t(std::size(offsets)), offsets);
+		if(m_boundConstantOffsets[0] != offsets[0]) {
+			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1,
+			                        &m_boundConstantsSet, uint32_t(std::size(offsets)), offsets);
+			m_boundConstantOffsets[0] = offsets[0];
+		}
 		draw();
 	}
 
@@ -2689,6 +2914,20 @@ static size_t vertexStride(VulkanRenderer::VertexType type) {
 
 bool VulkanRenderer::bindVertices(VertexType type, const void * vertices, size_t count) {
 
+	if(type == VertexTL && m_boundTLSimple) {
+		RingAllocation allocation;
+		if(!allocate(m_frames[m_frameIndex].vertices, VkDeviceSize(count * sizeof(SlimVertexTL)), 16, allocation)) {
+			return false;
+		}
+		const TexturedVertex * src = static_cast<const TexturedVertex *>(vertices);
+		SlimVertexTL * dst = static_cast<SlimVertexTL *>(allocation.data);
+		for(size_t i = 0; i < count; i++) {
+			std::memcpy(&dst[i], &src[i], sizeof(SlimVertexTL));
+		}
+		bindVertexBuffer(allocation.buffer, allocation.offset);
+		return true;
+	}
+
 	size_t stride = vertexStride(type);
 	RingAllocation allocation;
 	if(!allocate(m_frames[m_frameIndex].vertices, VkDeviceSize(count * stride), 16, allocation)) {
@@ -2701,9 +2940,112 @@ bool VulkanRenderer::bindVertices(VertexType type, const void * vertices, size_t
 	return true;
 }
 
+void VulkanRenderer::releasePersistentVertexBuffer(FrameCopy & copy) {
+
+	m_persistentVertexBuffers.erase(&copy);
+
+	if(!copy.persistentBuffer) {
+		copy.persistentAllocation = VK_NULL_HANDLE;
+		copy.persistentCount = 0;
+		return;
+	}
+
+	if(m_boundVertexBuffer == copy.persistentBuffer) {
+		m_boundVertexBuffer = VK_NULL_HANDLE;
+	}
+
+	VmaAllocator allocator = m_allocator;
+	VkBuffer buffer = copy.persistentBuffer;
+	VmaAllocation allocation = copy.persistentAllocation;
+	deferRelease([allocator, buffer, allocation]() {
+		vmaDestroyBuffer(allocator, buffer, allocation);
+	});
+
+	copy.persistentBuffer = VK_NULL_HANDLE;
+	copy.persistentAllocation = VK_NULL_HANDLE;
+	copy.persistentCount = 0;
+
+}
+
+bool VulkanRenderer::promotePersistentVertexBuffer(VertexType type, const void * vertices, size_t count,
+                                                   FrameCopy & copy) {
+
+	VkDeviceSize bytes = VkDeviceSize(count * vertexStride(type));
+	if(bytes == 0) {
+		return false;
+	}
+
+	VkBuffer buffer = VK_NULL_HANDLE;
+	VmaAllocation allocation = VK_NULL_HANDLE;
+	VkBufferCreateInfo info = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+	info.size = bytes;
+	info.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VmaAllocationCreateInfo create = {};
+	create.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	if(!checkVk(vmaCreateBuffer(m_allocator, &info, &create, &buffer, &allocation, nullptr), "vmaCreateBuffer")) {
+		return false;
+	}
+
+	VkBuffer staging = VK_NULL_HANDLE;
+	void * data = createStagingBuffer(bytes, staging);
+	if(!data) {
+		vmaDestroyBuffer(m_allocator, buffer, allocation);
+		return false;
+	}
+	std::memcpy(data, vertices, size_t(bytes));
+	vmaFlushAllocation(m_allocator, m_upload.staging.back().second, 0, VK_WHOLE_SIZE);
+
+	VkCommandBuffer commands = beginUpload();
+	VkBufferCopy region = {};
+	region.size = bytes;
+	vkCmdCopyBuffer(commands, staging, buffer, 1, &region);
+
+	VkBufferMemoryBarrier barrier = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.buffer = buffer;
+	barrier.size = bytes;
+	vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0, nullptr,
+	                     1, &barrier, 0, nullptr);
+
+	copy.persistentBuffer = buffer;
+	copy.persistentAllocation = allocation;
+	copy.persistentCount = count;
+	m_persistentVertexBuffers.insert(&copy);
+
+	return true;
+}
+
 bool VulkanRenderer::bindFrameCopy(VertexType type, const void * vertices, size_t count, FrameCopy & copy) {
 
+	if(copy.persistentBuffer) {
+		if(copy.persistentCount >= count) {
+			bindVertexBuffer(copy.persistentBuffer, 0);
+			return true;
+		}
+		releasePersistentVertexBuffer(copy);
+	}
+
 	if(copy.frame != m_frameSerial || !copy.buffer || copy.count < count) {
+		// Promote buffers that stay unmodified across frames to a persistent device-local VkBuffer
+		static constexpr uint32_t PersistentPromoteFrames = 16;
+		if(copy.lastCleanFrame != m_frameSerial) {
+			copy.lastCleanFrame = m_frameSerial;
+			if(copy.cleanFrames < PersistentPromoteFrames) {
+				copy.cleanFrames++;
+			}
+		}
+		if(copy.cleanFrames >= PersistentPromoteFrames) {
+			if(promotePersistentVertexBuffer(type, vertices, count, copy)) {
+				bindVertexBuffer(copy.persistentBuffer, 0);
+				return true;
+			}
+			copy.cleanFrames = 0;
+		}
+
 		size_t stride = vertexStride(type);
 		RingAllocation allocation;
 		if(!allocate(m_frames[m_frameIndex].vertices, VkDeviceSize(count * stride), 16, allocation)) {

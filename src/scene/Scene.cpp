@@ -210,8 +210,9 @@ static void ApplyLavaGlowToVertex(const Vec3f & odtv, ColorRGBA & color, float p
 	color = (Color4f::fromRGBA(color) * power).toRGBA();
 }
 
-static void ManageWater_VertexBuffer(EERIEPOLY * ep, float uvScroll, SMY_VERTEX * vertices) {
+static bool ManageWater_VertexBuffer(EERIEPOLY * ep, float uvScroll, SMY_VERTEX * vertices, bool trackDirty) {
 	
+	bool dirty = false;
 	size_t count = (ep->type & POLY_QUAD) ? 4 : 3;
 	for(size_t i = 0; i < count; i++) {
 		Vec2f uv = ep->v[i].uv;
@@ -219,13 +220,21 @@ static void ManageWater_VertexBuffer(EERIEPOLY * ep, float uvScroll, SMY_VERTEX 
 		if(ep->type & POLY_FALL) {
 			uv.y -= uvScroll;
 		}
-		vertices[ep->uslInd[i]].uv = uv;
+		SMY_VERTEX & v = vertices[ep->uslInd[i]];
+		if(!trackDirty) {
+			v.uv = uv;
+		} else if(v.uv != uv) {
+			v.uv = uv;
+			dirty = true;
+		}
 	}
+	return dirty;
 	
 }
 
-static void ManageLava_VertexBuffer(EERIEPOLY * ep, float uvScroll, SMY_VERTEX * vertices) {
+static bool ManageLava_VertexBuffer(EERIEPOLY * ep, float uvScroll, SMY_VERTEX * vertices, bool trackDirty) {
 	
+	bool dirty = false;
 	size_t count = (ep->type & POLY_QUAD) ? 4 : 3;
 	for(size_t i = 0; i < count; i++) {
 		Vec2f uv = ep->v[i].uv;
@@ -234,8 +243,15 @@ static void ManageLava_VertexBuffer(EERIEPOLY * ep, float uvScroll, SMY_VERTEX *
 		if(ep->type & POLY_FALL) {
 			uv.y -= uvScroll;
 		}
-		vertices[ep->uslInd[i]].uv = uv;
+		SMY_VERTEX & v = vertices[ep->uslInd[i]];
+		if(!trackDirty) {
+			v.uv = uv;
+		} else if(v.uv != uv) {
+			v.uv = uv;
+			dirty = true;
+		}
 	}
+	return dirty;
 	
 }
 
@@ -1220,6 +1236,16 @@ static void ARX_PORTALS_Frustrum_RenderRoomTCullSoft(RoomHandle roomIndex, const
 	}
 	
 	SMY_VERTEX * pMyVertex = room.pVertexBuffer->lock(NoOverwrite);
+	const bool trackDirty = room.pVertexBuffer->isReadableOnLock();
+	bool roomDirty = false;
+	auto writeColor = [&](SMY_VERTEX & vertex, ColorRGBA color) {
+		if(!trackDirty) {
+			vertex.color = color;
+		} else if(vertex.color != color) {
+			vertex.color = color;
+			roomDirty = true;
+		}
+	};
 	
 	const bool pixelLighting = GRenderer->usesPixelLighting();
 	
@@ -1299,27 +1325,28 @@ static void ARX_PORTALS_Frustrum_RenderRoomTCullSoft(RoomHandle roomIndex, const
 		if(!player.m_improve) { // Normal View...
 			
 			if(ep->type & POLY_GLOW) {
-				vertices[ep->uslInd[0]].color = Color::white.toRGBA();
-				vertices[ep->uslInd[1]].color = Color::white.toRGBA();
-				vertices[ep->uslInd[2]].color = Color::white.toRGBA();
+				ColorRGBA white = Color::white.toRGBA();
+				writeColor(vertices[ep->uslInd[0]], white);
+				writeColor(vertices[ep->uslInd[1]], white);
+				writeColor(vertices[ep->uslInd[2]], white);
 				if(to == 4) {
-					vertices[ep->uslInd[3]].color = Color::white.toRGBA();
+					writeColor(vertices[ep->uslInd[3]], white);
 				}
 			} else if(!(ep->type & POLY_TRANS) && pixelLighting) {
 				// Dynamic lights are applied by the renderer
-				vertices[ep->uslInd[0]].color = ep->v[0].color;
-				vertices[ep->uslInd[1]].color = ep->v[1].color;
-				vertices[ep->uslInd[2]].color = ep->v[2].color;
+				writeColor(vertices[ep->uslInd[0]], ep->v[0].color);
+				writeColor(vertices[ep->uslInd[1]], ep->v[1].color);
+				writeColor(vertices[ep->uslInd[2]], ep->v[2].color);
 				if(to & 4) {
-					vertices[ep->uslInd[3]].color = ep->v[3].color;
+					writeColor(vertices[ep->uslInd[3]], ep->v[3].color);
 				}
 			} else  if(!(ep->type & POLY_TRANS)) {
 				ApplyTileLights(ep, epd.tile);
-				vertices[ep->uslInd[0]].color = ep->color[0];
-				vertices[ep->uslInd[1]].color = ep->color[1];
-				vertices[ep->uslInd[2]].color = ep->color[2];
+				writeColor(vertices[ep->uslInd[0]], ep->color[0]);
+				writeColor(vertices[ep->uslInd[1]], ep->color[1]);
+				writeColor(vertices[ep->uslInd[2]], ep->color[2]);
 				if(to & 4) {
-					vertices[ep->uslInd[3]].color = ep->color[3];
+					writeColor(vertices[ep->uslInd[3]], ep->color[3]);
 				}
 			}
 			
@@ -1355,28 +1382,36 @@ static void ARX_PORTALS_Frustrum_RenderRoomTCullSoft(RoomHandle roomIndex, const
 			if(!valid) {
 				continue;
 			}
-			vertices[ep->uslInd[0]].color = ep->color[0];
-			vertices[ep->uslInd[1]].color = ep->color[1];
-			vertices[ep->uslInd[2]].color = ep->color[2];
+			writeColor(vertices[ep->uslInd[0]], ep->color[0]);
+			writeColor(vertices[ep->uslInd[1]], ep->color[1]);
+			writeColor(vertices[ep->uslInd[2]], ep->color[2]);
 			if(to == 4) {
-				vertices[ep->uslInd[3]].color = ep->color[3];
+				writeColor(vertices[ep->uslInd[3]], ep->color[3]);
 			}
 			
 		}
 		
 		if(ep->type & POLY_LAVA) {
 			float uvScroll = timeWaveSaw(g_gameTime.now(), 12s);
-			ManageLava_VertexBuffer(ep, uvScroll, vertices);
+			if(ManageLava_VertexBuffer(ep, uvScroll, vertices, trackDirty)) {
+				roomDirty = true;
+			}
 			vPolyLava.push_back(ep);
 		} else if(ep->type & POLY_WATER) {
 			float uvScroll = timeWaveSaw(g_gameTime.now(), 1s);
-			ManageWater_VertexBuffer(ep, uvScroll, vertices);
+			if(ManageWater_VertexBuffer(ep, uvScroll, vertices, trackDirty)) {
+				roomDirty = true;
+			}
 			vPolyWater.push_back(ep);
 		}
 		
 	}
 	
-	room.pVertexBuffer->unlock();
+	if(trackDirty && !roomDirty) {
+		room.pVertexBuffer->unlockUnchanged();
+	} else {
+		room.pVertexBuffer->unlock();
+	}
 	
 }
 

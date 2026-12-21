@@ -567,6 +567,10 @@ void VulkanTexture::releaseReliefMap() {
 		return;
 	}
 
+	if(m_reliefView) {
+		m_renderer->invalidateMaterialDescriptors(m_reliefView);
+	}
+
 	VkDevice device = m_renderer->device();
 	VmaAllocator allocator = m_renderer->allocator();
 	VkImage image = m_relief;
@@ -649,6 +653,10 @@ void VulkanTexture::releaseImage() {
 
 	if(!m_texture || !m_renderer) {
 		return;
+	}
+
+	if(m_view) {
+		m_renderer->invalidateMaterialDescriptors(m_view);
 	}
 
 	VkDevice device = m_renderer->device();

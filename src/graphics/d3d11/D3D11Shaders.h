@@ -91,18 +91,28 @@ cbuffer LightConstants : register(b6) {
 	float4 lights[256]; // Per light: position + fall start, color * intensity + fall end
 };
 
+#if defined(__spirv__) && defined(SCENE_SET1)
+[[vk::binding(0, 1)]] Texture2D texture0 : register(t0);
+[[vk::binding(1, 1)]] Texture2D texture1 : register(t1);
+[[vk::binding(2, 1)]] Texture2D texture2 : register(t2);
+[[vk::binding(3, 1)]] Texture2D reliefMap : register(t3); // Slope and height of the stage 0 texture, see psNormalMap
+[[vk::binding(4, 1)]] SamplerState sampler0 : register(s0);
+[[vk::binding(5, 1)]] SamplerState sampler1 : register(s1);
+[[vk::binding(6, 1)]] SamplerState sampler2 : register(s2);
+#else
 Texture2D texture0 : register(t0);
-#ifdef __spirv__
-Texture2DArray texture0Array : register(t0);
-[[vk::input_attachment_index(0)]]
-SubpassInput<float4> subpassColor : register(t0);
-#endif
 Texture2D texture1 : register(t1);
 Texture2D texture2 : register(t2);
 Texture2D reliefMap : register(t3); // Slope and height of the stage 0 texture, see psNormalMap
 SamplerState sampler0 : register(s0);
 SamplerState sampler1 : register(s1);
 SamplerState sampler2 : register(s2);
+#endif
+#ifdef __spirv__
+Texture2DArray texture0Array : register(t0);
+[[vk::input_attachment_index(0)]]
+SubpassInput<float4> subpassColor : register(t0);
+#endif
 
 #ifdef SAMPLE_SHADING
 #define INTERPOLATION sample

@@ -77,13 +77,10 @@ const uint32_t SamplerRegister = 48;
 const uint32_t VSConstantsBinding = VertexStage + ConstantRegister + 0;
 const uint32_t PSConstantsBinding = PixelStage + ConstantRegister + 0;
 const uint32_t LightConstantsBinding = PixelStage + ConstantRegister + 6;
-const uint32_t TextureBinding = PixelStage + TextureRegister; // texture0-2 and the relief map
-const uint32_t SamplerBinding = PixelStage + SamplerRegister; // sampler0-2
+const uint32_t TextureBinding = PixelStage + TextureRegister; // Set 0 (post/relief passes)
+const uint32_t SamplerBinding = PixelStage + SamplerRegister; // Set 0 (post/relief passes)
 
 const uint32_t BlitConstantsBinding = VertexStage + ConstantRegister + 8;
-
-const size_t TextureStageCount = 3;
-const size_t TextureSlotCount = 4;
 
 struct BlitConstants {
 	float rect[4]; // The part of the source textures covered by the viewport: offset and size
@@ -241,11 +238,28 @@ fs::path pipelineCachePath() {
 
 } // anonymous namespace
 
-bool VulkanRenderer::DescriptorKey::operator==(const DescriptorKey & o) const {
+bool VulkanRenderer::ConstantsDescriptorKey::operator==(const ConstantsDescriptorKey & o) const {
 	return vsConstants == o.vsConstants && psConstants == o.psConstants
-	       && lightConstants == o.lightConstants
-	       && std::equal(std::begin(views), std::end(views), std::begin(o.views))
+	       && lightConstants == o.lightConstants;
+}
+
+bool VulkanRenderer::MaterialDescriptorKey::operator==(const MaterialDescriptorKey & o) const {
+	return std::equal(std::begin(views), std::end(views), std::begin(o.views))
 	       && std::equal(std::begin(samplers), std::end(samplers), std::begin(o.samplers));
+}
+
+size_t VulkanRenderer::MaterialDescriptorKeyHash::operator()(const MaterialDescriptorKey & key) const {
+	size_t h = 0;
+	auto mix = [&h](size_t v) {
+		h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+	};
+	for(VkImageView v : key.views) {
+		mix(std::hash<VkImageView>{}(v));
+	}
+	for(VkSampler s : key.samplers) {
+		mix(std::hash<VkSampler>{}(s));
+	}
+	return h;
 }
 
 bool VulkanRenderer::createPipelineResources() {
@@ -305,37 +319,62 @@ bool VulkanRenderer::createPipelineResources() {
 		                                                sizeof(spirv_psMainSampleShading), "psMainSampleShading");
 	}
 
-	std::vector<VkDescriptorSetLayoutBinding> bindings;
-	auto addBinding = [&bindings](uint32_t binding, VkDescriptorType type, VkShaderStageFlags stages) {
-		VkDescriptorSetLayoutBinding entry = {};
-		entry.binding = binding;
-		entry.descriptorType = type;
-		entry.descriptorCount = 1;
-		entry.stageFlags = stages;
-		bindings.push_back(entry);
-	};
-	addBinding(VSConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_VERTEX_BIT);
-	addBinding(PSConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_FRAGMENT_BIT);
-	// The lights change during the frame, they are copied into the memory of the frame like the other constants
-	addBinding(LightConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_FRAGMENT_BIT);
-	for(uint32_t i = 0; i < TextureSlotCount; i++) {
-		addBinding(TextureBinding + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
-	}
-	for(uint32_t i = 0; i < TextureStageCount; i++) {
-		addBinding(SamplerBinding + i, VK_DESCRIPTOR_TYPE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+	// Set 0: per-frame dynamic UBOs (VS, PS, Lights)
+	{
+		std::vector<VkDescriptorSetLayoutBinding> bindings;
+		auto addBinding = [&bindings](uint32_t binding, VkDescriptorType type, VkShaderStageFlags stages) {
+			VkDescriptorSetLayoutBinding entry = {};
+			entry.binding = binding;
+			entry.descriptorType = type;
+			entry.descriptorCount = 1;
+			entry.stageFlags = stages;
+			bindings.push_back(entry);
+		};
+		addBinding(VSConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_VERTEX_BIT);
+		addBinding(PSConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_FRAGMENT_BIT);
+		// The lights change during the frame, they are copied into the memory of the frame like the other constants
+		addBinding(LightConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_FRAGMENT_BIT);
+
+		VkDescriptorSetLayoutCreateInfo setLayout = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+		setLayout.bindingCount = uint32_t(bindings.size());
+		setLayout.pBindings = bindings.data();
+		if(vkCreateDescriptorSetLayout(m_device, &setLayout, nullptr, &m_constantsSetLayout) != VK_SUCCESS) {
+			LogError << "Failed to create the Vulkan constants descriptor set layout";
+			return false;
+		}
 	}
 
-	VkDescriptorSetLayoutCreateInfo setLayout = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-	setLayout.bindingCount = uint32_t(bindings.size());
-	setLayout.pBindings = bindings.data();
-	if(vkCreateDescriptorSetLayout(m_device, &setLayout, nullptr, &m_descriptorSetLayout) != VK_SUCCESS) {
-		LogError << "Failed to create the Vulkan descriptor set layout";
-		return false;
+	// Set 1: sampled textures and samplers, cached persistently across frames
+	{
+		std::vector<VkDescriptorSetLayoutBinding> bindings;
+		auto addBinding = [&bindings](uint32_t binding, VkDescriptorType type, VkShaderStageFlags stages) {
+			VkDescriptorSetLayoutBinding entry = {};
+			entry.binding = binding;
+			entry.descriptorType = type;
+			entry.descriptorCount = 1;
+			entry.stageFlags = stages;
+			bindings.push_back(entry);
+		};
+		for(uint32_t i = 0; i < TextureSlotCount; i++) {
+			addBinding(MaterialTextureBinding + i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
+		}
+		for(uint32_t i = 0; i < TextureStageCount; i++) {
+			addBinding(MaterialSamplerBinding + i, VK_DESCRIPTOR_TYPE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+		}
+
+		VkDescriptorSetLayoutCreateInfo setLayout = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+		setLayout.bindingCount = uint32_t(bindings.size());
+		setLayout.pBindings = bindings.data();
+		if(vkCreateDescriptorSetLayout(m_device, &setLayout, nullptr, &m_materialSetLayout) != VK_SUCCESS) {
+			LogError << "Failed to create the Vulkan material descriptor set layout";
+			return false;
+		}
 	}
 
+	const VkDescriptorSetLayout setLayouts[2] = { m_constantsSetLayout, m_materialSetLayout };
 	VkPipelineLayoutCreateInfo layout = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-	layout.setLayoutCount = 1;
-	layout.pSetLayouts = &m_descriptorSetLayout;
+	layout.setLayoutCount = uint32_t(std::size(setLayouts));
+	layout.pSetLayouts = setLayouts;
 	if(vkCreatePipelineLayout(m_device, &layout, nullptr, &m_pipelineLayout) != VK_SUCCESS) {
 		LogError << "Failed to create the Vulkan pipeline layout";
 		return false;
@@ -467,6 +506,8 @@ void VulkanRenderer::releasePipelineResources() {
 	vkDestroyShaderModule(m_device, m_blitPixelShader, nullptr);
 	m_blitPixelShader = VK_NULL_HANDLE;
 
+	clearMaterialDescriptors();
+
 	if(m_whiteTexture) {
 		m_whiteTexture->releaseImage();
 		m_whiteTexture->m_renderer = nullptr;
@@ -495,8 +536,10 @@ void VulkanRenderer::releasePipelineResources() {
 
 	vkDestroyPipelineLayout(m_device, m_pipelineLayout, nullptr);
 	m_pipelineLayout = VK_NULL_HANDLE;
-	vkDestroyDescriptorSetLayout(m_device, m_descriptorSetLayout, nullptr);
-	m_descriptorSetLayout = VK_NULL_HANDLE;
+	vkDestroyDescriptorSetLayout(m_device, m_materialSetLayout, nullptr);
+	m_materialSetLayout = VK_NULL_HANDLE;
+	vkDestroyDescriptorSetLayout(m_device, m_constantsSetLayout, nullptr);
+	m_constantsSetLayout = VK_NULL_HANDLE;
 
 	for(VkShaderModule & module : m_vertexShaders) {
 		vkDestroyShaderModule(m_device, module, nullptr);
@@ -576,13 +619,24 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 	};
 	switch(state.vertexType) {
 		case VertexTL: {
-			binding.stride = sizeof(TexturedVertex);
-			static_assert(offsetof(TexturedVertex, w) == offsetof(TexturedVertex, p) + 3 * sizeof(float),
-			              "TexturedVertex position must be followed by w");
-			addAttribute(0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexturedVertex, p));
-			addAttribute(1, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TexturedVertex, color));
-			addAttribute(2, VK_FORMAT_R32G32_SFLOAT, offsetof(TexturedVertex, uv));
-			if(!simpleShader) {
+			static_assert(sizeof(SlimVertexTL) == 28, "SlimVertexTL must be 28 bytes");
+			static_assert(offsetof(TexturedVertex, p) == offsetof(SlimVertexTL, p)
+			              && offsetof(TexturedVertex, w) == offsetof(SlimVertexTL, w)
+			              && offsetof(TexturedVertex, color) == offsetof(SlimVertexTL, color)
+			              && offsetof(TexturedVertex, uv) == offsetof(SlimVertexTL, uv),
+			              "TexturedVertex prefix must match SlimVertexTL");
+			if(simpleShader) {
+				binding.stride = sizeof(SlimVertexTL);
+				addAttribute(0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(SlimVertexTL, p));
+				addAttribute(1, VK_FORMAT_R8G8B8A8_UNORM, offsetof(SlimVertexTL, color));
+				addAttribute(2, VK_FORMAT_R32G32_SFLOAT, offsetof(SlimVertexTL, uv));
+			} else {
+				binding.stride = sizeof(TexturedVertex);
+				static_assert(offsetof(TexturedVertex, w) == offsetof(TexturedVertex, p) + 3 * sizeof(float),
+				              "TexturedVertex position must be followed by w");
+				addAttribute(0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(TexturedVertex, p));
+				addAttribute(1, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TexturedVertex, color));
+				addAttribute(2, VK_FORMAT_R32G32_SFLOAT, offsetof(TexturedVertex, uv));
 				addAttribute(3, VK_FORMAT_R32G32B32_SFLOAT, offsetof(TexturedVertex, normal));
 			}
 			break;
@@ -804,7 +858,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 
 	// Texture stages and material parameters (read before getPipeline() to choose specialized shader variants)
 
-	DescriptorKey descriptors;
+	MaterialDescriptorKey materialKey;
 	PSConstants psConstants = {};
 
 	if(!m_defaultSampler) {
@@ -819,13 +873,13 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		if(i == 0) {
 			stage0Texture = texture;
 		}
-		descriptors.views[i] = texture ? texture->view() : m_whiteTexture->view();
-		descriptors.samplers[i] = texture ? stage->getSampler(texture) : m_defaultSampler;
+		materialKey.views[i] = texture ? texture->view() : m_whiteTexture->view();
+		materialKey.samplers[i] = texture ? stage->getSampler(texture) : m_defaultSampler;
 		psConstants.stages[i][0] = s32(stage->getColorOp());
 		psConstants.stages[i][1] = s32(stage->getAlphaOp());
 		psConstants.stages[i][2] = texture ? 1 : 0;
 	}
-	descriptors.views[3] = m_whiteTexture->view();
+	materialKey.views[3] = m_whiteTexture->view();
 
 	// Blended VertexWorld draws are POLY_TRANS world polygons with zero normals (see Mesh.cpp) and skip relief/lighting
 	bool opaqueWorld = (type == VertexWorld && !m_state.isBlendEnabled());
@@ -841,7 +895,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 				stage0Texture->updateReliefMap();
 			}
 			if(stage0Texture->reliefView()) {
-				descriptors.views[3] = stage0Texture->reliefView();
+				materialKey.views[3] = stage0Texture->reliefView();
 				psConstants.stages[0][3] = 1;
 				psConstants.relief[0] = m_normalMapStrength * NormalMapSlopeScale;
 				psConstants.relief[1] = m_parallaxStrength * ParallaxDepthScale;
@@ -940,6 +994,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	} else {
 		state.shaderVariant = ShaderFull;
 	}
+	m_boundTLSimple = (type == VertexTL && useSimple);
 
 	uint64_t pipelineKey = state.key();
 	if(!m_boundPipeline || pipelineKey != m_boundPipelineKey) {
@@ -1135,78 +1190,112 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		m_lights.offset = lights.offset;
 	}
 
-	// Descriptors
+	// Descriptors: Set 0 (per-frame dynamic UBOs) + Set 1 (persistently cached textures & samplers)
 
-	descriptors.vsConstants = m_vsConstants.buffer;
-	descriptors.psConstants = m_psConstants.buffer;
-	descriptors.lightConstants = m_lights.buffer;
+	ConstantsDescriptorKey constantsKey;
+	constantsKey.vsConstants = m_vsConstants.buffer;
+	constantsKey.psConstants = m_psConstants.buffer;
+	constantsKey.lightConstants = m_lights.buffer;
 
-	bool setChanged = false;
-	if(!m_boundDescriptorSet || !(descriptors == m_boundDescriptors)) {
+	// Resolve both sets before updating the tracked state: if either lookup fails, nothing was bound for this draw
+	// and the tracked state must keep describing what the command buffer actually holds
 
-		VkDescriptorSet set = allocateDescriptorSet(m_descriptorSetLayout);
+	bool constantsSetChanged = (!m_boundConstantsSet || !(constantsKey == m_boundConstantsKey));
+	VkDescriptorSet constantsSet = m_boundConstantsSet;
+	if(constantsSetChanged) {
+		Frame & frame = m_frames[m_frameIndex];
+		VkDescriptorSet set = VK_NULL_HANDLE;
+		for(const FrameConstantsSet & cached : frame.constantsSets) {
+			if(cached.key == constantsKey) {
+				set = cached.set;
+				break;
+			}
+		}
 		if(!set) {
-			return false;
-		}
+			set = allocateDescriptorSet(m_constantsSetLayout);
+			if(!set) {
+				return false;
+			}
 
-		VkDescriptorBufferInfo vsBuffer = { descriptors.vsConstants, 0, vsAllocSize };
-		VkDescriptorBufferInfo psBuffer = { descriptors.psConstants, 0, sizeof(PSConstants) };
-		VkDescriptorBufferInfo lightBuffer = { descriptors.lightConstants, 0, sizeof(LightConstants) };
-		VkDescriptorImageInfo images[TextureSlotCount];
-		for(size_t i = 0; i < TextureSlotCount; i++) {
-			images[i] = { VK_NULL_HANDLE, descriptors.views[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
-		}
-		VkDescriptorImageInfo samplers[TextureStageCount];
-		for(size_t i = 0; i < TextureStageCount; i++) {
-			samplers[i] = { descriptors.samplers[i], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
-		}
+			VkDescriptorBufferInfo vsBuffer = { constantsKey.vsConstants, 0, vsAllocSize };
+			VkDescriptorBufferInfo psBuffer = { constantsKey.psConstants, 0, sizeof(PSConstants) };
+			VkDescriptorBufferInfo lightBuffer = { constantsKey.lightConstants, 0, sizeof(LightConstants) };
 
-		VkWriteDescriptorSet writes[5];
-		for(VkWriteDescriptorSet & write : writes) {
-			write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-			write.dstSet = set;
-			write.descriptorCount = 1;
-		}
-		writes[0].dstBinding = VSConstantsBinding;
-		writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-		writes[0].pBufferInfo = &vsBuffer;
-		writes[1].dstBinding = PSConstantsBinding;
-		writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-		writes[1].pBufferInfo = &psBuffer;
-		writes[2].dstBinding = LightConstantsBinding;
-		writes[2].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-		writes[2].pBufferInfo = &lightBuffer;
-		// Consecutive bindings of the same type can be written as an array
-		writes[3].dstBinding = TextureBinding;
-		writes[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-		writes[3].descriptorCount = uint32_t(TextureSlotCount);
-		writes[3].pImageInfo = images;
-		writes[4].dstBinding = SamplerBinding;
-		writes[4].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
-		writes[4].descriptorCount = uint32_t(TextureStageCount);
-		writes[4].pImageInfo = samplers;
-		vkUpdateDescriptorSets(m_device, uint32_t(std::size(writes)), writes, 0, nullptr);
+			VkWriteDescriptorSet writes[3];
+			for(VkWriteDescriptorSet & write : writes) {
+				write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+				write.dstSet = set;
+				write.descriptorCount = 1;
+				write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+			}
+			writes[0].dstBinding = VSConstantsBinding;
+			writes[0].pBufferInfo = &vsBuffer;
+			writes[1].dstBinding = PSConstantsBinding;
+			writes[1].pBufferInfo = &psBuffer;
+			writes[2].dstBinding = LightConstantsBinding;
+			writes[2].pBufferInfo = &lightBuffer;
+			vkUpdateDescriptorSets(m_device, uint32_t(std::size(writes)), writes, 0, nullptr);
 
-		m_boundDescriptorSet = set;
-		m_boundDescriptors = descriptors;
-		setChanged = true;
+			frame.constantsSets.push_back({ constantsKey, set });
+		}
+		constantsSet = set;
 	}
 
-	// Dynamic offsets in the order of the bindings
+	bool materialSetChanged = (!m_boundMaterialSet || !(materialKey == m_boundMaterialKey));
+	VkDescriptorSet materialSet = m_boundMaterialSet;
+	if(materialSetChanged) {
+		materialSet = getMaterialDescriptorSet(materialKey);
+		if(!materialSet) {
+			return false;
+		}
+	}
+
+	if(constantsSetChanged) {
+		m_boundConstantsSet = constantsSet;
+		m_boundConstantsKey = constantsKey;
+	}
+	if(materialSetChanged) {
+		m_boundMaterialSet = materialSet;
+		m_boundMaterialKey = materialKey;
+	}
+
+	// Dynamic offsets in the order of the Set 0 bindings
 	if(stereo && !multiview) {
-		// drawViews() binds the descriptor set with each eye's VS constant offset
+		// drawViews() binds Set 0 with each eye's VS constant offset; Set 1 is shared across both eyes
 		m_boundConstantOffsets[0] = std::numeric_limits<uint32_t>::max();
 		m_boundConstantOffsets[1] = uint32_t(m_psConstants.offset);
 		m_boundConstantOffsets[2] = uint32_t(m_lights.offset);
-	} else if(setChanged || m_boundConstantOffsets[0] != uint32_t(m_vsConstants.offset)
-	          || m_boundConstantOffsets[1] != uint32_t(m_psConstants.offset)
-	          || m_boundConstantOffsets[2] != uint32_t(m_lights.offset)) {
-		m_boundConstantOffsets[0] = uint32_t(m_vsConstants.offset);
-		m_boundConstantOffsets[1] = uint32_t(m_psConstants.offset);
-		m_boundConstantOffsets[2] = uint32_t(m_lights.offset);
-		vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1,
-		                        &m_boundDescriptorSet, uint32_t(std::size(m_boundConstantOffsets)),
-		                        m_boundConstantOffsets);
+		if(materialSetChanged) {
+			// Bind Set 1 together with Set 0 (first eye's offsets) instead of alone: if Set 0 was last bound with an
+			// incompatible layout (post-processing passes), drawViews() binding Set 0 after Set 1 would disturb Set 1.
+			// Once Set 0 is bound with m_pipelineLayout, the per-eye Set 0 rebinds in drawViews() leave Set 1 intact.
+			const VkDescriptorSet sets[2] = { m_boundConstantsSet, m_boundMaterialSet };
+			const uint32_t offsets[3] = { m_stereoVSOffsets[0], m_boundConstantOffsets[1], m_boundConstantOffsets[2] };
+			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 2, sets,
+			                        uint32_t(std::size(offsets)), offsets);
+			m_boundConstantOffsets[0] = m_stereoVSOffsets[0];
+		}
+	} else {
+		bool bindSet0 = constantsSetChanged || m_boundConstantOffsets[0] != uint32_t(m_vsConstants.offset)
+		                || m_boundConstantOffsets[1] != uint32_t(m_psConstants.offset)
+		                || m_boundConstantOffsets[2] != uint32_t(m_lights.offset);
+		if(bindSet0) {
+			m_boundConstantOffsets[0] = uint32_t(m_vsConstants.offset);
+			m_boundConstantOffsets[1] = uint32_t(m_psConstants.offset);
+			m_boundConstantOffsets[2] = uint32_t(m_lights.offset);
+		}
+		if(bindSet0 && materialSetChanged) {
+			const VkDescriptorSet sets[2] = { m_boundConstantsSet, m_boundMaterialSet };
+			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 2, sets,
+			                        uint32_t(std::size(m_boundConstantOffsets)), m_boundConstantOffsets);
+		} else if(bindSet0) {
+			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 0, 1,
+			                        &m_boundConstantsSet, uint32_t(std::size(m_boundConstantOffsets)),
+			                        m_boundConstantOffsets);
+		} else if(materialSetChanged) {
+			vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, m_pipelineLayout, 1, 1,
+			                        &m_boundMaterialSet, 0, nullptr);
+		}
 	}
 
 	return true;

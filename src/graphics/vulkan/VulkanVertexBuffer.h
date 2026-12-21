@@ -74,6 +74,12 @@ public:
 		, m_lockFlags(0)
 	{ }
 
+	~VulkanVertexBuffer() override {
+		if(m_copy.persistentBuffer && m_renderer) {
+			m_renderer->releasePersistentVertexBuffer(m_copy);
+		}
+	}
+
 	void setData(const Vertex * vertices, size_t count, size_t offset, BufferFlags flags) override {
 
 		arx_assert(offset < capacity());
@@ -86,6 +92,25 @@ public:
 		std::copy(vertices, vertices + count, m_shadow.data() + offset);
 
 		upload(offset, count, flags);
+	}
+
+	void drawData(Renderer::Primitive primitive, const Vertex * vertices, size_t count,
+	              size_t offset, BufferFlags flags) override {
+
+		arx_assert(offset < capacity());
+		arx_assert(offset + count <= capacity());
+
+		if(count == 0) {
+			return;
+		}
+
+		if(m_usage == Renderer::Stream) {
+			m_renderer->drawBuffer(VulkanVertexType<Vertex>::value, primitive, vertices, count, 0, count, nullptr);
+			return;
+		}
+
+		setData(vertices, count, offset, flags);
+		draw(primitive, count, offset);
 	}
 
 	Vertex * lock(BufferFlags flags, size_t offset, size_t count) override {
@@ -105,6 +130,14 @@ public:
 			upload(m_lockOffset, m_lockCount, m_lockFlags);
 		}
 
+		m_lockCount = 0;
+	}
+
+	bool isReadableOnLock() const override {
+		return true;
+	}
+
+	void unlockUnchanged() override {
 		m_lockCount = 0;
 	}
 
@@ -141,7 +174,12 @@ private:
 	void upload(size_t offset, size_t count, BufferFlags flags) {
 		ARX_UNUSED(flags);
 		m_used = std::max(m_used, offset + count);
+		if(m_copy.persistentBuffer && m_renderer) {
+			m_renderer->releasePersistentVertexBuffer(m_copy);
+		}
 		m_copy.frame = 0;
+		m_copy.cleanFrames = 0;
+		m_copy.lastCleanFrame = 0;
 	}
 
 	//! Vertices written so far, the part of the buffer that is copied for the GPU (more if a draw needs them)
@@ -150,7 +188,9 @@ private:
 	}
 
 	VulkanRenderer::FrameCopy * frameCopy() const {
-		return (m_usage == Renderer::Stream) ? nullptr : &m_copy;
+		// VertexTL always streams through bindVertices() so simple pipelines can pack SlimVertexTL directly
+		return (m_usage == Renderer::Stream || VulkanVertexType<Vertex>::value == VulkanRenderer::VertexTL)
+		       ? nullptr : &m_copy;
 	}
 
 	VulkanRenderer * m_renderer;

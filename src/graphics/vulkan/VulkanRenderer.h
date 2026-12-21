@@ -28,6 +28,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <volk.h>
@@ -173,13 +174,29 @@ public:
 
 	int msaaSamples() const { return int(m_msaaSamples); }
 
-	//! The copy of a vertex buffer in the memory of the current frame
+	//! The copy of a vertex buffer in the memory of the current frame, or promoted to a persistent device-local buffer
 	struct FrameCopy {
 		uint64_t frame = 0; //!< 0 if the buffer changed since the copy
 		VkBuffer buffer = VK_NULL_HANDLE;
 		VkDeviceSize offset = 0;
 		size_t count = 0; //!< Copied vertices
+		VkBuffer persistentBuffer = VK_NULL_HANDLE;
+		VmaAllocation persistentAllocation = VK_NULL_HANDLE;
+		size_t persistentCount = 0; //!< Vertices uploaded to persistentBuffer
+		uint64_t lastCleanFrame = 0; //!< Last frameSerial where the buffer was drawn unchanged
+		uint32_t cleanFrames = 0; //!< Consecutive frames drawn without modification
 	};
+
+	//! Compact 28-byte VertexTL layout packed into the ring buffer when vsTLSimple is bound (drops prevP/normal/tess)
+	struct SlimVertexTL {
+		float p[3];
+		float w;
+		ColorRGBA color;
+		float uv[2];
+	};
+
+	//! Release the persistent device-local vertex buffer of a FrameCopy once in-flight frames finish
+	void releasePersistentVertexBuffer(FrameCopy & copy);
 
 	/*!
 	 * Draw vertices of a vertex buffer
@@ -196,6 +213,7 @@ public:
 	                       FrameCopy * copy);
 
 	void onTextureDestroyed(VulkanTexture * texture);
+	void invalidateMaterialDescriptors(VkImageView view);
 
 	VkDevice device() const { return m_device; }
 	VmaAllocator allocator() const { return m_allocator; }
@@ -395,6 +413,40 @@ private:
 		std::vector<std::function<void()>> releases; //!< Run after the uploads were executed
 	};
 
+	//! Set 0: dynamic constant buffers bound for a draw
+	struct ConstantsDescriptorKey {
+		VkBuffer vsConstants = VK_NULL_HANDLE;
+		VkBuffer psConstants = VK_NULL_HANDLE;
+		VkBuffer lightConstants = VK_NULL_HANDLE;
+		bool operator==(const ConstantsDescriptorKey & o) const;
+	};
+
+	static constexpr size_t TextureStageCount = 3;
+	static constexpr size_t TextureSlotCount = 4; // texture0-2 and reliefMap
+	static constexpr uint32_t MaterialTextureBinding = 0; // Set 1: texture0-2 and reliefMap (SCENE_SET1)
+	static constexpr uint32_t MaterialSamplerBinding = 4; // Set 1: sampler0-2 (SCENE_SET1)
+
+	//! Set 1: sampled images and samplers bound for a draw, cached persistently across frames
+	struct MaterialDescriptorKey {
+		VkImageView views[TextureSlotCount] = {};
+		VkSampler samplers[TextureStageCount] = {};
+		bool operator==(const MaterialDescriptorKey & o) const;
+	};
+
+	struct MaterialDescriptorKeyHash {
+		size_t operator()(const MaterialDescriptorKey & key) const;
+	};
+
+	struct MaterialDescriptorEntry {
+		VkDescriptorSet set = VK_NULL_HANDLE;
+		VkDescriptorPool pool = VK_NULL_HANDLE;
+	};
+
+	struct FrameConstantsSet {
+		ConstantsDescriptorKey key;
+		VkDescriptorSet set = VK_NULL_HANDLE;
+	};
+
 	struct Frame {
 		VkCommandPool commandPool = VK_NULL_HANDLE;
 		VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -406,19 +458,10 @@ private:
 		RingBuffer constants;
 		std::vector<VkDescriptorPool> descriptorPools;
 		size_t descriptorPool = 0;
+		std::vector<FrameConstantsSet> constantsSets;
 		VkQueryPool timestamps = VK_NULL_HANDLE; //!< Start and end of the command buffer
 		bool timed = false; //!< The submitted command buffer wrote both timestamps
 		std::vector<UploadBatch> uploads; //!< Submitted before the command buffer, recycled after its fence
-	};
-
-	//! The resources bound to the descriptor set of a draw
-	struct DescriptorKey {
-		VkBuffer vsConstants = VK_NULL_HANDLE;
-		VkBuffer psConstants = VK_NULL_HANDLE;
-		VkBuffer lightConstants = VK_NULL_HANDLE;
-		VkImageView views[4] = {};
-		VkSampler samplers[3] = {};
-		bool operator==(const DescriptorKey & o) const;
 	};
 
 	// Same layout as the constant buffers in D3D11Shaders.h (-fvk-use-dx-layout keeps the Direct3D packing rules)
@@ -474,6 +517,9 @@ private:
 	void releaseRing(RingBuffer & ring);
 	void flushRing(RingBuffer & ring);
 	VkDescriptorSet allocateDescriptorSet(VkDescriptorSetLayout layout);
+	VkDescriptorSet allocateMaterialDescriptorSet(VkDescriptorPool & outPool);
+	VkDescriptorSet getMaterialDescriptorSet(const MaterialDescriptorKey & key);
+	void clearMaterialDescriptors();
 
 	// Shaders and pipelines, see VulkanPipelines.cpp
 	bool createPipelineResources();
@@ -491,6 +537,7 @@ private:
 	bool bindVertices(VertexType type, const void * vertices, size_t count);
 	//! Bind the copy of a vertex buffer in the current frame, copying it first if needed
 	bool bindFrameCopy(VertexType type, const void * vertices, size_t count, FrameCopy & copy);
+	bool promotePersistentVertexBuffer(VertexType type, const void * vertices, size_t count, FrameCopy & copy);
 	void bindVertexBuffer(VkBuffer buffer, VkDeviceSize offset);
 	bool bindIndices(const unsigned short * indices, size_t count);
 	//! Forget the state bound in the command buffer of the frame
@@ -725,6 +772,7 @@ private:
 
 	typedef boost::intrusive::list<VulkanTexture, boost::intrusive::constant_time_size<false>> TextureList;
 	TextureList m_textures;
+	std::unordered_set<FrameCopy *> m_persistentVertexBuffers;
 
 	// Shaders and pipelines
 	VkShaderModule m_vertexShaders[VertexTypeCount];
@@ -738,8 +786,12 @@ private:
 	VkShaderModule m_pixelShaderCutout;
 	VkShaderModule m_pixelShaderWorldRelief;
 	VkShaderModule m_pixelShaderSampleShading;
-	VkDescriptorSetLayout m_descriptorSetLayout;
+	VkDescriptorSetLayout m_constantsSetLayout;
+	VkDescriptorSetLayout m_materialSetLayout;
 	VkPipelineLayout m_pipelineLayout;
+	std::vector<VkDescriptorPool> m_materialDescriptorPools;
+	std::unordered_map<MaterialDescriptorKey, MaterialDescriptorEntry, MaterialDescriptorKeyHash> m_materialDescriptors;
+	std::unordered_map<VkImageView, std::vector<MaterialDescriptorKey>> m_materialDescriptorsByView;
 	VkPipelineCache m_pipelineCache;
 	bool m_pipelineCacheDirty;
 	std::unordered_map<uint64_t, VkPipeline> m_pipelines;
@@ -814,6 +866,7 @@ private:
 	// State bound in the command buffer of the current frame
 	VkPipeline m_boundPipeline;
 	uint64_t m_boundPipelineKey;
+	bool m_boundTLSimple;
 	VkBuffer m_boundVertexBuffer;
 	VkDeviceSize m_boundVertexOffset;
 	VkBuffer m_boundIndexBuffer;
@@ -821,8 +874,10 @@ private:
 	bool m_viewportValid;
 	bool m_scissorValid;
 	float m_boundDepthBias;
-	DescriptorKey m_boundDescriptors;
-	VkDescriptorSet m_boundDescriptorSet;
+	ConstantsDescriptorKey m_boundConstantsKey;
+	VkDescriptorSet m_boundConstantsSet;
+	MaterialDescriptorKey m_boundMaterialKey;
+	VkDescriptorSet m_boundMaterialSet;
 	uint32_t m_boundConstantOffsets[3]; //!< VS, PS and light constants
 	RingAllocation m_vsConstants;
 	RingAllocation m_psConstants;
