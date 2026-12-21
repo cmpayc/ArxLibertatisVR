@@ -179,6 +179,7 @@ VulkanRenderer::VulkanRenderer()
 	, m_properties()
 	, m_apiVersion(0)
 	, m_dynamicRenderingExtension(false)
+	, m_multiview(false)
 	, m_features()
 	, m_queueFamily(0)
 	, m_device(VK_NULL_HANDLE)
@@ -220,6 +221,8 @@ VulkanRenderer::VulkanRenderer()
 	, m_fogEnd(0.f)
 	, m_vertexShaders()
 	, m_vertexShadersSimple()
+	, m_vertexShadersMultiview()
+	, m_vertexShadersSimpleMultiview()
 	, m_pixelShader(VK_NULL_HANDLE)
 	, m_pixelShaderSimple(VK_NULL_HANDLE)
 	, m_pixelShaderCutout(VK_NULL_HANDLE)
@@ -579,8 +582,11 @@ bool VulkanRenderer::selectPhysicalDevice() {
 		bool extension = hasExtension(extensions, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)
 		                 && hasExtension(extensions, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)
 		                 && hasExtension(extensions, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+		VkPhysicalDeviceMultiviewFeatures multiviewFeatures
+			= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
 		VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRendering
 			= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
+		dynamicRendering.pNext = &multiviewFeatures;
 		VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
 		features.pNext = &dynamicRendering;
 		if(core13 || extension) {
@@ -590,6 +596,13 @@ bool VulkanRenderer::selectPhysicalDevice() {
 			LogInfo << "Ignoring Vulkan device " << properties.deviceName << ": dynamic rendering not supported";
 			continue;
 		}
+
+		VkPhysicalDeviceMultiviewProperties multiviewProperties
+			= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES };
+		VkPhysicalDeviceProperties2 properties2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+		properties2.pNext = &multiviewProperties;
+		vkGetPhysicalDeviceProperties2(device, &properties2);
+		bool multiview = (multiviewFeatures.multiview == VK_TRUE && multiviewProperties.maxMultiviewViewCount >= 2);
 
 		uint32_t familyCount = 0;
 		vkGetPhysicalDeviceQueueFamilyProperties(device, &familyCount, nullptr);
@@ -620,6 +633,7 @@ bool VulkanRenderer::selectPhysicalDevice() {
 			m_properties = properties;
 			m_queueFamily = family;
 			m_dynamicRenderingExtension = !core13;
+			m_multiview = multiview;
 		}
 
 	}
@@ -661,9 +675,15 @@ bool VulkanRenderer::createDevice() {
 	m_features.tessellationShader = supported.tessellationShader;
 	m_features.textureCompressionASTC_LDR = supported.textureCompressionASTC_LDR;
 
+	VkPhysicalDeviceMultiviewFeatures multiviewFeatures
+		= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
+	multiviewFeatures.multiview = m_multiview ? VK_TRUE : VK_FALSE;
 	VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRendering
 		= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
 	dynamicRendering.dynamicRendering = VK_TRUE;
+	if(m_multiview) {
+		dynamicRendering.pNext = &multiviewFeatures;
+	}
 	VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
 	features.pNext = &dynamicRendering;
 	features.features = m_features;
@@ -1005,14 +1025,17 @@ void VulkanRenderer::releaseSwapchain() {
 }
 
 bool VulkanRenderer::createImageTarget(ImageTarget & target, VkFormat format, VkImageUsageFlags usage,
-                                       VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples) {
+                                       VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples,
+                                       uint32_t layers) {
+
+	arx_assert(layers == 1 || layers == 2);
 
 	VkImageCreateInfo image = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	image.imageType = VK_IMAGE_TYPE_2D;
 	image.format = format;
 	image.extent = { uint32_t(size.x), uint32_t(size.y), 1 };
 	image.mipLevels = 1;
-	image.arrayLayers = 1;
+	image.arrayLayers = layers;
 	image.samples = samples;
 	image.tiling = VK_IMAGE_TILING_OPTIMAL;
 	image.usage = usage;
@@ -1031,16 +1054,33 @@ bool VulkanRenderer::createImageTarget(ImageTarget & target, VkFormat format, Vk
 		return false;
 	}
 
+	target.layers = layers;
+	target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+
 	VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
 	view.image = target.image;
-	view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	view.viewType = (layers > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
 	view.format = format;
-	view.subresourceRange = { aspect, 0, 1, 0, 1 };
+	view.subresourceRange = { aspect, 0, 1, 0, layers };
+	// The handle is undefined after a failure, it must not reach the deferred destruction in releaseImageTarget()
 	if(!checkVk(vkCreateImageView(m_device, &view, nullptr, &target.view), "vkCreateImageView")) {
+		target.view = VK_NULL_HANDLE;
+		releaseImageTarget(target);
 		return false;
 	}
 
-	target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if(layers > 1 && (aspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0
+	   && (usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) == 0) {
+		for(uint32_t i = 0; i < layers; i++) {
+			view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			view.subresourceRange = { aspect, 0, 1, i, 1 };
+			if(!checkVk(vkCreateImageView(m_device, &view, nullptr, &target.layerViews[i]), "vkCreateImageView")) {
+				target.layerViews[i] = VK_NULL_HANDLE;
+				releaseImageTarget(target);
+				return false;
+			}
+		}
+	}
 
 	return true;
 }
@@ -1056,8 +1096,18 @@ void VulkanRenderer::releaseImageTarget(ImageTarget & target) {
 	VkImage image = target.image;
 	VmaAllocation allocation = target.allocation;
 	VkImageView view = target.view;
-	deferRelease([device, allocator, image, allocation, view]() {
-		vkDestroyImageView(device, view, nullptr);
+	VkImageView layerView0 = target.layerViews[0];
+	VkImageView layerView1 = target.layerViews[1];
+	deferRelease([device, allocator, image, allocation, view, layerView0, layerView1]() {
+		if(layerView1) {
+			vkDestroyImageView(device, layerView1, nullptr);
+		}
+		if(layerView0) {
+			vkDestroyImageView(device, layerView0, nullptr);
+		}
+		if(view) {
+			vkDestroyImageView(device, view, nullptr);
+		}
 		vmaDestroyImage(allocator, image, allocation);
 	});
 
@@ -1106,9 +1156,11 @@ void VulkanRenderer::releaseSizeDependentResources() {
 
 }
 
-bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples) {
+bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview) {
 
 	releaseSceneTargets();
+
+	uint32_t layers = multiview ? 2 : 1;
 
 	// The multisampled scene is resolved in-pass into m_sceneResolved and stays in tile memory on tiled GPUs
 	VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -1127,33 +1179,45 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 	VkImageUsageFlags depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
 	                               | (sampledStencil ? VK_IMAGE_USAGE_SAMPLED_BIT
 	                                                 : VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
-	if(!createImageTarget(m_sceneColor, m_colorFormat, usage, VK_IMAGE_ASPECT_COLOR_BIT, size, samples)
+	if(!createImageTarget(m_sceneColor, m_colorFormat, usage, VK_IMAGE_ASPECT_COLOR_BIT, size, samples, layers)
 	   || !createImageTarget(m_sceneDepth, m_depthFormat, depthUsage,
-	                         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, size, samples)
+	                         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, size, samples, layers)
 	   || (samples != VK_SAMPLE_COUNT_1_BIT
 	       && !createImageTarget(m_sceneResolved, m_colorFormat,
 	                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-	                             VK_IMAGE_ASPECT_COLOR_BIT, size, VK_SAMPLE_COUNT_1_BIT))) {
+	                             VK_IMAGE_ASPECT_COLOR_BIT, size, VK_SAMPLE_COUNT_1_BIT, layers))) {
 		LogError << "Failed to create " << size.x << "x" << size.y << " Vulkan scene targets";
 		releaseSceneTargets();
 		return false;
 	}
 
 	if(sampledStencil) {
-		VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-		view.image = m_sceneDepth.image;
-		view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-		view.format = m_depthFormat;
-		view.subresourceRange = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1 };
-		if(vkCreateImageView(m_device, &view, nullptr, &m_sceneStencilView) != VK_SUCCESS) {
-			m_sceneStencilView = VK_NULL_HANDLE;
+		bool stencilOk = true;
+		for(uint32_t i = 0; i < layers; i++) {
+			VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+			view.image = m_sceneDepth.image;
+			view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			view.format = m_depthFormat;
+			view.subresourceRange = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, i, 1 };
+			if(vkCreateImageView(m_device, &view, nullptr, &m_sceneStencilViews[i]) != VK_SUCCESS) {
+				m_sceneStencilViews[i] = VK_NULL_HANDLE;
+				stencilOk = false;
+			}
+		}
+		if(!stencilOk) {
+			for(VkImageView & view : m_sceneStencilViews) {
+				if(view) {
+					vkDestroyImageView(m_device, view, nullptr);
+					view = VK_NULL_HANDLE;
+				}
+			}
 		}
 	}
-	if(m_bloom && !m_sceneStencilView) {
+	if(m_bloom && !hasSceneStencilView()) {
 		LogWarning << "Vulkan scene stencil cannot be sampled: the held book gets the effects";
 	}
 
-	// Bloom chain from half the scene size down
+	// Bloom chain from half the scene size down (single-eye 2D chain when multiview, run sequentially per eye)
 	if(m_bloom) {
 		for(size_t i = 0; i < BloomLevels; i++) {
 			m_bloomSizes[i] = Vec2i(std::max<s32>(size.x >> (i + 1), 1), std::max<s32>(size.y >> (i + 1), 1));
@@ -1170,6 +1234,7 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 
 	m_sceneSize = size;
 	m_sceneSamples = samples;
+	m_sceneMultiview = multiview;
 
 	return true;
 }
@@ -1184,13 +1249,15 @@ void VulkanRenderer::releaseSceneTargets() {
 
 	m_pendingClear[TargetScene] = PendingClear();
 
-	if(m_sceneStencilView) {
-		VkDevice device = m_device;
-		VkImageView view = m_sceneStencilView;
-		deferRelease([device, view]() {
-			vkDestroyImageView(device, view, nullptr);
-		});
-		m_sceneStencilView = VK_NULL_HANDLE;
+	for(VkImageView & view : m_sceneStencilViews) {
+		if(view) {
+			VkDevice device = m_device;
+			VkImageView handle = view;
+			deferRelease([device, handle]() {
+				vkDestroyImageView(device, handle, nullptr);
+			});
+			view = VK_NULL_HANDLE;
+		}
 	}
 	releaseImageTarget(m_sceneColor);
 	releaseImageTarget(m_sceneDepth);
@@ -1200,6 +1267,7 @@ void VulkanRenderer::releaseSceneTargets() {
 	}
 	m_sceneSize = Vec2i(0);
 	m_sceneSamples = VK_SAMPLE_COUNT_1_BIT;
+	m_sceneMultiview = false;
 
 }
 
@@ -1253,6 +1321,7 @@ void VulkanRenderer::beginScene() {
 	Vec2i size(std::max<s32>(s32(float(m_size.x) * m_sceneScale + 0.5f), 1),
 	           std::max<s32>(s32(float(m_size.y) * m_sceneScale + 0.5f), 1));
 	VkSampleCountFlagBits samples = m_msaaSamples;
+	bool multiview = false;
 
 	if(!m_stereoViews.empty()) {
 		// The window is not multisampled in VR, the stereo scene is
@@ -1262,17 +1331,25 @@ void VulkanRenderer::beginScene() {
 			bool twoSamples = (config.vr.msaaSamples <= 2 && (m_stereoSampleCounts & VK_SAMPLE_COUNT_2_BIT));
 			samples = twoSamples ? VK_SAMPLE_COUNT_2_BIT : m_stereoSamples;
 		}
-		// The stereo scene always has its own targets, the eyes side by side with an even width each
-		Vec2i eye(m_stereoSize.x / s32(m_stereoViews.size()), m_stereoSize.y);
-		m_stereoEyeSize = Vec2i(std::max<s32>((s32(float(eye.x) * m_sceneScale + 0.5f) + 1) / 2 * 2, 2),
-		                        std::max<s32>(s32(float(eye.y) * m_sceneScale + 0.5f), 1));
-		size = Vec2i(m_stereoEyeSize.x * s32(m_stereoViews.size()), m_stereoEyeSize.y);
+		multiview = m_multiview && m_stereoViews.size() == 2;
+		if(multiview) {
+			m_stereoEyeSize = Vec2i(std::max<s32>(s32(float(m_stereoSize.x) * m_sceneScale + 0.5f), 1),
+			                        std::max<s32>(s32(float(m_stereoSize.y) * m_sceneScale + 0.5f), 1));
+			size = m_stereoEyeSize;
+		} else {
+			// Side-by-side stereo fallback: even width per eye
+			Vec2i eye(m_stereoSize.x / s32(m_stereoViews.size()), m_stereoSize.y);
+			m_stereoEyeSize = Vec2i(std::max<s32>((s32(float(eye.x) * m_sceneScale + 0.5f) + 1) / 2 * 2, 2),
+			                        std::max<s32>(s32(float(eye.y) * m_sceneScale + 0.5f), 1));
+			size = Vec2i(m_stereoEyeSize.x * s32(m_stereoViews.size()), m_stereoEyeSize.y);
+		}
 	} else if(m_sceneScale >= 1.f && !m_bloom && m_colorGrading == 0) {
 		// The scene has its own targets for the render scale and the effects applied after it
 		return;
 	}
-	if((size != m_sceneSize || samples != m_sceneSamples || bool(m_bloomTargets[0].image) != m_bloom)
-	   && !createSceneTargets(size, samples)) {
+	if((size != m_sceneSize || samples != m_sceneSamples || multiview != m_sceneMultiview
+	    || bool(m_bloomTargets[0].image) != m_bloom)
+	   && !createSceneTargets(size, samples, multiview)) {
 		return;
 	}
 
@@ -1503,7 +1580,7 @@ void VulkanRenderer::transition(ImageTarget & target, VkImageLayout layout, VkIm
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.image = target.image;
-	barrier.subresourceRange = { aspect, 0, 1, 0, 1 };
+	barrier.subresourceRange = { aspect, 0, 1, 0, target.layers };
 
 	vkCmdPipelineBarrier(m_frames[m_frameIndex].commands, src.stage, dst.stage, 0, 0, nullptr, 0, nullptr, 1,
 	                     &barrier);
@@ -1515,7 +1592,7 @@ void VulkanRenderer::transition(ImageTarget & target, VkImageLayout layout, VkIm
 void VulkanRenderer::flushPendingClear(RenderTargetSlot slot) {
 
 	PendingClear & pending = m_pendingClear[slot];
-	if(!pending.color && !(slot == TargetScene && m_sceneStencilView != VK_NULL_HANDLE && pending.stencil)) {
+	if(!pending.color && !(slot == TargetScene && hasSceneStencilView() && pending.stencil)) {
 		return;
 	}
 
@@ -1596,7 +1673,7 @@ void VulkanRenderer::beginRendering() {
 		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		barrier.image = target.image;
-		barrier.subresourceRange = { aspect, 0, 1, 0, 1 };
+		barrier.subresourceRange = { aspect, 0, 1, 0, target.layers };
 		target.layout = newLayout;
 	};
 	addTransition(colorTarget, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
@@ -1619,7 +1696,7 @@ void VulkanRenderer::beginRendering() {
 	// The multisampled scene is resolved in-pass and never resumed; output color can be resumed after captureHeldPanel
 	bool colorTransient = m_inScene && resolve;
 	// Scene depth without bloom and UI depth are transient (never stored); never LOAD_OP_LOAD a discarded target
-	bool depthTransient = (m_inScene && !m_sceneStencilView) || output;
+	bool depthTransient = (m_inScene && !hasSceneStencilView()) || output;
 
 	VkRenderingAttachmentInfoKHR color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
 	color.imageView = colorTarget.view;
@@ -1660,7 +1737,9 @@ void VulkanRenderer::beginRendering() {
 
 	VkRenderingInfoKHR info = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
 	info.renderArea = { { 0, 0 }, { uint32_t(size.x), uint32_t(size.y) } };
+	// Per Vulkan spec, layerCount must be 1 when viewMask is non-zero
 	info.layerCount = 1;
+	info.viewMask = (m_inScene && m_sceneMultiview) ? 0x3u : 0u;
 	info.colorAttachmentCount = 1;
 	info.pColorAttachments = &color;
 	info.pDepthAttachment = &depth;
@@ -1723,7 +1802,8 @@ void VulkanRenderer::initialize() {
 			totalVRAM += memory.memoryHeaps[i].size;
 		}
 	}
-	LogInfo << " ├─ MSAA: " << int(m_msaaSamples) << "x, VR scene " << int(m_stereoSamples) << "x";
+	LogInfo << " ├─ MSAA: " << int(m_msaaSamples) << "x, VR scene " << int(m_stereoSamples) << "x"
+	        << (m_multiview ? ", multiview" : "");
 	LogInfo << " └─ VRAM: " << (totalVRAM / 1024 / 1024) << " MiB";
 	CrashHandler::setVariable("VRAM size", totalVRAM);
 
@@ -2298,7 +2378,7 @@ void VulkanRenderer::invalidateBoundState() {
 template <class DrawFunction>
 void VulkanRenderer::drawViews(const DrawFunction & draw) {
 
-	if(!stereoActive()) {
+	if(!stereoActive() || m_sceneMultiview) {
 		m_stats.draws++;
 		draw();
 		return;
@@ -2727,15 +2807,22 @@ void VulkanRenderer::copyToRuntimeImage(ImageTarget & source, const Rect & area,
 
 }
 
-void VulkanRenderer::copyStereoEyeToImage(size_t eye, VkImage image) {
+bool VulkanRenderer::copyStereoEyeToImage(size_t eye, VkImage image, uint32_t targetLayer) {
 
-	if(m_stereoViews.empty() && m_stereoSize.x <= 0) {
-		return;
+	if(!m_stereoOutput.image || m_stereoSize.x <= 0 || m_stereoSize.y <= 0 || eye >= 2) {
+		return false;
+	}
+
+	// No copy fallback: eye swapchains lack TRANSFER_DST usage, see VRGraphicsVulkan::getEyeSwapchainUsage()
+	if(m_stereoOutput.layers > 1) {
+		return drawToRuntimeImage(m_stereoOutput, m_stereoOutput.layerViews[eye], m_stereoSize,
+		                          Rect(m_stereoSize.x, m_stereoSize.y), image, targetLayer, false);
 	}
 
 	s32 width = m_stereoSize.x / 2;
-	drawToRuntimeImage(m_stereoOutput, m_stereoSize, Rect(s32(eye) * width, 0, s32(eye + 1) * width, m_stereoSize.y),
-	                   image);
+	return drawToRuntimeImage(m_stereoOutput, m_stereoOutput.view, m_stereoSize,
+	                          Rect(s32(eye) * width, 0, s32(eye + 1) * width, m_stereoSize.y), image, targetLayer,
+	                          false);
 
 }
 
@@ -2745,7 +2832,7 @@ void VulkanRenderer::copyOutputToImage(VkImage image) {
 	flushPendingClear(TargetOutput);
 
 	ImageTarget & source = m_outputResolved.image ? m_outputResolved : m_outputColor;
-	drawToRuntimeImage(source, m_outputSize, Rect(m_outputSize.x, m_outputSize.y), image);
+	drawToRuntimeImage(source, source.view, m_outputSize, Rect(m_outputSize.x, m_outputSize.y), image, 0, true);
 
 }
 

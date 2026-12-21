@@ -44,6 +44,17 @@ static const char d3d11ShaderSource[] = R"HLSL(
 #define half4_t float4
 #endif
 
+#ifdef MULTIVIEW
+struct VSViewConstants {
+	float4x4 transform;
+	float4 camera; // World position of the camera
+	float4x4 modelToWorld; // From pre-transformed model vertices to world space, for per-pixel highlights
+};
+
+cbuffer VSConstants : register(b0) {
+	VSViewConstants vsViews[2];
+};
+#else
 cbuffer VSConstants : register(b0) {
 	float4x4 transform;
 	#ifndef __spirv__
@@ -56,6 +67,7 @@ cbuffer VSConstants : register(b0) {
 	float4x4 prevTransform; // Like transform for the positions of the previous frame (differs for VR eyes)
 	#endif
 };
+#endif
 
 cbuffer PSConstants : register(b0) {
 	int4 stages[3]; // x = color op, y = alpha op, z = has texture
@@ -142,6 +154,18 @@ struct PSOutput {
 	#endif
 };
 
+#ifdef MULTIVIEW
+#define VS_VIEW_PARAM , uint viewIndex : SV_ViewID
+#define VS_TRANSFORM vsViews[viewIndex].transform
+#define VS_CAMERA vsViews[viewIndex].camera
+#define VS_MODEL_TO_WORLD vsViews[viewIndex].modelToWorld
+#else
+#define VS_VIEW_PARAM
+#define VS_TRANSFORM transform
+#define VS_CAMERA camera
+#define VS_MODEL_TO_WORLD modelToWorld
+#endif
+
 #ifdef SIMPLE_SHADER
 VSOutput makeSimpleOutput(float4 clip, half4_t color, float2 uv0) {
 	VSOutput o;
@@ -153,12 +177,12 @@ VSOutput makeSimpleOutput(float4 clip, half4_t color, float2 uv0) {
 	return o;
 }
 
-VSOutput vsTL(float4 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0) {
-	return makeSimpleOutput(mul(transform, position), color, uv);
+VSOutput vsTL(float4 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0 VS_VIEW_PARAM) {
+	return makeSimpleOutput(mul(VS_TRANSFORM, position), color, uv);
 }
 
-VSOutput vsWorld(float3 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0) {
-	return makeSimpleOutput(mul(transform, float4(position, 1)), color, uv);
+VSOutput vsWorld(float3 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0 VS_VIEW_PARAM) {
+	return makeSimpleOutput(mul(VS_TRANSFORM, float4(position, 1)), color, uv);
 }
 #else
 VSOutput makeOutput(float4 clip, float4 prevClip, half4_t color, float2 uv0, float2 uv1, float2 uv2) {
@@ -188,38 +212,38 @@ VSOutput vsTL(float4 position : POSITION, half4_t color : COLOR, float2 uv : TEX
               #ifndef __spirv__
               float4 prevPosition : PREVPOSITION,
               #endif
-              float3 normal : NORMAL) {
+              float3 normal : NORMAL VS_VIEW_PARAM) {
 	#ifndef __spirv__
 	float4 prevClip = prevPosition.w > 0 ? mul(prevTransform, prevPosition) : float4(0, 0, 0, 0);
 	#else
 	float4 prevClip = float4(0, 0, 0, 0);
 	#endif
-	VSOutput o = makeOutput(mul(transform, position), prevClip, color, uv, float2(0, 0), float2(0, 0));
+	VSOutput o = makeOutput(mul(VS_TRANSFORM, position), prevClip, color, uv, float2(0, 0), float2(0, 0));
 	// Models provide a world space normal for per-pixel highlights
 	if(dot(normal, normal) > 0) {
-		float4 world = mul(modelToWorld, position);
+		float4 world = mul(VS_MODEL_TO_WORLD, position);
 		o.world = world.xyz / world.w;
 		o.normal = normal;
-		o.view = camera.xyz - o.world;
+		o.view = VS_CAMERA.xyz - o.world;
 	}
 	return o;
 }
 
 VSOutput vsWorld(float3 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0,
-                 float3 normal : NORMAL) {
-	VSOutput o = makeOutput(mul(transform, float4(position, 1)), float4(0, 0, 0, 0), color, uv, float2(0, 0),
+                 float3 normal : NORMAL VS_VIEW_PARAM) {
+	VSOutput o = makeOutput(mul(VS_TRANSFORM, float4(position, 1)), float4(0, 0, 0, 0), color, uv, float2(0, 0),
 	                        float2(0, 0));
 	o.world = position;
 	o.normal = normal;
-	o.view = camera.xyz - position;
+	o.view = VS_CAMERA.xyz - position;
 	return o;
 }
 
 VSOutput vsWorld3(float3 position : POSITION, half4_t color : COLOR, float2 uv0 : TEXCOORD0,
-                  float2 uv1 : TEXCOORD1, float2 uv2 : TEXCOORD2) {
-	VSOutput o = makeOutput(mul(transform, float4(position, 1)), float4(0, 0, 0, 0), color, uv0, uv1, uv2);
+                  float2 uv1 : TEXCOORD1, float2 uv2 : TEXCOORD2 VS_VIEW_PARAM) {
+	VSOutput o = makeOutput(mul(VS_TRANSFORM, float4(position, 1)), float4(0, 0, 0, 0), color, uv0, uv1, uv2);
 	o.world = position;
-	o.view = camera.xyz - position;
+	o.view = VS_CAMERA.xyz - position;
 	return o;
 }
 #endif

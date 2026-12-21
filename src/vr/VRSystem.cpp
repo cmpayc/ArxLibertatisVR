@@ -590,6 +590,7 @@ VRSystem::VRSystem()
 	, m_frameActive(false)
 	, m_shouldRender(false)
 	, m_rendered(false)
+	, m_eyeCopyFailed(false)
 {
 	for(XrView & view : m_views) {
 		view = { XR_TYPE_VIEW };
@@ -996,18 +997,42 @@ bool VRSystem::createSwapchains() {
 		return false;
 	}
 
-	for(EyeSwapchain & swapchain : m_swapchains) {
+	m_multiviewSwapchain = m_graphics->usesMultiviewSwapchain();
 
+	auto makeInfo = [&](uint32_t arraySize) {
 		XrSwapchainCreateInfo info = { XR_TYPE_SWAPCHAIN_CREATE_INFO };
-		info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT
-		                  | m_graphics->getExtraSwapchainUsage();
+		info.usageFlags = m_graphics->getEyeSwapchainUsage();
 		info.format = m_colorFormat;
 		info.sampleCount = 1;
 		info.width = uint32_t(m_eyeSize.x);
 		info.height = uint32_t(m_eyeSize.y);
 		info.faceCount = 1;
-		info.arraySize = 1;
+		info.arraySize = arraySize;
 		info.mipCount = 1;
+		return info;
+	};
+
+	if(m_multiviewSwapchain) {
+		XrSwapchainCreateInfo info = makeInfo(uint32_t(EyeCount));
+		XrResult result = xrCreateSwapchain(m_session, &info, &m_swapchains[0].handle);
+		if(XR_SUCCEEDED(result)) {
+			if(!m_graphics->enumerateImages(m_swapchains[0].handle, m_swapchains[0].images)) {
+				return false;
+			}
+			m_graphics->setMultiviewSwapchain(true);
+			return true;
+		}
+		m_swapchains[0].handle = XR_NULL_HANDLE;
+		LogWarning << "OpenXR: 2-layer eye swapchain failed (" << resultString(m_instance, result)
+		           << "), falling back to per-eye swapchains";
+		m_multiviewSwapchain = false;
+	}
+
+	m_graphics->setMultiviewSwapchain(false);
+	for(size_t i = 0; i < EyeCount; i++) {
+
+		EyeSwapchain & swapchain = m_swapchains[i];
+		XrSwapchainCreateInfo info = makeInfo(1);
 		if(!check(xrCreateSwapchain(m_session, &info, &swapchain.handle), "xrCreateSwapchain")) {
 			swapchain.handle = XR_NULL_HANDLE;
 			return false;
@@ -1038,6 +1063,10 @@ void VRSystem::destroySwapchains() {
 			xrDestroySwapchain(swapchain.handle);
 		}
 		swapchain = EyeSwapchain();
+	}
+	m_multiviewSwapchain = false;
+	if(m_graphics) {
+		m_graphics->setMultiviewSwapchain(false);
 	}
 
 }
@@ -1263,6 +1292,7 @@ bool VRSystem::beginFrame() {
 
 	m_shouldRender = false;
 	m_rendered = false;
+	m_eyeCopyFailed = false;
 	m_stereoRendered = false;
 	m_stereoViews.clear();
 	m_uiSubmitted = false;
@@ -1446,10 +1476,34 @@ void VRSystem::releaseSwapchainImage(EyeSwapchain & swapchain) {
 }
 
 u64 VRSystem::acquireEyeImage(size_t eye) {
-	return acquireSwapchainImage(m_swapchains[eye]);
+	arx_assert(!m_multiviewSwapchain || eye == 0);
+	return acquireSwapchainImage(m_swapchains[m_multiviewSwapchain ? 0 : eye]);
 }
 
 void VRSystem::releaseEyeImage(size_t eye) {
+
+	if(m_multiviewSwapchain) {
+		EyeSwapchain & swapchain = m_swapchains[0];
+		if(eye != 0 || !swapchain.acquired) {
+			return;
+		}
+
+		releaseSwapchainImage(swapchain);
+
+		for(size_t e = 0; e < EyeCount; e++) {
+			XrCompositionLayerProjectionView & layerView = m_layerViews[e];
+			layerView = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
+			layerView.pose = m_views[e].pose;
+			layerView.fov = m_views[e].fov;
+			layerView.subImage.swapchain = swapchain.handle;
+			layerView.subImage.imageRect.offset = { 0, 0 };
+			layerView.subImage.imageRect.extent = { m_eyeSize.x, m_eyeSize.y };
+			layerView.subImage.imageArrayIndex = uint32_t(e);
+		}
+
+		m_rendered = true;
+		return;
+	}
 
 	EyeSwapchain & swapchain = m_swapchains[eye];
 	if(!swapchain.acquired) {
@@ -1497,8 +1551,9 @@ void VRSystem::endFrame() {
 
 	std::vector<const XrCompositionLayerBaseHeader *> layers;
 
+	// An unwritten eye image is released (it was acquired) but must not be shown
 	XrCompositionLayerProjection projection = { XR_TYPE_COMPOSITION_LAYER_PROJECTION };
-	if(m_shouldRender && m_rendered) {
+	if(m_shouldRender && m_rendered && !m_eyeCopyFailed) {
 		projection.space = m_stageSpace;
 		projection.viewCount = uint32_t(m_layerViews.size());
 		projection.views = m_layerViews.data();
@@ -1546,6 +1601,7 @@ void VRSystem::endFrame() {
 	m_frameActive = false;
 	m_shouldRender = false;
 	m_rendered = false;
+	m_eyeCopyFailed = false;
 	m_uiSubmitted = false;
 	m_uiPanels.clear();
 
@@ -1585,17 +1641,41 @@ void VRSystem::endStereoRender(const Vec2i & windowSize) {
 		return;
 	}
 
-	for(size_t eye = 0; eye < EyeCount; eye++) {
-		u64 image = acquireEyeImage(eye);
-		if(!image) {
-			continue;
+	if(m_multiviewSwapchain) {
+		u64 image = acquireEyeImage(0);
+		if(image) {
+			{
+				VRPerfTimer copyTimer(VRPerfImageCopy);
+				for(size_t eye = 0; eye < EyeCount; eye++) {
+					if(!m_graphics->copyEyeToImage(eye, image)) {
+						m_eyeCopyFailed = true;
+						break;
+					}
+				}
+			}
+			if(!m_graphics->defersSwapchainRelease()) {
+				releaseEyeImage(0);
+			}
 		}
-		{
-			VRPerfTimer copyTimer(VRPerfImageCopy);
-			m_graphics->copyEyeToImage(eye, image);
-		}
-		if(!m_graphics->defersSwapchainRelease()) {
-			releaseEyeImage(eye);
+	} else {
+		for(size_t eye = 0; eye < EyeCount; eye++) {
+			u64 image = acquireEyeImage(eye);
+			if(!image) {
+				m_eyeCopyFailed = true;
+				break;
+			}
+			{
+				VRPerfTimer copyTimer(VRPerfImageCopy);
+				if(!m_graphics->copyEyeToImage(eye, image)) {
+					m_eyeCopyFailed = true;
+				}
+			}
+			if(!m_graphics->defersSwapchainRelease()) {
+				releaseEyeImage(eye);
+			}
+			if(m_eyeCopyFailed) {
+				break;
+			}
 		}
 	}
 

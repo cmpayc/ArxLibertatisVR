@@ -46,6 +46,11 @@
 #include "vsWorld3.h"
 #include "vsTLSimple.h"
 #include "vsWorldSimple.h"
+#include "vsTLMultiview.h"
+#include "vsWorldMultiview.h"
+#include "vsWorld3Multiview.h"
+#include "vsTLSimpleMultiview.h"
+#include "vsWorldSimpleMultiview.h"
 #include "psMain.h"
 #include "psSimple.h"
 #include "psCutout.h"
@@ -167,6 +172,7 @@ struct PipelineState {
 	bool premultipliedAlpha = false; //!< The VR interface layer, see setPremultipliedAlphaOutput()
 	bool stencilMark = false; //!< Set the scene stencil to 1: no effects there, see setSceneEffectsExcluded()
 	ShaderVariant shaderVariant = ShaderFull;
+	bool multiview = false; //!< Stereo multiview render pass (viewMask = 0b11)
 
 	uint64_t key() const {
 		return uint64_t(vertexType) | (uint64_t(topology) << 2) | (uint64_t(blendSrc) << 5)
@@ -174,7 +180,7 @@ struct PipelineState {
 		       | (uint64_t(cull) << 15) | (uint64_t(depthTest) << 16) | (uint64_t(depthWrite) << 17)
 		       | (uint64_t(depthBias) << 18) | (uint64_t(wireframe) << 19) | (uint64_t(samples) << 20)
 		       | (uint64_t(premultipliedAlpha) << 27) | (uint64_t(stencilMark) << 28)
-		       | (uint64_t(shaderVariant) << 29);
+		       | (uint64_t(shaderVariant) << 29) | (uint64_t(multiview) << 31);
 	}
 
 	static PipelineState fromKey(uint64_t key) {
@@ -194,6 +200,7 @@ struct PipelineState {
 		state.premultipliedAlpha = ((key >> 27) & 1) != 0;
 		state.stencilMark = ((key >> 28) & 1) != 0;
 		state.shaderVariant = ShaderVariant((key >> 29) & 3);
+		state.multiview = ((key >> 31) & 1) != 0;
 		return state;
 	}
 
@@ -241,6 +248,26 @@ bool VulkanRenderer::createPipelineResources() {
 	                                                     "vsTLSimple");
 	m_vertexShadersSimple[VertexWorld] = createShaderModule(m_device, spirv_vsWorldSimple, sizeof(spirv_vsWorldSimple),
 	                                                        "vsWorldSimple");
+	if(m_multiview) {
+		m_vertexShadersMultiview[VertexTL] = createShaderModule(m_device, spirv_vsTLMultiview,
+		                                                        sizeof(spirv_vsTLMultiview), "vsTLMultiview");
+		m_vertexShadersMultiview[VertexWorld] = createShaderModule(m_device, spirv_vsWorldMultiview,
+		                                                           sizeof(spirv_vsWorldMultiview), "vsWorldMultiview");
+		m_vertexShadersMultiview[VertexWorld3] = createShaderModule(m_device, spirv_vsWorld3Multiview,
+		                                                            sizeof(spirv_vsWorld3Multiview),
+		                                                            "vsWorld3Multiview");
+		m_vertexShadersSimpleMultiview[VertexTL] = createShaderModule(m_device, spirv_vsTLSimpleMultiview,
+		                                                              sizeof(spirv_vsTLSimpleMultiview),
+		                                                              "vsTLSimpleMultiview");
+		m_vertexShadersSimpleMultiview[VertexWorld] = createShaderModule(m_device, spirv_vsWorldSimpleMultiview,
+		                                                                 sizeof(spirv_vsWorldSimpleMultiview),
+		                                                                 "vsWorldSimpleMultiview");
+		if(!m_vertexShadersMultiview[VertexTL] || !m_vertexShadersMultiview[VertexWorld]
+		   || !m_vertexShadersMultiview[VertexWorld3] || !m_vertexShadersSimpleMultiview[VertexTL]
+		   || !m_vertexShadersSimpleMultiview[VertexWorld]) {
+			return false;
+		}
+	}
 	m_pixelShader = createShaderModule(m_device, spirv_psMain, sizeof(spirv_psMain), "psMain");
 	m_pixelShaderSimple = createShaderModule(m_device, spirv_psSimple, sizeof(spirv_psSimple), "psSimple");
 	m_pixelShaderCutout = createShaderModule(m_device, spirv_psCutout, sizeof(spirv_psCutout), "psCutout");
@@ -463,6 +490,14 @@ void VulkanRenderer::releasePipelineResources() {
 		vkDestroyShaderModule(m_device, module, nullptr);
 		module = VK_NULL_HANDLE;
 	}
+	for(VkShaderModule & module : m_vertexShadersMultiview) {
+		vkDestroyShaderModule(m_device, module, nullptr);
+		module = VK_NULL_HANDLE;
+	}
+	for(VkShaderModule & module : m_vertexShadersSimpleMultiview) {
+		vkDestroyShaderModule(m_device, module, nullptr);
+		module = VK_NULL_HANDLE;
+	}
 	vkDestroyShaderModule(m_device, m_pixelShader, nullptr);
 	m_pixelShader = VK_NULL_HANDLE;
 	vkDestroyShaderModule(m_device, m_pixelShaderSimple, nullptr);
@@ -491,7 +526,12 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 	bool simpleShader = (state.shaderVariant != ShaderFull);
 	arx_assert(!simpleShader || state.vertexType != VertexWorld3);
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	stages[0].module = simpleShader ? m_vertexShadersSimple[state.vertexType] : m_vertexShaders[state.vertexType];
+	if(state.multiview) {
+		stages[0].module = simpleShader ? m_vertexShadersSimpleMultiview[state.vertexType]
+		                                : m_vertexShadersMultiview[state.vertexType];
+	} else {
+		stages[0].module = simpleShader ? m_vertexShadersSimple[state.vertexType] : m_vertexShaders[state.vertexType];
+	}
 	stages[0].pName = vertexEntries[state.vertexType];
 	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
 	switch(state.shaderVariant) {
@@ -623,6 +663,7 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 	dynamic.pDynamicStates = dynamicStates;
 
 	VkPipelineRenderingCreateInfoKHR rendering = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+	rendering.viewMask = state.multiview ? 0x3u : 0u;
 	rendering.colorAttachmentCount = 1;
 	rendering.pColorAttachmentFormats = &m_colorFormat;
 	rendering.depthAttachmentFormat = m_depthFormat;
@@ -700,7 +741,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	 */
 	BlendingFactor blendSrc = m_state.getBlendSrc();
 	BlendingFactor blendDst = m_state.getBlendDst();
-	bool stencilMark = m_sceneEffectsExcluded && m_inScene && m_sceneStencilView;
+	bool stencilMark = m_sceneEffectsExcluded && m_inScene && hasSceneStencilView();
 	TestMode alphaTest = TestNone;
 	if(m_state.getAlphaCutout()) {
 		arx_assert_msg(blendSrc != BlendInvSrcAlpha && blendDst != BlendSrcAlpha,
@@ -827,8 +868,12 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	state.depthBias = (m_state.getDepthOffset() != 0);
 	state.wireframe = m_wireframe;
 	state.samples = samples;
+	bool stereo = stereoActive();
+	bool multiview = m_inScene && m_sceneMultiview;
+
 	state.premultipliedAlpha = m_premultipliedAlpha && !m_inScene;
 	state.stencilMark = stencilMark;
+	state.multiview = multiview;
 
 	bool useSimple = (type != VertexWorld3 && !state.sampleShading
 	                  && psConstants.stages[0][3] == 0
@@ -857,22 +902,29 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 
 	// Dynamic state
 
-	bool stereo = stereoActive();
+	if(!m_viewportValid) {
+		if(multiview) {
+			VkViewport viewport = {
+				0.f, float(m_stereoEyeSize.y),
+				float(m_stereoEyeSize.x), -float(m_stereoEyeSize.y), 0.f, 1.f
+			};
+			vkCmdSetViewport(commands, 0, 1, &viewport);
+			m_viewportValid = true;
+		} else if(!stereo) {
+			// The game uses window pixels, the scaled 3D scene is smaller (see drawViews for the stereo scene)
+			Vec2f scale = targetScale();
 
-	if(!stereo && !m_viewportValid) {
-		// The game uses window pixels, the scaled 3D scene is smaller (see drawViews for the stereo scene)
-		Vec2f scale = targetScale();
-
-		// Negative height: the y axis points up in clip space like in OpenGL and Direct3D
-		VkViewport viewport;
-		viewport.x = float(m_viewport.left) * scale.x;
-		viewport.y = float(m_viewport.bottom) * scale.y;
-		viewport.width = float(std::max<s32>(m_viewport.width(), 1)) * scale.x;
-		viewport.height = -float(std::max<s32>(m_viewport.height(), 1)) * scale.y;
-		viewport.minDepth = 0.f;
-		viewport.maxDepth = 1.f;
-		vkCmdSetViewport(commands, 0, 1, &viewport);
-		m_viewportValid = true;
+			// Negative height: the y axis points up in clip space like in OpenGL and Direct3D
+			VkViewport viewport;
+			viewport.x = float(m_viewport.left) * scale.x;
+			viewport.y = float(m_viewport.bottom) * scale.y;
+			viewport.width = float(std::max<s32>(m_viewport.width(), 1)) * scale.x;
+			viewport.height = -float(std::max<s32>(m_viewport.height(), 1)) * scale.y;
+			viewport.minDepth = 0.f;
+			viewport.maxDepth = 1.f;
+			vkCmdSetViewport(commands, 0, 1, &viewport);
+			m_viewportValid = true;
+		}
 	}
 
 	if(!m_scissorValid) {
@@ -899,7 +951,10 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 
 	// Constants
 
+	static_assert(sizeof(VSConstants) == 144, "VSConstants must match HLSL VSViewConstants packing");
 	VkDeviceSize alignment = std::max<VkDeviceSize>(m_properties.limits.minUniformBufferOffsetAlignment, 16);
+	// Always allocate the full vsViews[2] range when multiview is enabled so dynamicOffset + range <= chunkSize
+	VkDeviceSize vsAllocSize = m_multiview ? (sizeof(VSConstants) * 2) : sizeof(VSConstants);
 
 	{
 		auto getModelToWorld = [&]() -> glm::mat4x4 {
@@ -930,7 +985,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		};
 
 		if(stereo) {
-			// The eyes of the stereo scene have their own constants, both in one allocation, see drawViews()
+			// The eyes of the stereo scene have their own constants, both in one allocation
 			const size_t MaxViews = 2; // See m_stereoVSOffsets
 			size_t slot = (type == VertexTL) ? 0 : 1;
 			StereoVSCache & cache = m_stereoVSCache[slot];
@@ -946,18 +1001,34 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			} else {
 				glm::mat4x4 modelToWorld = getModelToWorld();
 				size_t views = std::min(m_stereoViews.size(), MaxViews);
-				VkDeviceSize stride = (sizeof(VSConstants) + alignment - 1) / alignment * alignment;
-				if(!allocate(m_frames[m_frameIndex].constants, stride * views, alignment, m_vsConstants)) {
-					return false;
-				}
-				for(size_t eye = 0; eye < views; eye++) {
-					const StereoView & view = m_stereoViews[eye];
-					// Pre-transformed vertices are re-projected from the center camera into the eye
-					glm::mat4x4 transform = (type == VertexTL) ? view.screenToClip : view.projection * view.view;
-					VSConstants constants;
-					fill(constants, transform, view.view, modelToWorld);
-					std::memcpy(static_cast<u8 *>(m_vsConstants.data) + eye * stride, &constants, sizeof(VSConstants));
-					m_stereoVSOffsets[eye] = uint32_t(m_vsConstants.offset + eye * stride);
+				if(multiview) {
+					if(!allocate(m_frames[m_frameIndex].constants, vsAllocSize, alignment, m_vsConstants)) {
+						return false;
+					}
+					VSConstants * dst = static_cast<VSConstants *>(m_vsConstants.data);
+					for(size_t eye = 0; eye < MaxViews; eye++) {
+						const StereoView & view = m_stereoViews[std::min(eye, views - 1)];
+						// Pre-transformed vertices are re-projected from the center camera into the eye
+						glm::mat4x4 transform = (type == VertexTL) ? view.screenToClip : view.projection * view.view;
+						fill(dst[eye], transform, view.view, modelToWorld);
+					}
+					m_stereoVSOffsets[0] = uint32_t(m_vsConstants.offset);
+					m_stereoVSOffsets[1] = uint32_t(m_vsConstants.offset);
+				} else {
+					VkDeviceSize stride = (vsAllocSize + alignment - 1) / alignment * alignment;
+					if(!allocate(m_frames[m_frameIndex].constants, stride * views, alignment, m_vsConstants)) {
+						return false;
+					}
+					for(size_t eye = 0; eye < views; eye++) {
+						const StereoView & view = m_stereoViews[eye];
+						// Pre-transformed vertices are re-projected from the center camera into the eye
+						glm::mat4x4 transform = (type == VertexTL) ? view.screenToClip : view.projection * view.view;
+						VSConstants constants;
+						fill(constants, transform, view.view, modelToWorld);
+						std::memcpy(static_cast<u8 *>(m_vsConstants.data) + eye * stride, &constants,
+						            sizeof(VSConstants));
+						m_stereoVSOffsets[eye] = uint32_t(m_vsConstants.offset + eye * stride);
+					}
 				}
 				cache.frame = m_frameSerial;
 				cache.buffer = m_vsConstants.buffer;
@@ -973,7 +1044,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			fill(constants, transform, m_view, modelToWorld);
 			if(!m_vsConstants.buffer || !m_vsConstantsValid
 			   || std::memcmp(&m_vsConstantsData, &constants, sizeof(constants)) != 0) {
-				if(!allocate(m_frames[m_frameIndex].constants, sizeof(VSConstants), alignment, m_vsConstants)) {
+				if(!allocate(m_frames[m_frameIndex].constants, vsAllocSize, alignment, m_vsConstants)) {
 					return false;
 				}
 				std::memcpy(m_vsConstants.data, &constants, sizeof(VSConstants));
@@ -1024,7 +1095,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			return false;
 		}
 
-		VkDescriptorBufferInfo vsBuffer = { descriptors.vsConstants, 0, sizeof(VSConstants) };
+		VkDescriptorBufferInfo vsBuffer = { descriptors.vsConstants, 0, vsAllocSize };
 		VkDescriptorBufferInfo psBuffer = { descriptors.psConstants, 0, sizeof(PSConstants) };
 		VkDescriptorBufferInfo lightBuffer = { descriptors.lightConstants, 0, sizeof(LightConstants) };
 		VkDescriptorImageInfo images[TextureSlotCount];
@@ -1068,7 +1139,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	}
 
 	// Dynamic offsets in the order of the bindings
-	if(stereo) {
+	if(stereo && !multiview) {
 		// drawViews() binds the descriptor set with each eye's VS constant offset
 		m_boundConstantOffsets[0] = std::numeric_limits<uint32_t>::max();
 		m_boundConstantOffsets[1] = uint32_t(m_psConstants.offset);

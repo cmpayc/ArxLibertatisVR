@@ -61,8 +61,16 @@ public:
 	[[nodiscard]] virtual bool defersSwapchainRelease() const { return false; }
 	//! Submit recorded commands before releasing deferred swapchain images in VRSystem::endFrame()
 	virtual void submitFrame() { }
+	//! Whether the backend prefers a single 2-layer OpenXR eye swapchain rendered via multiview
+	[[nodiscard]] virtual bool usesMultiviewSwapchain() const { return false; }
+	//! Inform the backend whether a 2-layer OpenXR eye swapchain is active (false on runtime fallback)
+	virtual void setMultiviewSwapchain(bool enabled) { ARX_UNUSED(enabled); }
 	//! Usage flags needed for the swapchain images in addition to color attachment and transfer destination
 	[[nodiscard]] virtual XrSwapchainUsageFlags getExtraSwapchainUsage() const { return 0; }
+	//! Usage flags for eye swapchains (Vulkan omits TRANSFER_DST_BIT for UBWC and subsampled foveation compatibility)
+	[[nodiscard]] virtual XrSwapchainUsageFlags getEyeSwapchainUsage() const {
+		return XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | getExtraSwapchainUsage();
+	}
 	
 	//! Check the requirements of the runtime once the instance exists, before the renderer is created
 	virtual bool checkRequirements(XrInstance instance, XrSystemId system) = 0;
@@ -90,7 +98,8 @@ public:
 	 * \return false if nothing was rendered
 	 */
 	virtual bool endStereo(bool uiActive) = 0;
-	virtual void copyEyeToImage(size_t eye, u64 image) = 0;
+	//! \return false if the image was not written: the frame then has no projection layer, see VRSystem::endFrame()
+	virtual bool copyEyeToImage(size_t eye, u64 image) = 0;
 	//! Show the center of the left eye in the window, cropped to the window aspect ratio
 	virtual void drawEyeToWindow(const Vec2i & windowSize) = 0;
 	

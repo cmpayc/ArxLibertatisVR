@@ -239,21 +239,24 @@ public:
 	vulkan::Stats takeStats();
 	//! The instance and device were created by the VR runtime, see vulkan::setExternalDevice()
 	bool hasExternalDevice() const { return m_hasExternalDevice; }
+	//! Whether VK_KHR_multiview (Vulkan 1.1 core) is enabled with >= 2 views
+	bool supportsMultiview() const { return m_multiview; }
 
 	/*!
-	 * Replicate every draw call of the 3D scene into the views of a stereo target, like the Direct3D 11 backend.
-	 * The scene is rendered with the eyes side by side, it stays bound after \ref endScene() for the overlays drawn
-	 * in the world (pointer, hand menus) until \ref finishStereoScene().
+	 * Render the 3D scene into the views of a stereo target, using VK_KHR_multiview (2-layer array targets) when
+	 * supported or replicating draw calls side by side otherwise. The scene stays bound after \ref endScene() for the
+	 * overlays drawn in the world (pointer, hand menus) until \ref finishStereoScene().
 	 *
 	 * \param views The views to draw into, or an empty list to disable
-	 * \param size  The size of the stereo output with both eyes side by side
+	 * \param size  Single-eye size when multiview is supported, or combined side-by-side size otherwise
 	 */
 	void setStereoViews(std::vector<StereoView> views, const Vec2i & size);
 
 	//! Apply the effects to the stereo scene and draw it into the stereo output, false if no scene was rendered
 	bool finishStereoScene();
-	//! Copy one eye of the stereo output into an image of the VR runtime (in the color attachment layout)
-	void copyStereoEyeToImage(size_t eye, VkImage image);
+	//! Copy one eye of the stereo output into an image of the VR runtime (in the color attachment layout), false if
+	//! the image was not written
+	bool copyStereoEyeToImage(size_t eye, VkImage image, uint32_t targetLayer = 0);
 
 	/*!
 	 * The interface layer: everything except the 3D scene is rendered into this target of the window size instead
@@ -279,7 +282,7 @@ public:
 	};
 
 	enum OverlaySource {
-		StereoOutput, //!< Both eyes side by side, see finishStereoScene()
+		StereoOutput, //!< 2-layer stereo output with multiview, or both eyes side by side, see finishStereoScene()
 		OutputTarget  //!< The interface layer, see createOutputTarget()
 	};
 
@@ -302,7 +305,14 @@ private:
 		VkImage image = VK_NULL_HANDLE;
 		VmaAllocation allocation = VK_NULL_HANDLE;
 		VkImageView view = VK_NULL_HANDLE;
+		VkImageView layerViews[2] = {}; //!< Single-layer 2D views when layers == 2
+		uint32_t layers = 1;
 		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	};
+
+	struct RuntimeImageViews {
+		VkImageView layerViews[2] = {};
+		bool failed[2] = {}; //!< Creating the view failed, not retried (and logged) every frame
 	};
 
 	enum RenderTargetSlot {
@@ -461,9 +471,10 @@ private:
 	bool createSizeDependentResources();
 	void releaseSizeDependentResources();
 	bool createImageTarget(ImageTarget & target, VkFormat format, VkImageUsageFlags usage,
-	                       VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples);
+	                       VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples,
+	                       uint32_t layers = 1);
 	void releaseImageTarget(ImageTarget & target);
-	bool createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples);
+	bool createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview = false);
 	void releaseSceneTargets();
 	//! Size of the current target relative to the window, the game uses window pixels
 	Vec2f targetScale() const;
@@ -504,7 +515,8 @@ private:
 	//! A full-screen pass from one image into another, for each region
 	void postPass(ImageTarget & target, VkFormat format, const Vec2i & targetSize, ImageTarget & source,
 	              VkShaderModule shader, const char * entry, const PostLayout & layout,
-	              const std::vector<PostRegion> & regions, size_t constantsSize, bool additive);
+	              const PostRegion * regions, size_t regionCount, size_t constantsSize, bool additive,
+	              VkImageView targetView = VK_NULL_HANDLE, VkImageView sourceView = VK_NULL_HANDLE);
 	//! The views of the scene target: both eyes of the stereo scene, or the whole target
 	std::vector<Vec4f> sceneRegions() const;
 	void renderBloom(ImageTarget & scene);
@@ -528,10 +540,15 @@ private:
 	 * Draw a part of a sampled image into an image of the VR runtime (in the color attachment layout), see
 	 * VulkanPostProcess.cpp: on Quest (Adreno) recording vkCmdCopyImage into these images blocks the CPU until the GPU
 	 * has finished all earlier work
+	 *
+	 * \return false if the image was not written (no view of it and no copy fallback allowed)
 	 */
-	void drawToRuntimeImage(ImageTarget & source, const Vec2i & sourceSize, const Rect & area, VkImage image);
-	VkImageView getRuntimeImageView(VkImage image);
+	bool drawToRuntimeImage(ImageTarget & source, VkImageView sourceView, const Vec2i & sourceSize,
+	                        const Rect & area, VkImage image, uint32_t targetLayer = 0,
+	                        bool allowCopyFallback = true);
+	VkImageView getRuntimeImageView(VkImage image, uint32_t layer = 0);
 	void clearRuntimeImageViews();
+	bool hasSceneStencilView() const { return m_sceneStencilViews[0] != VK_NULL_HANDLE; }
 	VkPipeline getReliefPipeline();
 	VkDescriptorSet allocateUploadDescriptorSet(VkDescriptorSetLayout layout);
 	//! Generate or release the relief maps of all textures after the setting changed
@@ -565,6 +582,7 @@ private:
 	VkPhysicalDeviceProperties m_properties;
 	uint32_t m_apiVersion; //!< The Vulkan version used by both the instance and the device
 	bool m_dynamicRenderingExtension; //!< VK_KHR_dynamic_rendering instead of Vulkan 1.3
+	bool m_multiview; //!< Multiview (Vulkan 1.1 core) enabled with >= 2 views
 	VkPhysicalDeviceFeatures m_features; //!< Features enabled on the device
 	uint32_t m_queueFamily;
 	VkDevice m_device;
@@ -591,12 +609,13 @@ private:
 	float m_sceneScale;
 	bool m_inScene;
 	bool m_scenePassStarted = false; //!< Since beginScene(), the scene pass is never resumed (see beginRendering)
+	bool m_sceneMultiview = false; //!< Current scene targets are 2-layer multiview arrays
 	Vec2i m_sceneSize;
 	ImageTarget m_sceneColor;
 	ImageTarget m_sceneDepth;
 	ImageTarget m_sceneResolved; //!< Only with MSAA, resolved at the end of rendering
 	//! The stencil of m_sceneDepth, sampled by the effects: 1 where they are left out (see setSceneEffectsExcluded)
-	VkImageView m_sceneStencilView = VK_NULL_HANDLE;
+	VkImageView m_sceneStencilViews[2] = {};
 	bool m_sceneEffectsExcluded = false; //!< The draws mark their pixels in the scene stencil
 	PendingClear m_pendingClear[TargetCount]; //!< Deferred full-target clears folded into VK_ATTACHMENT_LOAD_OP_CLEAR
 	VkSampleCountFlagBits m_sceneSamples;
@@ -639,6 +658,8 @@ private:
 	// Shaders and pipelines
 	VkShaderModule m_vertexShaders[VertexTypeCount];
 	VkShaderModule m_vertexShadersSimple[VertexTypeCount];
+	VkShaderModule m_vertexShadersMultiview[VertexTypeCount];
+	VkShaderModule m_vertexShadersSimpleMultiview[VertexTypeCount];
 	VkShaderModule m_pixelShader;
 	VkShaderModule m_pixelShaderSimple;
 	VkShaderModule m_pixelShaderCutout;
@@ -667,7 +688,7 @@ private:
 
 	// VR
 	std::vector<StereoView> m_stereoViews;
-	Vec2i m_stereoSize; //!< Both eyes side by side
+	Vec2i m_stereoSize; //!< Single-eye size with multiview, or both eyes side by side
 	Vec2i m_stereoEyeSize; //!< One eye in the scene target, with the render scale
 	ImageTarget m_stereoOutput;
 	uint32_t m_stereoVSOffsets[2]; //!< The VS constants of each eye, see drawViews()
@@ -676,7 +697,7 @@ private:
 	ImageTarget m_outputColor;
 	ImageTarget m_outputDepth;
 	ImageTarget m_outputResolved; //!< Only with MSAA, resolved at the end of rendering
-	std::unordered_map<VkImage, VkImageView> m_runtimeImageViews; //!< Cached views for OpenXR swapchain images
+	std::unordered_map<VkImage, RuntimeImageViews> m_runtimeImageViews; //!< Cached views for OpenXR swapchain images
 	bool m_outputActive;
 	bool m_premultipliedAlpha;
 

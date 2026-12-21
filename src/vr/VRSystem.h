@@ -338,6 +338,7 @@ private:
 	int m_sessionFailures = 0; //!< Failed attempts to create a session with the current instance
 
 	std::array<EyeSwapchain, EyeCount> m_swapchains;
+	bool m_multiviewSwapchain = false; //!< Single 2-layer OpenXR eye swapchain in m_swapchains[0]
 	std::array<XrView, EyeCount> m_views;
 	std::array<XrCompositionLayerProjectionView, EyeCount> m_layerViews;
 	Vec2i m_eyeSize;
@@ -477,6 +478,7 @@ private:
 	bool m_frameActive;
 	bool m_shouldRender;
 	bool m_rendered;
+	bool m_eyeCopyFailed; //!< An eye image was not acquired or written this frame: no projection layer, see endFrame()
 
 	std::string m_runtimeName;
 	std::string m_systemName;
