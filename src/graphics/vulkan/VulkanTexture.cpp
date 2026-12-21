@@ -35,11 +35,14 @@ VulkanTexture::VulkanTexture(VulkanRenderer * renderer)
 	, m_texture(VK_NULL_HANDLE)
 	, m_allocation(VK_NULL_HANDLE)
 	, m_view(VK_NULL_HANDLE)
+	, m_textureFormat(VK_FORMAT_UNDEFINED)
+	, m_textureComponents{}
 	, m_textureSize(0)
-	, m_textureMipmaps(false)
+	, m_textureLevels(0)
 	, m_relief(VK_NULL_HANDLE)
 	, m_reliefAllocation(VK_NULL_HANDLE)
 	, m_reliefView(VK_NULL_HANDLE)
+	, m_reliefFailed(false)
 	, m_isNPOT(false)
 { }
 
@@ -287,11 +290,10 @@ void VulkanTexture::upload() {
 	recordVulkanMipmaps(commands, m_texture, width, height, levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 	                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
+	m_textureFormat = info.format;
+	m_textureComponents = formatInfo.components;
 	m_textureSize = size;
-	m_textureMipmaps = (levels > 1);
-
-	// The contents changed
-	updateReliefMap();
+	m_textureLevels = levels;
 
 }
 
@@ -525,8 +527,10 @@ bool VulkanTexture::loadCompressed(const res::path & filename) {
 	             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
 	             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 
+	m_textureFormat = astc.format;
+	m_textureComponents = view.components;
 	m_textureSize = m_size;
-	m_textureMipmaps = (levels > 1);
+	m_textureLevels = levels;
 
 	static bool loggedFirstASTC = false;
 	if(!loggedFirstASTC) {
@@ -535,23 +539,29 @@ bool VulkanTexture::loadCompressed(const res::path & filename) {
 		        << ", " << levels << " mips, " << (hasAlphaChannel ? "RGBA" : "RGB") << ")";
 	}
 
-	updateReliefMap();
 	return true;
 
 }
 
 void VulkanTexture::updateReliefMap() {
 
-	// Only textures for the 3D scene have mipmaps
-	if(m_reliefView || !m_view || !m_textureMipmaps || !m_renderer || !m_renderer->reliefMapsEnabled()) {
+	// Only textures for the 3D scene have mipmaps; generated lazily on first VertexWorld draw
+	if(m_reliefView || m_reliefFailed || !m_view || m_textureLevels <= 1
+	   || !m_renderer || !m_renderer->reliefMapsEnabled()) {
 		return;
 	}
 
-	m_renderer->createReliefMap(m_view, m_textureSize, m_relief, m_reliefAllocation, m_reliefView);
+	m_renderer->createReliefMap(m_texture, m_view, m_textureFormat, m_textureComponents, m_textureLevels,
+	                            m_textureSize, m_relief, m_reliefAllocation, m_reliefView);
+	if(!m_reliefView) {
+		m_reliefFailed = true;
+	}
 
 }
 
 void VulkanTexture::releaseReliefMap() {
+
+	m_reliefFailed = false;
 
 	if(!m_relief || !m_renderer) {
 		return;
@@ -656,6 +666,8 @@ void VulkanTexture::releaseImage() {
 	m_texture = VK_NULL_HANDLE;
 	m_allocation = VK_NULL_HANDLE;
 	m_view = VK_NULL_HANDLE;
+	m_textureFormat = VK_FORMAT_UNDEFINED;
+	m_textureLevels = 0;
 
 }
 

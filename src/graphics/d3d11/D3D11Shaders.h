@@ -114,7 +114,7 @@ struct VSOutput {
 	float4 position : SV_Position;
 	half4_t color : COLOR0;
 	float2 uv0 : TEXCOORD0;
-	#ifndef SIMPLE_SHADER
+	#if !defined(SIMPLE_SHADER) && !defined(WORLD_RELIEF_SHADER)
 	float2 uv1 : TEXCOORD1;
 	float2 uv2 : TEXCOORD2;
 	#endif
@@ -134,7 +134,7 @@ struct PSInput {
 	float4 position : SV_Position;
 	half4_t color : COLOR0;
 	INTERPOLATION float2 uv0 : TEXCOORD0;
-	#ifndef SIMPLE_SHADER
+	#if !defined(SIMPLE_SHADER) && !defined(WORLD_RELIEF_SHADER)
 	INTERPOLATION float2 uv1 : TEXCOORD1;
 	INTERPOLATION float2 uv2 : TEXCOORD2;
 	#endif
@@ -188,6 +188,20 @@ VSOutput vsTL(float4 position : POSITION, half4_t color : COLOR, float2 uv : TEX
 
 VSOutput vsWorld(float3 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0 VS_VIEW_PARAM) {
 	return makeSimpleOutput(mul(VS_TRANSFORM, float4(position, 1)), color, uv);
+}
+#elif defined(WORLD_RELIEF_SHADER)
+VSOutput vsWorld(float3 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0,
+                 float3 normal : NORMAL VS_VIEW_PARAM) {
+	float4 clip = mul(VS_TRANSFORM, float4(position, 1));
+	VSOutput o;
+	o.position = float4(clip.xy, (clip.z + clip.w) * 0.5, clip.w);
+	o.color = color;
+	o.uv0 = uv;
+	o.fog = clip.w;
+	o.world = position;
+	o.normal = normal;
+	o.view = VS_CAMERA.xyz - position;
+	return o;
 }
 #else
 VSOutput makeOutput(float4 clip, float4 prevClip, half4_t color, float2 uv0, float2 uv1, float2 uv2) {
@@ -253,9 +267,20 @@ VSOutput vsWorld3(float3 position : POSITION, half4_t color : COLOR, float2 uv0 
 }
 #endif
 
-// Distance range where the parallax mapping fades out
+// Distance range where the parallax mapping fades out, and raymarch iteration counts
+#ifdef MOBILE_RELIEF
+static const float ParallaxFadeStart = 450;
+static const float ParallaxFadeEnd = 900;
+static const float PomLinearMax = 6;
+static const float PomLinearMin = 3;
+static const int PomBinarySteps = 2;
+#else
 static const float ParallaxFadeStart = 1200;
 static const float ParallaxFadeEnd = 2000;
+static const float PomLinearMax = 16;
+static const float PomLinearMin = 6;
+static const int PomBinarySteps = 4;
+#endif
 
 // Broad, weak highlights of leather, relative to the highlight setting
 static const float LeatherExponent = 12;
@@ -264,9 +289,10 @@ static const float LeatherHighlight = 0.3;
 // Diffuse light of the first diffuseCount lights and Blinn-Phong highlights of all lights if the exponent is not
 // zero, with the same falloff as ApplyTileLights()
 void pixelLighting(float3 position, float3 normal, float3 view, int diffuseCount, int count, float exponent,
-                   out float3 diffuse, out float3 specular) {
-	diffuse = float3(0, 0, 0);
-	specular = float3(0, 0, 0);
+                   out half3_t diffuse, out half3_t specular) {
+	diffuse = half3_t(0, 0, 0);
+	specular = half3_t(0, 0, 0);
+	half3_t halfNormal = half3_t(normal);
 	[loop] for(int i = 0; i < count; i++) {
 		float4 a = lights[i * 2];
 		float4 b = lights[i * 2 + 1];
@@ -275,23 +301,33 @@ void pixelLighting(float3 position, float3 normal, float3 view, int diffuseCount
 		if(distance2 >= b.w * b.w) {
 			continue;
 		}
-		float distance = sqrt(distance2);
-		float3 direction = toLight / max(distance, 0.0001);
-		float cosAngle = dot(normal, direction);
-		if(cosAngle <= 0) {
+		float invDist = rsqrt(max(distance2, 1e-8));
+		float distance = distance2 * invDist;
+		float3 direction = toLight * invDist;
+		half_t cosAngle = dot(halfNormal, half3_t(direction));
+		if(cosAngle <= half_t(0)) {
 			continue;
 		}
-		float falloff = (distance <= a.w) ? 1 : saturate((b.w - distance) / max(b.w - a.w, 0.0001));
+		half_t falloff = (distance <= a.w)
+		                 ? half_t(1)
+		                 : half_t(saturate((b.w - distance) / max(b.w - a.w, 0.0001)));
+		half3_t lightColor = half3_t(b.rgb);
 		if(i < diffuseCount) {
-			diffuse += b.rgb * (cosAngle * falloff);
+			diffuse += lightColor * (cosAngle * falloff);
 		}
 		if(exponent > 0) {
-			float cosHalf = saturate(dot(normal, normalize(direction + view)));
-			specular += b.rgb * (pow(cosHalf, exponent) * falloff);
+			// Full precision for the highlight shape: in FP16 the steps of cosHalf near 1 raised to exponents up
+			// to 128 (glass, water, crystal) show up as bands
+			float3 h = direction + view;
+			float hLen2 = dot(h, h);
+			float cosHalf = (hLen2 > 1e-8) ? saturate(dot(normal, h * rsqrt(hLen2))) : 0;
+			if(cosHalf > 0) {
+				specular += lightColor * half_t(pow(cosHalf, exponent) * falloff);
+			}
 		}
 	}
 	// Sharper highlights are brighter so that they keep about the same energy
-	specular *= (exponent + 8) / 32;
+	specular *= half_t((exponent + 8) / 32);
 }
 
 half3_t combineColor(int op, half3_t previous, half3_t texel) {
@@ -411,6 +447,134 @@ PSOutput psMain(PSInput input) {
 	o.color = color;
 	return o;
 }
+#elif defined(WORLD_RELIEF_SHADER)
+[earlydepthstencil]
+PSOutput psMain(PSInput input) {
+
+	half4_t color = input.color;
+
+	// Gradients must be computed outside of flow control
+	float2 dx0 = ddx(input.uv0), dy0 = ddy(input.uv0);
+	float3 worldDx = ddx(input.world), worldDy = ddy(input.world);
+
+	// The vertex color holds the static lighting
+	float normalLength = dot(input.normal, input.normal);
+	float3 normal = input.normal * rsqrt(max(normalLength, 1e-20));
+	bool relief = normalLength > 0.01 && stages[0].w != 0;
+
+	float viewDist2 = dot(input.view, input.view);
+	float invViewDist = rsqrt(max(viewDist2, 1e-8));
+	float viewDistance = viewDist2 * invViewDist;
+	float3 viewDir = input.view * invViewDist;
+
+	float2 uv0 = input.uv0;
+
+	[branch] if(relief && (reliefParams.y > 0 || reliefParams.x > 0)) {
+		// Tangent frame from screen-space derivatives
+		float3 dp2perp = cross(worldDy, normal);
+		float3 dp1perp = cross(normal, worldDx);
+		float3 gradU = dp2perp * dx0.x + dp1perp * dy0.x;
+		float3 gradV = dp2perp * dx0.y + dp1perp * dy0.y;
+
+		bool hasReliefSample = false;
+		half4_t cachedRelief = half4_t(0.5, 0.5, 0.5, 1);
+
+		// Parallax occlusion mapping: march the view ray through the height field below the surface
+		[branch] if(reliefParams.y > 0) {
+			float det = dot(worldDx, dp2perp);
+			float cosView = dot(viewDir, normal);
+			float fade = saturate((ParallaxFadeEnd - viewDistance) / (ParallaxFadeEnd - ParallaxFadeStart));
+			float uvPerWorld = sqrt(length(gradU) * length(gradV)) / max(abs(det), 1e-20);
+			[branch] if(cosView > 0.05 && fade > 0 && abs(det) > 1e-20 && uvPerWorld > 0) {
+				float depth = reliefParams.y * fade / uvPerWorld;
+				float2 offset = -float2(dot(gradU, viewDir), dot(gradV, viewDir)) / det * (depth / max(cosView, 0.2));
+				int steps = int(lerp(PomLinearMax, PomLinearMin, saturate(cosView)));
+				float stepSize = 1.0 / steps;
+				float2 uv = uv0 - offset * 0.5;
+				float2 delta = offset * stepSize;
+				float layer = 0;
+				half4_t reliefSample = half4_t(reliefMap.SampleGrad(sampler0, uv, dx0, dy0));
+				float surface = 1 - float(reliefSample.b);
+				float2 previousUV = uv;
+				[loop] for(int i = 0; i < steps && layer < surface; i++) {
+					previousUV = uv;
+					uv += delta;
+					layer += stepSize;
+					reliefSample = half4_t(reliefMap.SampleGrad(sampler0, uv, dx0, dy0));
+					surface = 1 - float(reliefSample.b);
+				}
+				float2 startUV = previousUV;
+				float startLayer = layer - stepSize;
+				float2 endUV = uv;
+				float endLayer = layer;
+				[unroll] for(int j = 0; j < PomBinarySteps; j++) {
+					float2 middleUV = (startUV + endUV) * 0.5;
+					float middleLayer = (startLayer + endLayer) * 0.5;
+					reliefSample = half4_t(reliefMap.SampleGrad(sampler0, middleUV, dx0, dy0));
+					if(middleLayer < 1 - float(reliefSample.b)) {
+						startUV = middleUV;
+						startLayer = middleLayer;
+					} else {
+						endUV = middleUV;
+						endLayer = middleLayer;
+					}
+				}
+				uv0 = (startUV + endUV) * 0.5;
+				cachedRelief = reliefSample;
+				hasReliefSample = true;
+			}
+		}
+
+		// Bumped normal for the lighting and highlights, reusing the final POM tap when available
+		[branch] if(reliefParams.x > 0) {
+			float scale = rsqrt(max(max(dot(gradU, gradU), dot(gradV, gradV)), 1e-20));
+			half4_t reliefData = cachedRelief;
+			[branch] if(!hasReliefSample) {
+				reliefData = half4_t(reliefMap.SampleGrad(sampler0, uv0, dx0, dy0));
+			}
+			float2 slope = (float2(reliefData.rg) * 2 - 1) * reliefParams.x;
+			float3 bumped = normalize(normal - (gradU * slope.x + gradV * slope.y) * scale);
+			if(all(isfinite(bumped))) {
+				normal = bumped;
+			}
+		}
+	}
+
+	// Dynamic lights and Blinn-Phong highlights
+	half3_t dynamicLight = half3_t(0, 0, 0);
+	half3_t specular = half3_t(0, 0, 0);
+	bool shiny = specularParams.x > 0 && lightCount.z > 0;
+	[branch] if((lightCount.x > 0 || shiny) && normalLength > 0.01) {
+		int diffuseCount = lightCount.x;
+		pixelLighting(input.world, normal, viewDir, diffuseCount, shiny ? lightCount.z : diffuseCount,
+		              shiny ? specularParams.y : 0, dynamicLight, specular);
+		specular *= half_t(specularParams.x);
+		color.rgb = saturate(color.rgb + dynamicLight);
+	}
+
+	half4_t texel0 = half4_t(1, 1, 1, 1);
+	[branch] if(stages[0].z != 0) {
+		texel0 = half4_t(texture0.SampleGrad(sampler0, uv0, dx0, dy0));
+		color = combine(stages[0], color, texel0);
+	}
+
+	// Metals tint the highlights with their color, darker parts of other surfaces are less shiny
+	[branch] if(any(specular > half_t(0))) {
+		half_t luminance = dot(texel0.rgb, half3_t(0.299, 0.587, 0.114));
+		half3_t tint = lerp(saturate(luminance * half_t(2)).xxx, texel0.rgb * half_t(1.5), half_t(specularParams.z));
+		color.rgb = saturate(color.rgb + specular * tint);
+	}
+
+	if(fogParams.z != 0) {
+		half_t f = half_t(saturate((fogParams.y - input.fog) / max(fogParams.y - fogParams.x, 0.0001)));
+		half3_t fogRgb = half3_t(fogColor.rgb);
+		color.rgb = fogRgb + (color.rgb - fogRgb) * f;
+	}
+
+	PSOutput o;
+	o.color = color;
+	return o;
+}
 #else
 PSOutput psMain(PSInput input
 #ifdef SAMPLE_SHADING
@@ -454,6 +618,8 @@ PSOutput psMain(PSInput input
 
 	// Parallax occlusion mapping: march the view ray through the height field below the surface, with the
 	// average height at the surface
+	bool hasReliefSample = false;
+	float4 cachedRelief = float4(0.5, 0.5, 0.5, 1);
 	[branch] if(relief && reliefParams.y > 0) {
 		float det = dot(worldDx, dp2perp);
 		float viewDistance = length(input.view);
@@ -465,28 +631,31 @@ PSOutput psMain(PSInput input
 			// Texture coordinate change from the surface to the full depth along the view ray
 			float depth = reliefParams.y * fade / uvPerWorld;
 			float2 offset = -float2(dot(gradU, view), dot(gradV, view)) / det * (depth / max(cosView, 0.2));
-			int steps = int(lerp(16, 6, cosView));
+			int steps = int(lerp(PomLinearMax, PomLinearMin, saturate(cosView)));
 			float stepSize = 1.0 / steps;
 			float2 uv = uv0 - offset * 0.5;
 			float2 delta = offset * stepSize;
 			float layer = 0;
-			float surface = 1 - reliefMap.SampleGrad(sampler0, uv, dx0, dy0).b;
+			float4 reliefSample = reliefMap.SampleGrad(sampler0, uv, dx0, dy0);
+			float surface = 1 - reliefSample.b;
 			float2 previousUV = uv;
 			[loop] for(int i = 0; i < steps && layer < surface; i++) {
 				previousUV = uv;
 				uv += delta;
 				layer += stepSize;
-				surface = 1 - reliefMap.SampleGrad(sampler0, uv, dx0, dy0).b;
+				reliefSample = reliefMap.SampleGrad(sampler0, uv, dx0, dy0);
+				surface = 1 - reliefSample.b;
 			}
 			// Refine the intersection between the last two steps with a binary search
 			float2 startUV = previousUV;
 			float startLayer = layer - stepSize;
 			float2 endUV = uv;
 			float endLayer = layer;
-			[unroll] for(int j = 0; j < 4; j++) {
+			[unroll] for(int j = 0; j < PomBinarySteps; j++) {
 				float2 middleUV = (startUV + endUV) * 0.5;
 				float middleLayer = (startLayer + endLayer) * 0.5;
-				if(middleLayer < 1 - reliefMap.SampleGrad(sampler0, middleUV, dx0, dy0).b) {
+				reliefSample = reliefMap.SampleGrad(sampler0, middleUV, dx0, dy0);
+				if(middleLayer < 1 - reliefSample.b) {
 					startUV = middleUV;
 					startLayer = middleLayer;
 				} else {
@@ -495,6 +664,8 @@ PSOutput psMain(PSInput input
 				}
 			}
 			uv0 = (startUV + endUV) * 0.5;
+			cachedRelief = reliefSample;
+			hasReliefSample = true;
 		}
 	}
 	
@@ -503,7 +674,10 @@ PSOutput psMain(PSInput input
 	[branch] if(relief && reliefParams.x > 0) {
 		float scale = rsqrt(max(max(dot(gradU, gradU), dot(gradV, gradV)), 1e-20));
 		// Height grows with the brightness, the surface normal leans against the slope
-		float2 slope = (reliefMap.SampleGrad(sampler0, uv0, dx0, dy0).rg * 2 - 1) * reliefParams.x;
+		[branch] if(!hasReliefSample) {
+			cachedRelief = reliefMap.SampleGrad(sampler0, uv0, dx0, dy0);
+		}
+		float2 slope = (cachedRelief.rg * 2 - 1) * reliefParams.x;
 		float3 bumped = normalize(normal - (gradU * slope.x + gradV * slope.y) * scale);
 		if(all(isfinite(bumped))) {
 			normal = bumped;
@@ -531,16 +705,16 @@ PSOutput psMain(PSInput input
 	}
 
 	// Add the dynamic lights
-	float3 dynamicLight = float3(0, 0, 0);
-	float3 specular = float3(0, 0, 0);
+	half3_t dynamicLight = half3_t(0, 0, 0);
+	half3_t specular = half3_t(0, 0, 0);
 	bool shiny = specularParams.x > 0 && lightCount.z > 0;
 	[branch] if((lightCount.x > 0 || shiny) && normalLength > 0.01) {
 		// Water is drawn on top of the lit ground and models are already lit, they only get the highlights
 		int diffuseCount = (water || surfaceParams.w != 0) ? 0 : lightCount.x;
 		pixelLighting(input.world, normal, normalize(input.view), diffuseCount, shiny ? lightCount.z : diffuseCount,
 		              shiny ? exponent : 0, dynamicLight, specular);
-		specular *= armor ? specularParams.x * metal + specularParams.w * LeatherHighlight * sheen : specularParams.x;
-		color.rgb = saturate(color.rgb + dynamicLight);
+		specular *= half_t(armor ? specularParams.x * metal + specularParams.w * LeatherHighlight * sheen : specularParams.x);
+		color.rgb = saturate(color.rgb + float3(dynamicLight));
 	}
 	
 	// Models are lit per vertex: the relief changes that lighting by how much more or less light the bumped
@@ -551,7 +725,7 @@ PSOutput psMain(PSInput input
 		modelReliefLighting(input.world, flatNormal, normal, lightCount.z, flatLight, bumpedLight);
 		const float ambient = 0.15;
 		color.rgb *= clamp((bumpedLight + ambient) / (flatLight + ambient), 0.6, 1.6);
-		float height = reliefMap.SampleGrad(sampler0, uv0, dx0, dy0).b;
+		float height = cachedRelief.b;
 		color.rgb *= 1 - saturate((0.5 - height) * 2) * 0.5 * reliefParams.z;
 	}
 	// The light that reaches the surface, which the dynamic shadows take away from
@@ -626,7 +800,7 @@ PSOutput psMain(PSInput input
 		color.rgb += step(0.997, hash) * (0.25 * iceMask * fade * saturate(lighting * 2));
 		color.rgb = saturate(color.rgb);
 		// The earth between the ice is not shiny
-		specular *= lerp(0.3, 1, iceMask);
+		specular *= half_t(lerp(0.3, 1, iceMask));
 	}
 
 	// Metals tint the highlights with their color, darker parts of other surfaces are less shiny

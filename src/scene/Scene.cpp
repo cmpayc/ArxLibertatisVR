@@ -1385,6 +1385,9 @@ static void BackgroundRenderOpaque(RoomHandle roomIndex, bool alphaCutout) {
 	ARX_PROFILE_FUNC();
 	
 	Room & room = g_rooms->rooms[roomIndex];
+	#ifdef __ANDROID__
+	bool uploadedRoomLights = false;
+	#endif
 	
 	for(TextureContainer & material : util::dereference(room.ppTextureContainer)) {
 		
@@ -1397,6 +1400,13 @@ static void BackgroundRenderOpaque(RoomHandle roomIndex, bool alphaCutout) {
 		if(cutout != alphaCutout) {
 			continue;
 		}
+		
+		#ifdef __ANDROID__
+		if(!uploadedRoomLights) {
+			UploadRoomPixelLights(roomIndex);
+			uploadedRoomLights = true;
+		}
+		#endif
 		
 		GRenderer->SetTexture(0, &material);
 		
@@ -1626,6 +1636,9 @@ void ARX_SCENE_Render() {
 		for(RoomHandle room : g_rooms->visibleRooms) {
 			BackgroundRenderOpaque(room, true);
 		}
+		#ifdef __ANDROID__
+		RestoreScenePixelLights();
+		#endif
 	}
 	
 	// Dynamic shadows replace the blob shadows

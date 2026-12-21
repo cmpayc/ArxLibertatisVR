@@ -160,8 +160,9 @@ public:
 	 *
 	 * Recorded with the uploads, after the uploads of the texture.
 	 */
-	void createReliefMap(VkImageView color, const Vec2i & size, VkImage & image, VmaAllocation & allocation,
-	                     VkImageView & view);
+	void createReliefMap(VkImage sourceImage, VkImageView sourceView, VkFormat sourceFormat,
+	                     const VkComponentMapping & sourceComponents, uint32_t sourceLevels, const Vec2i & size,
+	                     VkImage & image, VmaAllocation & allocation, VkImageView & view);
 
 	VulkanTextureStage * GetTextureStage(size_t textureStage) {
 		return reinterpret_cast<VulkanTextureStage *>(Renderer::GetTextureStage(textureStage));
@@ -730,9 +731,12 @@ private:
 	VkShaderModule m_vertexShadersSimple[VertexTypeCount];
 	VkShaderModule m_vertexShadersMultiview[VertexTypeCount];
 	VkShaderModule m_vertexShadersSimpleMultiview[VertexTypeCount];
+	VkShaderModule m_vertexShaderWorldRelief;
+	VkShaderModule m_vertexShaderWorldReliefMultiview;
 	VkShaderModule m_pixelShader;
 	VkShaderModule m_pixelShaderSimple;
 	VkShaderModule m_pixelShaderCutout;
+	VkShaderModule m_pixelShaderWorldRelief;
 	VkShaderModule m_pixelShaderSampleShading;
 	VkDescriptorSetLayout m_descriptorSetLayout;
 	VkPipelineLayout m_pipelineLayout;

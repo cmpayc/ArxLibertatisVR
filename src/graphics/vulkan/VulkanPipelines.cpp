@@ -46,14 +46,17 @@
 #include "vsWorld3.h"
 #include "vsTLSimple.h"
 #include "vsWorldSimple.h"
+#include "vsWorldRelief.h"
 #include "vsTLMultiview.h"
 #include "vsWorldMultiview.h"
 #include "vsWorld3Multiview.h"
 #include "vsTLSimpleMultiview.h"
 #include "vsWorldSimpleMultiview.h"
+#include "vsWorldReliefMultiview.h"
 #include "psMain.h"
 #include "psSimple.h"
 #include "psCutout.h"
+#include "psWorldRelief.h"
 #include "psMainSampleShading.h"
 #include "vsBlit.h"
 #include "psBlit.h"
@@ -152,7 +155,8 @@ const VkPrimitiveTopology arxToVkPrimitive[] = {
 enum ShaderVariant : unsigned {
 	ShaderFull = 0,
 	ShaderSimple = 1,
-	ShaderCutout = 2
+	ShaderCutout = 2,
+	ShaderWorldRelief = 3
 };
 
 struct PipelineState {
@@ -253,6 +257,8 @@ bool VulkanRenderer::createPipelineResources() {
 	                                                     "vsTLSimple");
 	m_vertexShadersSimple[VertexWorld] = createShaderModule(m_device, spirv_vsWorldSimple, sizeof(spirv_vsWorldSimple),
 	                                                        "vsWorldSimple");
+	m_vertexShaderWorldRelief = createShaderModule(m_device, spirv_vsWorldRelief, sizeof(spirv_vsWorldRelief),
+	                                               "vsWorldRelief");
 	if(m_multiview) {
 		m_vertexShadersMultiview[VertexTL] = createShaderModule(m_device, spirv_vsTLMultiview,
 		                                                        sizeof(spirv_vsTLMultiview), "vsTLMultiview");
@@ -267,18 +273,23 @@ bool VulkanRenderer::createPipelineResources() {
 		m_vertexShadersSimpleMultiview[VertexWorld] = createShaderModule(m_device, spirv_vsWorldSimpleMultiview,
 		                                                                 sizeof(spirv_vsWorldSimpleMultiview),
 		                                                                 "vsWorldSimpleMultiview");
+		m_vertexShaderWorldReliefMultiview = createShaderModule(m_device, spirv_vsWorldReliefMultiview,
+		                                                        sizeof(spirv_vsWorldReliefMultiview),
+		                                                        "vsWorldReliefMultiview");
 		if(!m_vertexShadersMultiview[VertexTL] || !m_vertexShadersMultiview[VertexWorld]
 		   || !m_vertexShadersMultiview[VertexWorld3] || !m_vertexShadersSimpleMultiview[VertexTL]
-		   || !m_vertexShadersSimpleMultiview[VertexWorld]) {
+		   || !m_vertexShadersSimpleMultiview[VertexWorld] || !m_vertexShaderWorldReliefMultiview) {
 			return false;
 		}
 	}
 	m_pixelShader = createShaderModule(m_device, spirv_psMain, sizeof(spirv_psMain), "psMain");
 	m_pixelShaderSimple = createShaderModule(m_device, spirv_psSimple, sizeof(spirv_psSimple), "psSimple");
 	m_pixelShaderCutout = createShaderModule(m_device, spirv_psCutout, sizeof(spirv_psCutout), "psCutout");
+	m_pixelShaderWorldRelief = createShaderModule(m_device, spirv_psWorldRelief, sizeof(spirv_psWorldRelief),
+	                                              "psWorldRelief");
 	if(!m_vertexShaders[VertexTL] || !m_vertexShaders[VertexWorld] || !m_vertexShaders[VertexWorld3]
-	   || !m_vertexShadersSimple[VertexTL] || !m_vertexShadersSimple[VertexWorld]
-	   || !m_pixelShader || !m_pixelShaderSimple || !m_pixelShaderCutout) {
+	   || !m_vertexShadersSimple[VertexTL] || !m_vertexShadersSimple[VertexWorld] || !m_vertexShaderWorldRelief
+	   || !m_pixelShader || !m_pixelShaderSimple || !m_pixelShaderCutout || !m_pixelShaderWorldRelief) {
 		return false;
 	}
 	m_blitVertexShader = createShaderModule(m_device, spirv_vsBlit, sizeof(spirv_vsBlit), "vsBlit");
@@ -503,12 +514,18 @@ void VulkanRenderer::releasePipelineResources() {
 		vkDestroyShaderModule(m_device, module, nullptr);
 		module = VK_NULL_HANDLE;
 	}
+	vkDestroyShaderModule(m_device, m_vertexShaderWorldRelief, nullptr);
+	m_vertexShaderWorldRelief = VK_NULL_HANDLE;
+	vkDestroyShaderModule(m_device, m_vertexShaderWorldReliefMultiview, nullptr);
+	m_vertexShaderWorldReliefMultiview = VK_NULL_HANDLE;
 	vkDestroyShaderModule(m_device, m_pixelShader, nullptr);
 	m_pixelShader = VK_NULL_HANDLE;
 	vkDestroyShaderModule(m_device, m_pixelShaderSimple, nullptr);
 	m_pixelShaderSimple = VK_NULL_HANDLE;
 	vkDestroyShaderModule(m_device, m_pixelShaderCutout, nullptr);
 	m_pixelShaderCutout = VK_NULL_HANDLE;
+	vkDestroyShaderModule(m_device, m_pixelShaderWorldRelief, nullptr);
+	m_pixelShaderWorldRelief = VK_NULL_HANDLE;
 	vkDestroyShaderModule(m_device, m_pixelShaderSampleShading, nullptr);
 	m_pixelShaderSampleShading = VK_NULL_HANDLE;
 
@@ -528,10 +545,13 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO }
 	};
 	static const char * const vertexEntries[VertexTypeCount] = { "vsTL", "vsWorld", "vsWorld3" };
-	bool simpleShader = (state.shaderVariant != ShaderFull);
+	bool simpleShader = (state.shaderVariant == ShaderSimple || state.shaderVariant == ShaderCutout);
 	arx_assert(!simpleShader || state.vertexType != VertexWorld3);
+	arx_assert(state.shaderVariant != ShaderWorldRelief || state.vertexType == VertexWorld);
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	if(state.multiview) {
+	if(state.shaderVariant == ShaderWorldRelief) {
+		stages[0].module = state.multiview ? m_vertexShaderWorldReliefMultiview : m_vertexShaderWorldRelief;
+	} else if(state.multiview) {
 		stages[0].module = simpleShader ? m_vertexShadersSimpleMultiview[state.vertexType]
 		                                : m_vertexShadersMultiview[state.vertexType];
 	} else {
@@ -542,6 +562,7 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 	switch(state.shaderVariant) {
 		case ShaderSimple: stages[1].module = m_pixelShaderSimple; break;
 		case ShaderCutout: stages[1].module = m_pixelShaderCutout; break;
+		case ShaderWorldRelief: stages[1].module = m_pixelShaderWorldRelief; break;
 		default: stages[1].module = state.sampleShading ? m_pixelShaderSampleShading : m_pixelShader; break;
 	}
 	stages[1].pName = "psMain";
@@ -806,21 +827,29 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	}
 	descriptors.views[3] = m_whiteTexture->view();
 
+	// Blended VertexWorld draws are POLY_TRANS world polygons with zero normals (see Mesh.cpp) and skip relief/lighting
+	bool opaqueWorld = (type == VertexWorld && !m_state.isBlendEnabled());
+
 	// Material of the main texture, same as the Direct3D 11 backend (without the model tessellation)
 	if(stage0Texture) {
 
 		const TextureMaterial & material = stage0Texture->material();
 
-		// Relief map for normal mapping and parallax mapping of world geometry
-		if(type == VertexWorld && reliefMapsEnabled() && stage0Texture->reliefView()) {
-			descriptors.views[3] = stage0Texture->reliefView();
-			psConstants.stages[0][3] = 1;
-			psConstants.relief[0] = m_normalMapStrength * NormalMapSlopeScale;
-			psConstants.relief[1] = m_parallaxStrength * ParallaxDepthScale;
+		// Relief map for normal mapping and parallax mapping of opaque world geometry (generated lazily on first draw)
+		if(opaqueWorld && reliefMapsEnabled()) {
+			if(!stage0Texture->reliefView()) {
+				stage0Texture->updateReliefMap();
+			}
+			if(stage0Texture->reliefView()) {
+				descriptors.views[3] = stage0Texture->reliefView();
+				psConstants.stages[0][3] = 1;
+				psConstants.relief[0] = m_normalMapStrength * NormalMapSlopeScale;
+				psConstants.relief[1] = m_parallaxStrength * ParallaxDepthScale;
+			}
 		}
 
 		// Highlights from the material of the main texture
-		if((type == VertexWorld || (type == VertexTL && m_drawingScene)) && m_specularStrength > 0.f) {
+		if((opaqueWorld || (type == VertexTL && m_drawingScene)) && m_specularStrength > 0.f) {
 			psConstants.specular[0] = material.strength * m_specularStrength * SpecularScale;
 			psConstants.specular[1] = material.exponent;
 			psConstants.specular[2] = material.metallic;
@@ -893,14 +922,21 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		state.foveated = m_sceneSubsampled;
 	}
 
-	bool useSimple = (type != VertexWorld3 && !state.sampleShading
+	bool noSpecialEffects = (type != VertexWorld3 && !state.sampleShading
+	                         && psConstants.stages[1][2] == 0 && psConstants.stages[2][2] == 0
+	                         && psConstants.material[0] == 0.f
+	                         && psConstants.effect[1] == 0.f && psConstants.effect[2] == 0.f
+	                         && psConstants.effect[3] == 0.f);
+	bool useSimple = (noSpecialEffects
 	                  && psConstants.stages[0][3] == 0
-	                  && psConstants.stages[1][2] == 0 && psConstants.stages[2][2] == 0
-	                  && psConstants.specular[0] == 0.f && psConstants.material[0] == 0.f
-	                  && psConstants.effect[1] == 0.f && psConstants.effect[2] == 0.f && psConstants.effect[3] == 0.f
-	                  && !(m_pixelLighting && type == VertexWorld));
+	                  && psConstants.specular[0] == 0.f
+	                  && !(m_pixelLighting && opaqueWorld));
+	bool useWorldRelief = (!useSimple && noSpecialEffects
+	                       && type == VertexWorld && alphaTest == TestNone);
 	if(useSimple) {
 		state.shaderVariant = (alphaTest == TestNone) ? ShaderSimple : ShaderCutout;
+	} else if(useWorldRelief) {
+		state.shaderVariant = ShaderWorldRelief;
 	} else {
 		state.shaderVariant = ShaderFull;
 	}
@@ -1207,10 +1243,7 @@ void VulkanRenderer::setPixelLights(const PixelLight * lights, size_t count) {
 	count = std::min(count, MaxPixelLights);
 	diffuseCount = std::min(diffuseCount, count);
 
-	LightConstants & constants = *reinterpret_cast<LightConstants *>(m_lightData.data());
-	if(count == 0 && constants.count[2] == 0) {
-		return;
-	}
+	LightConstants constants;
 	constants.count[0] = s32(diffuseCount);
 	constants.count[1] = 0; // No debug views
 	constants.count[2] = s32(count);
@@ -1228,7 +1261,12 @@ void VulkanRenderer::setPixelLights(const PixelLight * lights, size_t count) {
 		b[2] = light.color.b * light.intensity;
 		b[3] = light.fallEnd;
 	}
-	m_lightDataSize = sizeof(LightConstants::count) + count * 2 * sizeof(LightConstants::lights[0]);
+	size_t newSize = sizeof(LightConstants::count) + count * 2 * sizeof(LightConstants::lights[0]);
+	if(newSize == m_lightDataSize && std::memcmp(m_lightData.data(), &constants, newSize) == 0) {
+		return;
+	}
+	std::memcpy(m_lightData.data(), &constants, newSize);
+	m_lightDataSize = newSize;
 
 	// Copied again for the next draw, draws recorded before keep the old lights
 	m_lights.frame = 0;
@@ -1262,11 +1300,9 @@ void VulkanRenderer::updateReliefMaps(bool wasEnabled) {
 		return;
 	}
 
-	// Generate the relief maps for the loaded textures, or free them
-	for(VulkanTexture & texture : m_textures) {
-		if(enabled) {
-			texture.updateReliefMap();
-		} else {
+	// Relief maps are generated lazily on first VertexWorld draw when enabled; free them immediately when disabled
+	if(!enabled) {
+		for(VulkanTexture & texture : m_textures) {
 			texture.releaseReliefMap();
 		}
 	}
@@ -1348,17 +1384,45 @@ VkPipeline VulkanRenderer::getReliefPipeline() {
 	return m_reliefPipeline;
 }
 
-void VulkanRenderer::createReliefMap(VkImageView color, const Vec2i & size, VkImage & image,
-                                     VmaAllocation & allocation, VkImageView & view) {
+void VulkanRenderer::createReliefMap(VkImage sourceImage, VkImageView sourceView, VkFormat sourceFormat,
+                                     const VkComponentMapping & sourceComponents, uint32_t sourceLevels,
+                                     const Vec2i & size, VkImage & image, VmaAllocation & allocation,
+                                     VkImageView & view) {
 
 	VkPipeline pipeline = getReliefPipeline();
-	if(!pipeline || !color || size.x <= 0 || size.y <= 0) {
+	if(!pipeline || !sourceImage || !sourceView || sourceLevels <= 1 || size.x <= 0 || size.y <= 0) {
 		return;
 	}
 
 	uint32_t width = uint32_t(size.x);
 	uint32_t height = uint32_t(size.y);
+	uint32_t mipShift = 0;
+#ifdef __ANDROID__
+	static constexpr uint32_t MaxReliefMapSize = 256;
+	while((width > MaxReliefMapSize || height > MaxReliefMapSize) && mipShift + 1 < sourceLevels) {
+		width = std::max(width >> 1, uint32_t(1));
+		height = std::max(height >> 1, uint32_t(1));
+		mipShift++;
+	}
+#endif
 	uint32_t levels = vulkanMipLevels(width, height);
+
+	VkImageView sampledSource = sourceView;
+	VkImageView shiftedSource = VK_NULL_HANDLE;
+	if(mipShift > 0) {
+		VkImageViewCreateInfo srcViewInfo = {};
+		srcViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+		srcViewInfo.image = sourceImage;
+		srcViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		srcViewInfo.format = sourceFormat;
+		srcViewInfo.components = sourceComponents;
+		srcViewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, mipShift, sourceLevels - mipShift, 0, 1 };
+		if(vkCreateImageView(m_device, &srcViewInfo, nullptr, &shiftedSource) != VK_SUCCESS) {
+			LogError << "Failed to create shifted source view for " << width << "x" << height << " Vulkan relief map";
+			return;
+		}
+		sampledSource = shiftedSource;
+	}
 
 	VkImageCreateInfo info = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
 	info.imageType = VK_IMAGE_TYPE_2D;
@@ -1375,7 +1439,10 @@ void VulkanRenderer::createReliefMap(VkImageView color, const Vec2i & size, VkIm
 	VmaAllocationCreateInfo create = {};
 	create.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	if(vmaCreateImage(m_allocator, &info, &create, &image, &allocation, nullptr) != VK_SUCCESS) {
-		LogError << "Failed to create " << size.x << "x" << size.y << " Vulkan relief map";
+		LogError << "Failed to create " << width << "x" << height << " Vulkan relief map";
+		if(shiftedSource) {
+			vkDestroyImageView(m_device, shiftedSource, nullptr);
+		}
 		image = VK_NULL_HANDLE;
 		allocation = VK_NULL_HANDLE;
 		return;
@@ -1395,6 +1462,9 @@ void VulkanRenderer::createReliefMap(VkImageView color, const Vec2i & size, VkIm
 	VkDescriptorSet set = success ? allocateUploadDescriptorSet(m_blitLayout.set) : VK_NULL_HANDLE;
 	if(!set) {
 		LogError << "Failed to prepare the Vulkan relief map";
+		if(shiftedSource) {
+			vkDestroyImageView(m_device, shiftedSource, nullptr);
+		}
 		vkDestroyImageView(m_device, target, nullptr);
 		vkDestroyImageView(m_device, view, nullptr);
 		vmaDestroyImage(m_allocator, image, allocation);
@@ -1405,7 +1475,7 @@ void VulkanRenderer::createReliefMap(VkImageView color, const Vec2i & size, VkIm
 	}
 
 	VkDescriptorBufferInfo buffer = { m_fullRectConstants, 0, sizeof(BlitConstants) };
-	VkDescriptorImageInfo source = { VK_NULL_HANDLE, color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	VkDescriptorImageInfo source = { VK_NULL_HANDLE, sampledSource, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	VkDescriptorImageInfo sampler = {
 		getSampler(TextureStage::WrapClamp, TextureStage::FilterNearest, TextureStage::FilterNearest, false, 0.f),
 		VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED
@@ -1468,10 +1538,13 @@ void VulkanRenderer::createReliefMap(VkImageView color, const Vec2i & size, VkIm
 	recordVulkanMipmaps(commands, image, width, height, levels, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
 	                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 
-	// The view for rendering is only used by the upload commands
+	// The views for rendering are only used by the upload commands
 	VkDevice device = m_device;
-	m_upload.releases.push_back([device, target]() {
+	m_upload.releases.push_back([device, target, shiftedSource]() {
 		vkDestroyImageView(device, target, nullptr);
+		if(shiftedSource) {
+			vkDestroyImageView(device, shiftedSource, nullptr);
+		}
 	});
 
 }

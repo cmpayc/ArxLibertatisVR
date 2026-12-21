@@ -87,12 +87,15 @@ private:
 	VkImage m_texture;
 	VmaAllocation m_allocation;
 	VkImageView m_view;
+	VkFormat m_textureFormat;
+	VkComponentMapping m_textureComponents;
 	Vec2i m_textureSize;
-	bool m_textureMipmaps;
+	uint32_t m_textureLevels;
 
 	VkImage m_relief;
 	VmaAllocation m_reliefAllocation;
 	VkImageView m_reliefView;
+	bool m_reliefFailed;
 
 	TextureMaterial m_material;
 	bool m_isNPOT;
