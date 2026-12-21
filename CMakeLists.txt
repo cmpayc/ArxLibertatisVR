@@ -1422,8 +1422,9 @@ if(USE_VULKAN AND ARX_HAVE_SDL2)
 		endforeach()
 		spirv_shader(vsTLSimpleMultiview Scene.hlsl vsTL vs_6_1 SIMPLE_SHADER=1 MULTIVIEW=1)
 		spirv_shader(vsWorldSimpleMultiview Scene.hlsl vsWorld vs_6_1 SIMPLE_SHADER=1 MULTIVIEW=1)
-		foreach(entry IN ITEMS psMain psBlit psBloomPrefilter psBloomDownsample psBloomUpsample psBloomComposite
-		                       psColorGrading psNormalMap)
+		spirv_shader(vsBlitMultiview Scene.hlsl vsBlitMultiview vs_6_1 MULTIVIEW=1)
+		foreach(entry IN ITEMS psMain psBlit psBlitArray psBloomPrefilter psBloomDownsample psBloomUpsample
+		                       psBloomComposite psColorGrading psColorGradingArray psColorGradingSubpass psNormalMap)
 			spirv_shader(${entry} Scene.hlsl ${entry} ps_6_0)
 		endforeach()
 		spirv_shader(psSimple Scene.hlsl psMain ps_6_0 SIMPLE_SHADER=1 NO_ALPHA_TEST=1)

@@ -229,6 +229,7 @@ public:
 	 * submitted frame finished.
 	 */
 	void deferRelease(std::function<void()> release);
+	void flushDeferredReleases();
 
 	// VR, see VRGraphicsVulkan.cpp
 
@@ -241,6 +242,19 @@ public:
 	bool hasExternalDevice() const { return m_hasExternalDevice; }
 	//! Whether VK_KHR_multiview (Vulkan 1.1 core) is enabled with >= 2 views
 	bool supportsMultiview() const { return m_multiview; }
+	//! Whether VkRenderPass2 (core Vulkan 1.2 or VK_KHR_create_renderpass2) is available
+	bool supportsRenderPass2() const { return m_createRenderPass2 != nullptr; }
+	//! Whether VK_EXT_fragment_density_map is enabled on the device
+	bool supportsFragmentDensityMap() const { return m_fragmentDensityMap; }
+	//! Whether VK_EXT_fragment_density_map dynamic density maps are supported
+	bool supportsDynamicFragmentDensityMap() const { return m_fragmentDensityMapDynamic; }
+	/*!
+	 * Associate an XR_FB_foveation_vulkan density map VkImage with its OpenXR swapchain VkImage
+	 * \return false if the 2-layer color view or the density map view of the image cannot be created
+	 */
+	bool registerRuntimeFoveationImage(VkImage swapchainImage, VkImage fdmImage, bool dynamic);
+	//! Set the OpenXR eye swapchain image(s) for direct rendering / composition (VK_NULL_HANDLE to use m_stereoOutput)
+	void setStereoDirectImages(VkImage eye0, VkImage eye1, bool foveated);
 
 	/*!
 	 * Render the 3D scene into the views of a stereo target, using VK_KHR_multiview (2-layer array targets) when
@@ -313,7 +327,26 @@ private:
 	struct RuntimeImageViews {
 		VkImageView layerViews[2] = {};
 		bool failed[2] = {}; //!< Creating the view failed, not retried (and logged) every frame
+		VkImageView arrayView = VK_NULL_HANDLE; //!< 2-layer 2D_ARRAY view for multiview direct/compose rendering
+		bool arrayFailed = false;
+		VkImage fdmImage = VK_NULL_HANDLE; //!< Associated XR_FB_foveation_vulkan density map image
+		VkImageView fdmView = VK_NULL_HANDLE; //!< 2-layer 2D_ARRAY R8G8_UNORM view of fdmImage
+		bool fdmDynamic = false;
+		bool fdmFailed = false;
 	};
+
+	enum StereoPassMode : uint8_t {
+		StereoPassDynamic = 0,       //!< VK_KHR_dynamic_rendering (mono or side-by-side stereo fallback)
+		StereoPassOffscreen = 1,     //!< 1-subpass multiview VkRenderPass2 with correlatedViewMasks into offscreen targets
+		StereoPassDirectResolve = 2, //!< 1-subpass multiview VkRenderPass2 resolving directly into the OpenXR swapchain
+		StereoPassDirectGrading = 3, //!< 2-subpass multiview VkRenderPass2: scene -> transient GMEM -> graded swapchain
+	};
+
+	//! mode, samples, hasFdm, storeStencil
+	typedef std::tuple<uint8_t, uint32_t, bool, bool> StereoRenderPassKey;
+	//! renderPass, attachment views [0..4], width, height
+	typedef std::tuple<VkRenderPass, VkImageView, VkImageView, VkImageView, VkImageView, VkImageView, s32, s32>
+		StereoFramebufferKey;
 
 	enum RenderTargetSlot {
 		TargetWindow,
@@ -472,9 +505,10 @@ private:
 	void releaseSizeDependentResources();
 	bool createImageTarget(ImageTarget & target, VkFormat format, VkImageUsageFlags usage,
 	                       VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples,
-	                       uint32_t layers = 1);
+	                       uint32_t layers = 1, VkImageCreateFlags flags = 0);
 	void releaseImageTarget(ImageTarget & target);
-	bool createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview = false);
+	bool createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview = false,
+	                        StereoPassMode passMode = StereoPassDynamic, bool subsampled = false);
 	void releaseSceneTargets();
 	//! Size of the current target relative to the window, the game uses window pixels
 	Vec2f targetScale() const;
@@ -488,9 +522,10 @@ private:
 		VkPipelineLayout pipeline = VK_NULL_HANDLE;
 		uint32_t constantsBinding = 0; //!< The constant buffer of the pixel shader, 0 if none
 		bool sceneMask = false; //!< The pixel shader reads the scene stencil (t4)
+		bool inputAttachment = false; //!< Source binding is VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT (no sampler)
 	};
-	//! Pixel shader, target format, additive blending, overlay (vsOverlay triangle strip instead of vsBlit)
-	typedef std::tuple<VkShaderModule, VkFormat, bool, bool> PostPipelineKey;
+	//! Vertex shader, pixel shader, target format, render pass (VK_NULL_HANDLE for dynamic), subpass, additive, overlay
+	typedef std::tuple<VkShaderModule, VkShaderModule, VkFormat, VkRenderPass, uint32_t, bool, bool> PostPipelineKey;
 
 	//! A part of a full-screen pass: one eye of the stereo scene, or everything
 	struct PostRegion {
@@ -500,11 +535,14 @@ private:
 
 	bool createPostProcessResources();
 	void releasePostProcessResources();
-	bool createPostLayout(PostLayout & layout, uint32_t constantsBinding, bool sceneMask);
+	bool createPostLayout(PostLayout & layout, uint32_t constantsBinding, bool sceneMask,
+	                      bool inputAttachment = false);
 	void releasePostLayout(PostLayout & layout);
 	//! \param format VK_FORMAT_UNDEFINED for the window target
 	VkPipeline getPostPipeline(VkShaderModule pixelShader, const char * entry, const PostLayout & layout,
-	                           VkFormat format, bool additive, bool overlay = false);
+	                           VkFormat format, bool additive, bool overlay = false,
+	                           VkShaderModule vertexShader = VK_NULL_HANDLE, const char * vertexEntry = nullptr,
+	                           VkRenderPass renderPass = VK_NULL_HANDLE, uint32_t subpass = 0);
 	/*!
 	 * Bind the pipeline and descriptors of a full-screen pass in the current rendering and draw it into a part of
 	 * the target
@@ -523,6 +561,20 @@ private:
 	//! Draw the scene into a target with the color grading, the window target for VK_FORMAT_UNDEFINED
 	void composeScene(ImageTarget & scene, ImageTarget * target, VkFormat format, const Vec2i & size,
 	                  bool vignette);
+	//! Compose a 2-layer multiview scene directly into an OpenXR 2-layer eye swapchain image in one pass
+	bool composeSceneToDirectMultiview(ImageTarget & scene, VkImage targetImage, bool hasFdm);
+	//! Compose a stereo scene directly into two per-eye OpenXR swapchain images (or layers of a 2-layer image)
+	bool composeSceneToDirectEyes(ImageTarget & scene, VkImage eye0, VkImage eye1, bool multiviewTarget = false);
+	//! Execute Subpass 1 (in-pass color grading from transient GMEM input attachment) of StereoPassDirectGrading
+	bool runDirectGradingSubpass();
+
+	VkRenderPass getStereoRenderPass(StereoPassMode mode, VkSampleCountFlagBits samples, bool hasFdm,
+	                                 bool storeStencil);
+	VkRenderPass getStereoComposeRenderPass(bool hasFdm);
+	VkFramebuffer getStereoFramebuffer(VkRenderPass renderPass, const VkImageView * attachments, uint32_t count,
+	                                   const Vec2i & size);
+	void releaseStereoFramebuffers(bool defer);
+	void releaseStereoRenderPasses();
 
 	//! \return true while the 3D scene is drawn into the stereo target
 	bool stereoActive() const { return m_inScene && !m_stereoViews.empty(); }
@@ -547,6 +599,9 @@ private:
 	                        const Rect & area, VkImage image, uint32_t targetLayer = 0,
 	                        bool allowCopyFallback = true);
 	VkImageView getRuntimeImageView(VkImage image, uint32_t layer = 0);
+	VkImageView getRuntimeArrayImageView(VkImage image);
+	VkImageView getRuntimeFdmImageView(VkImage image);
+	void releaseRuntimeColorImageViews();
 	void clearRuntimeImageViews();
 	bool hasSceneStencilView() const { return m_sceneStencilViews[0] != VK_NULL_HANDLE; }
 	VkPipeline getReliefPipeline();
@@ -583,6 +638,8 @@ private:
 	uint32_t m_apiVersion; //!< The Vulkan version used by both the instance and the device
 	bool m_dynamicRenderingExtension; //!< VK_KHR_dynamic_rendering instead of Vulkan 1.3
 	bool m_multiview; //!< Multiview (Vulkan 1.1 core) enabled with >= 2 views
+	bool m_fragmentDensityMap; //!< VK_EXT_fragment_density_map enabled on the device
+	bool m_fragmentDensityMapDynamic; //!< VK_EXT_fragment_density_map dynamic density maps enabled
 	VkPhysicalDeviceFeatures m_features; //!< Features enabled on the device
 	uint32_t m_queueFamily;
 	VkDevice m_device;
@@ -590,6 +647,10 @@ private:
 	VmaAllocator m_allocator;
 	PFN_vkCmdBeginRenderingKHR m_cmdBeginRendering;
 	PFN_vkCmdEndRenderingKHR m_cmdEndRendering;
+	PFN_vkCreateRenderPass2 m_createRenderPass2;
+	PFN_vkCmdBeginRenderPass2 m_cmdBeginRenderPass2;
+	PFN_vkCmdNextSubpass2 m_cmdNextSubpass2;
+	PFN_vkCmdEndRenderPass2 m_cmdEndRenderPass2;
 
 	VkSwapchainKHR m_swapchain;
 	VkExtent2D m_swapchainExtent;
@@ -610,6 +671,15 @@ private:
 	bool m_inScene;
 	bool m_scenePassStarted = false; //!< Since beginScene(), the scene pass is never resumed (see beginRendering)
 	bool m_sceneMultiview = false; //!< Current scene targets are 2-layer multiview arrays
+	StereoPassMode m_scenePassMode = StereoPassDynamic;
+	bool m_sceneSubsampled = false; //!< Scene targets created with VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT for FDM
+	VkRenderPass m_activeStereoRenderPass = VK_NULL_HANDLE;
+	uint32_t m_activeStereoSubpass = 0;
+	uint32_t m_activeStereoSubpassCount = 0;
+	std::map<StereoRenderPassKey, VkRenderPass> m_stereoRenderPasses;
+	VkRenderPass m_stereoComposeRenderPasses[2] = {}; //!< 0 = no FDM, 1 = with FDM
+	bool m_stereoComposeRenderPassFailed[2] = {};
+	std::map<StereoFramebufferKey, VkFramebuffer> m_stereoFramebuffers;
 	Vec2i m_sceneSize;
 	ImageTarget m_sceneColor;
 	ImageTarget m_sceneDepth;
@@ -671,10 +741,13 @@ private:
 	std::unordered_map<uint64_t, VkPipeline> m_pipelines;
 	VkShaderModule m_blitVertexShader;
 	VkShaderModule m_blitPixelShader;
+	VkShaderModule m_blitMultiviewVertexShader = VK_NULL_HANDLE;
+	VkShaderModule m_blitArrayPixelShader = VK_NULL_HANDLE;
 	PostLayout m_blitLayout;
 	PostLayout m_bloomPrefilterLayout;
 	PostLayout m_bloomLayout;
 	PostLayout m_gradingLayout;
+	PostLayout m_gradingSubpassLayout;
 	std::map<PostPipelineKey, VkPipeline> m_postPipelines;
 	VkShaderModule m_bloomPrefilterShader;
 	VkShaderModule m_bloomPrefilterShaderMS = VK_NULL_HANDLE; //!< Reads the stencil of a multisampled scene
@@ -682,6 +755,8 @@ private:
 	VkShaderModule m_bloomUpsampleShader;
 	VkShaderModule m_bloomCompositeShader;
 	VkShaderModule m_gradingShader;
+	VkShaderModule m_gradingArrayShader = VK_NULL_HANDLE;
+	VkShaderModule m_gradingSubpassShader = VK_NULL_HANDLE;
 	ImageTarget m_noSceneMask; //!< Bound as the scene stencil: no pixel is excluded from the effects
 	VkImageView m_postSceneMask = VK_NULL_HANDLE; //!< The scene stencil for the next passes instead, see renderBloom()
 	VkShaderModule m_overlayVertexShader;
@@ -691,6 +766,9 @@ private:
 	Vec2i m_stereoSize; //!< Single-eye size with multiview, or both eyes side by side
 	Vec2i m_stereoEyeSize; //!< One eye in the scene target, with the render scale
 	ImageTarget m_stereoOutput;
+	VkImage m_stereoDirectEyes[2] = {}; //!< Acquired OpenXR eye image(s) for direct rendering / compose
+	bool m_stereoDirectMultiview = false; //!< m_stereoDirectEyes[0] is a 2-layer multiview OpenXR swapchain image
+	bool m_stereoDirectFoveated = false; //!< Direct multiview eye swapchain has XR_FB_foveation FDM attached
 	uint32_t m_stereoVSOffsets[2]; //!< The VS constants of each eye, see drawViews()
 	StereoVSCache m_stereoVSCache[2]; //!< 0 = VertexTL, 1 = VertexWorld / VertexWorld3
 	Vec2i m_outputSize;

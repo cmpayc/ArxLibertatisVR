@@ -75,6 +75,14 @@ public:
 	void submitFrame() override;
 	bool usesMultiviewSwapchain() const override;
 	void setMultiviewSwapchain(bool enabled) override { m_multiviewSwapchain = enabled; }
+	bool supportsDirectStereo() const override;
+	bool supportsFoveation() const override;
+	const char * getFoveationExtension() const override { return XR_FB_FOVEATION_VULKAN_EXTENSION_NAME; }
+	bool supportsDynamicFoveation() const override;
+	bool enumerateFoveatedImages(XrSwapchain swapchain, std::vector<u64> & images, bool dynamic,
+	                             Vec2i & fdmSize) override;
+	void setDirectStereoImages(u64 eye0, u64 eye1, bool foveated) override;
+	void abortStereo() override;
 	//! The images are drawn into through a view with the renderer's (non-sRGB) format, see drawToRuntimeImage()
 	XrSwapchainUsageFlags getExtraSwapchainUsage() const override { return XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT; }
 	//! Eye swapchains are drawn into via a graphics pass (never vkCmdCopyImage), omitting TRANSFER_DST_BIT: if the
@@ -347,6 +355,83 @@ void VRGraphicsVulkan::releaseSwapchainImages(const std::vector<u64> & images) {
 bool VRGraphicsVulkan::usesMultiviewSwapchain() const {
 	VulkanRenderer * renderer = getVulkanRenderer();
 	return renderer && renderer->supportsMultiview();
+}
+
+bool VRGraphicsVulkan::supportsDirectStereo() const {
+	return getVulkanRenderer() != nullptr;
+}
+
+bool VRGraphicsVulkan::supportsFoveation() const {
+	VulkanRenderer * renderer = getVulkanRenderer();
+	return renderer && renderer->supportsMultiview() && renderer->supportsRenderPass2()
+	       && renderer->supportsFragmentDensityMap();
+}
+
+bool VRGraphicsVulkan::supportsDynamicFoveation() const {
+	VulkanRenderer * renderer = getVulkanRenderer();
+	return supportsFoveation() && renderer->supportsDynamicFragmentDensityMap();
+}
+
+bool VRGraphicsVulkan::enumerateFoveatedImages(XrSwapchain swapchain, std::vector<u64> & images, bool dynamic,
+                                               Vec2i & fdmSize) {
+
+	VulkanRenderer * renderer = getVulkanRenderer();
+	if(!renderer) {
+		return false;
+	}
+
+	uint32_t imageCount = 0;
+	if(XR_FAILED(xrEnumerateSwapchainImages(swapchain, 0, &imageCount, nullptr)) || imageCount == 0) {
+		LogError << "OpenXR: xrEnumerateSwapchainImages failed for foveated swapchain";
+		return false;
+	}
+
+	std::vector<XrSwapchainImageVulkan2KHR> vulkanImages(imageCount, { XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR });
+	std::vector<XrSwapchainImageFoveationVulkanFB> foveationImages(imageCount,
+	                                                               { XR_TYPE_SWAPCHAIN_IMAGE_FOVEATION_VULKAN_FB });
+	for(uint32_t i = 0; i < imageCount; i++) {
+		vulkanImages[i].next = &foveationImages[i];
+	}
+
+	if(XR_FAILED(xrEnumerateSwapchainImages(swapchain, imageCount, &imageCount,
+	                                        reinterpret_cast<XrSwapchainImageBaseHeader *>(vulkanImages.data())))) {
+		LogError << "OpenXR: xrEnumerateSwapchainImages failed for foveated swapchain";
+		return false;
+	}
+
+	for(uint32_t i = 0; i < imageCount; i++) {
+		if(!vulkanImages[i].image || !foveationImages[i].image
+		   || foveationImages[i].width == 0 || foveationImages[i].height == 0) {
+			LogWarning << "OpenXR: foveated swapchain image " << i << " has no fragment density map";
+			return false;
+		}
+	}
+
+	// Registered images are listed even on failure, so that the caller releases their views with the swapchain
+	images.clear();
+	images.reserve(imageCount);
+	for(uint32_t i = 0; i < imageCount; i++) {
+		images.push_back(u64(reinterpret_cast<uintptr_t>(vulkanImages[i].image)));
+		if(!renderer->registerRuntimeFoveationImage(vulkanImages[i].image, foveationImages[i].image, dynamic)) {
+			LogWarning << "OpenXR: foveated swapchain image " << i << " cannot be rendered to";
+			return false;
+		}
+	}
+	fdmSize = Vec2i(s32(foveationImages[0].width), s32(foveationImages[0].height));
+
+	return true;
+}
+
+void VRGraphicsVulkan::setDirectStereoImages(u64 eye0, u64 eye1, bool foveated) {
+	if(VulkanRenderer * renderer = getVulkanRenderer()) {
+		renderer->setStereoDirectImages(toImage(eye0), toImage(eye1), foveated);
+	}
+}
+
+void VRGraphicsVulkan::abortStereo() {
+	if(VulkanRenderer * renderer = getVulkanRenderer()) {
+		renderer->setStereoViews({ }, Vec2i(0));
+	}
 }
 
 bool VRGraphicsVulkan::createStereoTarget(const Vec2i & eyeSize) {

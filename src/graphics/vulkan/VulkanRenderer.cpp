@@ -180,6 +180,8 @@ VulkanRenderer::VulkanRenderer()
 	, m_apiVersion(0)
 	, m_dynamicRenderingExtension(false)
 	, m_multiview(false)
+	, m_fragmentDensityMap(false)
+	, m_fragmentDensityMapDynamic(false)
 	, m_features()
 	, m_queueFamily(0)
 	, m_device(VK_NULL_HANDLE)
@@ -187,6 +189,10 @@ VulkanRenderer::VulkanRenderer()
 	, m_allocator(VK_NULL_HANDLE)
 	, m_cmdBeginRendering(nullptr)
 	, m_cmdEndRendering(nullptr)
+	, m_createRenderPass2(nullptr)
+	, m_cmdBeginRenderPass2(nullptr)
+	, m_cmdNextSubpass2(nullptr)
+	, m_cmdEndRenderPass2(nullptr)
 	, m_swapchain(VK_NULL_HANDLE)
 	, m_swapchainExtent()
 	, m_presentMode(VK_PRESENT_MODE_FIFO_KHR)
@@ -319,6 +325,7 @@ VulkanRenderer::~VulkanRenderer() {
 		vkDeviceWaitIdle(m_device);
 
 		releaseSizeDependentResources();
+		flushDeferredReleases();
 		releaseSwapchain();
 		clearRuntimeImageViews();
 		clearSamplers();
@@ -330,11 +337,8 @@ VulkanRenderer::~VulkanRenderer() {
 				destroyUploadBatch(batch);
 			}
 			frame.uploads.clear();
-			for(std::function<void()> & release : frame.releases) {
-				release();
-			}
-			frame.releases.clear();
 		}
+		flushDeferredReleases();
 		for(UploadBatch & batch : m_upload.spare) {
 			destroyUploadBatch(batch);
 		}
@@ -582,8 +586,14 @@ bool VulkanRenderer::selectPhysicalDevice() {
 		bool extension = hasExtension(extensions, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)
 		                 && hasExtension(extensions, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)
 		                 && hasExtension(extensions, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
+		bool fdmExtension = hasExtension(extensions, VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+		VkPhysicalDeviceFragmentDensityMapFeaturesEXT fdmFeatures
+			= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT };
 		VkPhysicalDeviceMultiviewFeatures multiviewFeatures
 			= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
+		if(fdmExtension) {
+			multiviewFeatures.pNext = &fdmFeatures;
+		}
 		VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRendering
 			= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
 		dynamicRendering.pNext = &multiviewFeatures;
@@ -603,6 +613,8 @@ bool VulkanRenderer::selectPhysicalDevice() {
 		properties2.pNext = &multiviewProperties;
 		vkGetPhysicalDeviceProperties2(device, &properties2);
 		bool multiview = (multiviewFeatures.multiview == VK_TRUE && multiviewProperties.maxMultiviewViewCount >= 2);
+		bool fdm = (fdmExtension && fdmFeatures.fragmentDensityMap == VK_TRUE);
+		bool fdmDynamic = (fdm && fdmFeatures.fragmentDensityMapDynamic == VK_TRUE);
 
 		uint32_t familyCount = 0;
 		vkGetPhysicalDeviceQueueFamilyProperties(device, &familyCount, nullptr);
@@ -634,6 +646,8 @@ bool VulkanRenderer::selectPhysicalDevice() {
 			m_queueFamily = family;
 			m_dynamicRenderingExtension = !core13;
 			m_multiview = multiview;
+			m_fragmentDensityMap = fdm;
+			m_fragmentDensityMapDynamic = fdmDynamic;
 		}
 
 	}
@@ -662,6 +676,9 @@ bool VulkanRenderer::createDevice() {
 		extensions.push_back(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME);
 		extensions.push_back(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME);
 	}
+	if(m_fragmentDensityMap) {
+		extensions.push_back(VK_EXT_FRAGMENT_DENSITY_MAP_EXTENSION_NAME);
+	}
 
 	// Optional features used by the effects of the Direct3D 11 renderer
 	VkPhysicalDeviceFeatures supported;
@@ -675,14 +692,23 @@ bool VulkanRenderer::createDevice() {
 	m_features.tessellationShader = supported.tessellationShader;
 	m_features.textureCompressionASTC_LDR = supported.textureCompressionASTC_LDR;
 
+	VkPhysicalDeviceFragmentDensityMapFeaturesEXT fdmFeatures
+		= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT };
+	fdmFeatures.fragmentDensityMap = m_fragmentDensityMap ? VK_TRUE : VK_FALSE;
+	fdmFeatures.fragmentDensityMapDynamic = m_fragmentDensityMapDynamic ? VK_TRUE : VK_FALSE;
 	VkPhysicalDeviceMultiviewFeatures multiviewFeatures
 		= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
 	multiviewFeatures.multiview = m_multiview ? VK_TRUE : VK_FALSE;
 	VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRendering
 		= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
 	dynamicRendering.dynamicRendering = VK_TRUE;
+	void ** featureChain = &dynamicRendering.pNext;
 	if(m_multiview) {
-		dynamicRendering.pNext = &multiviewFeatures;
+		*featureChain = &multiviewFeatures;
+		featureChain = &multiviewFeatures.pNext;
+	}
+	if(m_fragmentDensityMap) {
+		*featureChain = &fdmFeatures;
 	}
 	VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
 	features.pNext = &dynamicRendering;
@@ -716,6 +742,19 @@ bool VulkanRenderer::createDevice() {
 	if(!m_cmdBeginRendering || !m_cmdEndRendering) {
 		LogError << "Vulkan dynamic rendering functions not available";
 		return false;
+	}
+
+	if(m_apiVersion >= VK_API_VERSION_1_2 && vkCreateRenderPass2 && vkCmdBeginRenderPass2
+	   && vkCmdNextSubpass2 && vkCmdEndRenderPass2) {
+		m_createRenderPass2 = vkCreateRenderPass2;
+		m_cmdBeginRenderPass2 = vkCmdBeginRenderPass2;
+		m_cmdNextSubpass2 = vkCmdNextSubpass2;
+		m_cmdEndRenderPass2 = vkCmdEndRenderPass2;
+	} else if(vkCreateRenderPass2KHR && vkCmdBeginRenderPass2KHR && vkCmdNextSubpass2KHR && vkCmdEndRenderPass2KHR) {
+		m_createRenderPass2 = vkCreateRenderPass2KHR;
+		m_cmdBeginRenderPass2 = vkCmdBeginRenderPass2KHR;
+		m_cmdNextSubpass2 = vkCmdNextSubpass2KHR;
+		m_cmdEndRenderPass2 = vkCmdEndRenderPass2KHR;
 	}
 
 	VmaVulkanFunctions functions = {};
@@ -994,7 +1033,20 @@ bool VulkanRenderer::createSwapchain() {
 		if(hadTargets) {
 			releaseSizeDependentResources();
 		}
-		clearRuntimeImageViews();
+		releaseRuntimeColorImageViews();
+		vkDeviceWaitIdle(m_device);
+		flushDeferredReleases();
+		releaseStereoFramebuffers(false);
+		for(const auto & entry : m_pipelines) {
+			vkDestroyPipeline(m_device, entry.second, nullptr);
+		}
+		m_pipelines.clear();
+		for(const auto & entry : m_postPipelines) {
+			vkDestroyPipeline(m_device, entry.second, nullptr);
+		}
+		m_postPipelines.clear();
+		releaseStereoRenderPasses();
+		invalidateBoundState();
 		m_colorFormat = format.format;
 		if(hadTargets) {
 			createSizeDependentResources();
@@ -1026,11 +1078,12 @@ void VulkanRenderer::releaseSwapchain() {
 
 bool VulkanRenderer::createImageTarget(ImageTarget & target, VkFormat format, VkImageUsageFlags usage,
                                        VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples,
-                                       uint32_t layers) {
+                                       uint32_t layers, VkImageCreateFlags flags) {
 
 	arx_assert(layers == 1 || layers == 2);
 
 	VkImageCreateInfo image = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+	image.flags = flags;
 	image.imageType = VK_IMAGE_TYPE_2D;
 	image.format = format;
 	image.extent = { uint32_t(size.x), uint32_t(size.y), 1 };
@@ -1156,22 +1209,38 @@ void VulkanRenderer::releaseSizeDependentResources() {
 
 }
 
-bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview) {
+bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview,
+                                        StereoPassMode passMode, bool subsampled) {
 
 	releaseSceneTargets();
 
 	uint32_t layers = multiview ? 2 : 1;
+	VkImageCreateFlags createFlags = subsampled ? VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT : 0;
 
-	// The multisampled scene is resolved in-pass into m_sceneResolved and stays in tile memory on tiled GPUs
-	VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-	if(samples == VK_SAMPLE_COUNT_1_BIT) {
-		usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	bool needColor = !(passMode == StereoPassDirectResolve && samples == VK_SAMPLE_COUNT_1_BIT);
+	bool needResolved = (samples != VK_SAMPLE_COUNT_1_BIT) && (passMode != StereoPassDirectResolve);
+
+	VkImageUsageFlags colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	if(samples != VK_SAMPLE_COUNT_1_BIT) {
+		// Multisampled color is resolved in-pass and stays in tile memory on tiled GPUs
+		colorUsage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+	} else if(passMode == StereoPassDirectGrading) {
+		// Read as a subpass input in Subpass 1 inside tile memory, never stored to DRAM
+		colorUsage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 	} else {
-		usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+		colorUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
 	}
+
+	VkImageUsageFlags resolvedUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	if(passMode == StereoPassDirectGrading) {
+		resolvedUsage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+	} else {
+		resolvedUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	}
+
 	// Only bloom samples the scene stencil (see setSceneEffectsExcluded); otherwise keep depth/stencil transient
 	bool sampledStencil = false;
-	if(m_bloom) {
+	if(m_bloom && (passMode == StereoPassOffscreen || passMode == StereoPassDynamic)) {
 		VkFormatProperties depthProperties;
 		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_depthFormat, &depthProperties);
 		sampledStencil = (depthProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
@@ -1179,13 +1248,15 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 	VkImageUsageFlags depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
 	                               | (sampledStencil ? VK_IMAGE_USAGE_SAMPLED_BIT
 	                                                 : VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
-	if(!createImageTarget(m_sceneColor, m_colorFormat, usage, VK_IMAGE_ASPECT_COLOR_BIT, size, samples, layers)
+	if((needColor
+	    && !createImageTarget(m_sceneColor, m_colorFormat, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, size, samples,
+	                          layers, createFlags))
 	   || !createImageTarget(m_sceneDepth, m_depthFormat, depthUsage,
-	                         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, size, samples, layers)
-	   || (samples != VK_SAMPLE_COUNT_1_BIT
-	       && !createImageTarget(m_sceneResolved, m_colorFormat,
-	                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-	                             VK_IMAGE_ASPECT_COLOR_BIT, size, VK_SAMPLE_COUNT_1_BIT, layers))) {
+	                         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, size, samples, layers,
+	                         createFlags)
+	   || (needResolved
+	       && !createImageTarget(m_sceneResolved, m_colorFormat, resolvedUsage, VK_IMAGE_ASPECT_COLOR_BIT, size,
+	                             VK_SAMPLE_COUNT_1_BIT, layers, createFlags))) {
 		LogError << "Failed to create " << size.x << "x" << size.y << " Vulkan scene targets";
 		releaseSceneTargets();
 		return false;
@@ -1213,7 +1284,7 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 			}
 		}
 	}
-	if(m_bloom && !hasSceneStencilView()) {
+	if(m_bloom && (passMode == StereoPassOffscreen || passMode == StereoPassDynamic) && !hasSceneStencilView()) {
 		LogWarning << "Vulkan scene stencil cannot be sampled: the held book gets the effects";
 	}
 
@@ -1235,6 +1306,21 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 	m_sceneSize = size;
 	m_sceneSamples = samples;
 	m_sceneMultiview = multiview;
+	m_scenePassMode = passMode;
+	m_sceneSubsampled = subsampled;
+
+	if(multiview) {
+		const char * modeName = "offscreen";
+		if(passMode == StereoPassDirectResolve) {
+			modeName = "direct-resolve";
+		} else if(passMode == StereoPassDirectGrading) {
+			modeName = "direct-grading";
+		} else if(passMode == StereoPassDynamic) {
+			modeName = "dynamic";
+		}
+		LogInfo << "Vulkan stereo scene: " << size.x << 'x' << size.y << "x2, " << int(samples) << "x MSAA, "
+		        << modeName << (subsampled ? ", foveated (FDM)" : "");
+	}
 
 	return true;
 }
@@ -1248,6 +1334,9 @@ void VulkanRenderer::releaseSceneTargets() {
 	}
 
 	m_pendingClear[TargetScene] = PendingClear();
+
+	// Destroy framebuffers referencing scene views before destroying the views themselves
+	releaseStereoFramebuffers(true);
 
 	for(VkImageView & view : m_sceneStencilViews) {
 		if(view) {
@@ -1268,6 +1357,8 @@ void VulkanRenderer::releaseSceneTargets() {
 	m_sceneSize = Vec2i(0);
 	m_sceneSamples = VK_SAMPLE_COUNT_1_BIT;
 	m_sceneMultiview = false;
+	m_scenePassMode = StereoPassDynamic;
+	m_sceneSubsampled = false;
 
 }
 
@@ -1322,6 +1413,8 @@ void VulkanRenderer::beginScene() {
 	           std::max<s32>(s32(float(m_size.y) * m_sceneScale + 0.5f), 1));
 	VkSampleCountFlagBits samples = m_msaaSamples;
 	bool multiview = false;
+	StereoPassMode passMode = StereoPassDynamic;
+	bool subsampled = false;
 
 	if(!m_stereoViews.empty()) {
 		// The window is not multisampled in VR, the stereo scene is
@@ -1333,9 +1426,36 @@ void VulkanRenderer::beginScene() {
 		}
 		multiview = m_multiview && m_stereoViews.size() == 2;
 		if(multiview) {
-			m_stereoEyeSize = Vec2i(std::max<s32>(s32(float(m_stereoSize.x) * m_sceneScale + 0.5f), 1),
-			                        std::max<s32>(s32(float(m_stereoSize.y) * m_sceneScale + 0.5f), 1));
+			if(m_sceneScale >= 1.f) {
+				m_stereoEyeSize = m_stereoSize;
+			} else {
+				m_stereoEyeSize = Vec2i(std::max<s32>(s32(float(m_stereoSize.x) * m_sceneScale + 0.5f), 1),
+				                        std::max<s32>(s32(float(m_stereoSize.y) * m_sceneScale + 0.5f), 1));
+			}
 			size = m_stereoEyeSize;
+			if(supportsRenderPass2()) {
+				passMode = StereoPassOffscreen;
+				bool canDirect = m_stereoDirectMultiview && m_stereoDirectEyes[0] != VK_NULL_HANDLE
+				                 && !m_bloom && m_sceneScale >= 1.f;
+				if(canDirect) {
+					bool fdmOk = !m_stereoDirectFoveated
+					             || getRuntimeFdmImageView(m_stereoDirectEyes[0]) != VK_NULL_HANDLE;
+					if(fdmOk && getRuntimeArrayImageView(m_stereoDirectEyes[0]) != VK_NULL_HANDLE) {
+						StereoPassMode directMode = StereoPassOffscreen;
+						if(m_colorGrading == 0) {
+							directMode = StereoPassDirectResolve;
+						} else if(m_gradingSubpassShader != VK_NULL_HANDLE) {
+							directMode = StereoPassDirectGrading;
+						}
+						if(directMode != StereoPassOffscreen
+						   && getStereoRenderPass(directMode, samples, m_stereoDirectFoveated, false)
+						      != VK_NULL_HANDLE) {
+							passMode = directMode;
+							subsampled = m_stereoDirectFoveated;
+						}
+					}
+				}
+			}
 		} else {
 			// Side-by-side stereo fallback: even width per eye
 			Vec2i eye(m_stereoSize.x / s32(m_stereoViews.size()), m_stereoSize.y);
@@ -1347,10 +1467,23 @@ void VulkanRenderer::beginScene() {
 		// The scene has its own targets for the render scale and the effects applied after it
 		return;
 	}
-	if((size != m_sceneSize || samples != m_sceneSamples || multiview != m_sceneMultiview
-	    || bool(m_bloomTargets[0].image) != m_bloom)
-	   && !createSceneTargets(size, samples, multiview)) {
-		return;
+	if(size != m_sceneSize || samples != m_sceneSamples || multiview != m_sceneMultiview
+	   || passMode != m_scenePassMode || subsampled != m_sceneSubsampled
+	   || bool(m_bloomTargets[0].image) != m_bloom) {
+		if(!createSceneTargets(size, samples, multiview, passMode, subsampled)) {
+			// Fall back to non-subsampled offscreen targets if direct / subsampled creation failed
+			if(passMode == StereoPassDirectResolve || passMode == StereoPassDirectGrading) {
+				passMode = StereoPassOffscreen;
+				subsampled = false;
+				if(!createSceneTargets(size, samples, multiview, passMode, subsampled)) {
+					m_drawingScene = false;
+					return;
+				}
+			} else {
+				m_drawingScene = false;
+				return;
+			}
+		}
 	}
 
 	endRendering();
@@ -1405,6 +1538,17 @@ void VulkanRenderer::deferRelease(std::function<void()> release) {
 	// Not recording: the resources were last used by the previously submitted frame
 	size_t index = m_frameActive ? m_frameIndex : (m_frameIndex + FramesInFlight - 1) % FramesInFlight;
 	m_frames[index].releases.push_back(std::move(release));
+
+}
+
+void VulkanRenderer::flushDeferredReleases() {
+
+	for(Frame & frame : m_frames) {
+		for(std::function<void()> & release : frame.releases) {
+			release();
+		}
+		frame.releases.clear();
+	}
 
 }
 
@@ -1610,7 +1754,7 @@ void VulkanRenderer::flushPendingClear(RenderTargetSlot slot) {
 	m_inScene = (slot == TargetScene);
 	m_outputActive = (slot == TargetOutput);
 
-	bool hasTarget = (slot == TargetScene) ? (m_sceneColor.image != VK_NULL_HANDLE)
+	bool hasTarget = (slot == TargetScene) ? (m_sceneDepth.image != VK_NULL_HANDLE)
 	               : (slot == TargetOutput) ? (m_outputColor.image != VK_NULL_HANDLE)
 	               : (m_colorTarget.image != VK_NULL_HANDLE);
 	if(hasTarget) {
@@ -1636,7 +1780,106 @@ void VulkanRenderer::beginRendering() {
 	if(m_inScene) {
 		// The scene must stay a single pass: resuming it would discard the multisampled color and clear the depth
 		arx_assert(!m_scenePassStarted);
-		m_scenePassStarted = true;
+	}
+
+	// Multiview stereo scene uses VkRenderPass2 (correlatedViewMasks + optional direct-to-swapchain & XR_FB_foveation)
+	if(m_inScene && m_scenePassMode != StereoPassDynamic) {
+		bool direct = (m_scenePassMode == StereoPassDirectResolve || m_scenePassMode == StereoPassDirectGrading);
+		VkImageView swapchainView = VK_NULL_HANDLE;
+		VkImageView fdmView = VK_NULL_HANDLE;
+		if(direct) {
+			swapchainView = getRuntimeArrayImageView(m_stereoDirectEyes[0]);
+			if(m_sceneSubsampled) {
+				fdmView = getRuntimeFdmImageView(m_stereoDirectEyes[0]);
+			}
+			if(!swapchainView || (m_sceneSubsampled && !fdmView)) {
+				return;
+			}
+		}
+
+		bool storeStencil = (m_scenePassMode == StereoPassOffscreen && hasSceneStencilView());
+		VkRenderPass renderPass = getStereoRenderPass(m_scenePassMode, m_sceneSamples, m_sceneSubsampled, storeStencil);
+		VkFramebuffer framebuffer = VK_NULL_HANDLE;
+		if(renderPass) {
+			VkImageView attachments[5] = {};
+			uint32_t attachmentCount = 0;
+			bool msaa = (m_sceneSamples != VK_SAMPLE_COUNT_1_BIT);
+			if(m_scenePassMode == StereoPassDirectResolve) {
+				if(msaa) {
+					attachments[attachmentCount++] = m_sceneColor.view;
+					attachments[attachmentCount++] = m_sceneDepth.view;
+					attachments[attachmentCount++] = swapchainView;
+				} else {
+					attachments[attachmentCount++] = swapchainView;
+					attachments[attachmentCount++] = m_sceneDepth.view;
+				}
+			} else if(m_scenePassMode == StereoPassDirectGrading) {
+				attachments[attachmentCount++] = m_sceneColor.view;
+				attachments[attachmentCount++] = m_sceneDepth.view;
+				if(msaa) {
+					attachments[attachmentCount++] = m_sceneResolved.view;
+				}
+				attachments[attachmentCount++] = swapchainView;
+			} else {
+				attachments[attachmentCount++] = m_sceneColor.view;
+				attachments[attachmentCount++] = m_sceneDepth.view;
+				if(msaa) {
+					attachments[attachmentCount++] = m_sceneResolved.view;
+				}
+			}
+			if(m_sceneSubsampled) {
+				attachments[attachmentCount++] = fdmView;
+			}
+
+			framebuffer = getStereoFramebuffer(renderPass, attachments, attachmentCount, m_sceneSize);
+		}
+		if(!framebuffer) {
+			if(direct) {
+				return;
+			}
+			// StereoPassOffscreen targets are identical to StereoPassDynamic: fall through to dynamic rendering
+		} else {
+			bool msaa = (m_sceneSamples != VK_SAMPLE_COUNT_1_BIT);
+			PendingClear pending = m_pendingClear[TargetScene];
+			m_pendingClear[TargetScene] = PendingClear();
+
+			VkClearValue clearValues[2] = {};
+			if(pending.color) {
+				clearValues[0].color = pending.colorValue;
+			}
+			clearValues[1].depthStencil = { pending.depth ? pending.depthValue : 1.f,
+			                                pending.stencil ? pending.stencilValue : 0u };
+
+			VkRenderPassBeginInfo beginInfo = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+			beginInfo.renderPass = renderPass;
+			beginInfo.framebuffer = framebuffer;
+			beginInfo.renderArea = { { 0, 0 }, { uint32_t(m_sceneSize.x), uint32_t(m_sceneSize.y) } };
+			beginInfo.clearValueCount = 2;
+			beginInfo.pClearValues = clearValues;
+
+			VkSubpassBeginInfo subpassBegin = { VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO };
+			subpassBegin.contents = VK_SUBPASS_CONTENTS_INLINE;
+			m_cmdBeginRenderPass2(m_frames[m_frameIndex].commands, &beginInfo, &subpassBegin);
+
+			if(m_sceneColor.image) {
+				m_sceneColor.layout = (m_scenePassMode == StereoPassDirectGrading && !msaa)
+				                      ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+				                      : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			}
+			m_sceneDepth.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+			if(m_sceneResolved.image) {
+				m_sceneResolved.layout = (m_scenePassMode == StereoPassDirectGrading)
+				                         ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+				                         : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			}
+
+			m_activeStereoRenderPass = renderPass;
+			m_activeStereoSubpass = 0;
+			m_activeStereoSubpassCount = (m_scenePassMode == StereoPassDirectGrading) ? 2u : 1u;
+			m_scenePassStarted = true;
+			m_renderingActive = true;
+			return;
+		}
 	}
 
 	// The 3D scene has its own targets (see beginScene), the VR interface layer too (see setOutputTargetActive)
@@ -1747,6 +1990,9 @@ void VulkanRenderer::beginRendering() {
 
 	m_cmdBeginRendering(m_frames[m_frameIndex].commands, &info);
 
+	if(m_inScene) {
+		m_scenePassStarted = true;
+	}
 	m_renderingActive = true;
 
 }
@@ -1757,7 +2003,24 @@ void VulkanRenderer::endRendering() {
 		return;
 	}
 
-	m_cmdEndRendering(m_frames[m_frameIndex].commands);
+	if(m_activeStereoRenderPass != VK_NULL_HANDLE) {
+		VkCommandBuffer commands = m_frames[m_frameIndex].commands;
+		VkSubpassEndInfo subpassEnd = { VK_STRUCTURE_TYPE_SUBPASS_END_INFO };
+		if(m_activeStereoSubpass + 1 < m_activeStereoSubpassCount) {
+			VkSubpassBeginInfo subpassBegin = { VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO };
+			subpassBegin.contents = VK_SUBPASS_CONTENTS_INLINE;
+			while(m_activeStereoSubpass + 1 < m_activeStereoSubpassCount) {
+				m_cmdNextSubpass2(commands, &subpassBegin, &subpassEnd);
+				m_activeStereoSubpass++;
+			}
+		}
+		m_cmdEndRenderPass2(commands, &subpassEnd);
+		m_activeStereoRenderPass = VK_NULL_HANDLE;
+		m_activeStereoSubpass = 0;
+		m_activeStereoSubpassCount = 0;
+	} else {
+		m_cmdEndRendering(m_frames[m_frameIndex].commands);
+	}
 
 	m_renderingActive = false;
 
@@ -1803,7 +2066,9 @@ void VulkanRenderer::initialize() {
 		}
 	}
 	LogInfo << " ├─ MSAA: " << int(m_msaaSamples) << "x, VR scene " << int(m_stereoSamples) << "x"
-	        << (m_multiview ? ", multiview" : "");
+	        << (m_multiview ? ", multiview" : "")
+	        << (supportsRenderPass2() ? ", renderpass2" : "")
+	        << (m_fragmentDensityMap ? (m_fragmentDensityMapDynamic ? ", FDM (dynamic)" : ", FDM (fixed)") : "");
 	LogInfo << " └─ VRAM: " << (totalVRAM / 1024 / 1024) << " MiB";
 	CrashHandler::setVariable("VRAM size", totalVRAM);
 
@@ -1985,6 +2250,9 @@ void VulkanRenderer::Clear(BufferFlags bufferFlags, Color clearColor, float clea
 	}
 
 	beginRendering();
+	if(!m_renderingActive) {
+		return;
+	}
 
 	Color4f color(clearColor);
 
@@ -2327,6 +2595,7 @@ VkDescriptorSet VulkanRenderer::allocateDescriptorSet(VkDescriptorSetLayout layo
 				{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 3 * sets },
 				{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4 * sets },
 				{ VK_DESCRIPTOR_TYPE_SAMPLER, 3 * sets },
+				{ VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, sets },
 			};
 			VkDescriptorPoolCreateInfo info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 			info.maxSets = sets;
@@ -2698,13 +2967,25 @@ void VulkanRenderer::setStereoViews(std::vector<StereoView> views, const Vec2i &
 	m_stereoVSCache[0] = StereoVSCache();
 	m_stereoVSCache[1] = StereoVSCache();
 
-	if(!m_stereoViews.empty() && size != m_stereoSize) {
+	if(m_stereoViews.empty()) {
+		m_stereoDirectEyes[0] = VK_NULL_HANDLE;
+		m_stereoDirectEyes[1] = VK_NULL_HANDLE;
+		m_stereoDirectMultiview = false;
+		m_stereoDirectFoveated = false;
+	} else if(size != m_stereoSize) {
 		releaseImageTarget(m_stereoOutput);
 		m_stereoSize = size;
 	}
 
 	invalidateBoundState();
 
+}
+
+void VulkanRenderer::setStereoDirectImages(VkImage eye0, VkImage eye1, bool foveated) {
+	m_stereoDirectEyes[0] = eye0;
+	m_stereoDirectEyes[1] = eye1;
+	m_stereoDirectMultiview = (eye0 != VK_NULL_HANDLE && eye0 == eye1);
+	m_stereoDirectFoveated = m_stereoDirectMultiview && foveated;
 }
 
 bool VulkanRenderer::createOutputTarget(const Vec2i & size) {

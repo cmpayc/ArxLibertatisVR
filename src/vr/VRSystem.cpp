@@ -183,6 +183,11 @@ PFN_xrEnumerateDisplayRefreshRatesFB g_enumerateDisplayRefreshRates = nullptr;
 PFN_xrGetDisplayRefreshRateFB g_getDisplayRefreshRate = nullptr;
 PFN_xrRequestDisplayRefreshRateFB g_requestDisplayRefreshRate = nullptr;
 
+//! XR_FB_foveation + XR_FB_swapchain_update_state: fixed/dynamic foveated rendering via fragment density maps
+PFN_xrCreateFoveationProfileFB g_createFoveationProfile = nullptr;
+PFN_xrDestroyFoveationProfileFB g_destroyFoveationProfile = nullptr;
+PFN_xrUpdateSwapchainFB g_updateSwapchain = nullptr;
+
 //! The frame statistics in the interface layer with the "show_perf" option, empty otherwise
 Rect g_perfArea;
 
@@ -683,6 +688,12 @@ bool VRSystem::initInstance() {
 	bool hasTimeConversion = hasExtension(extensions, TimeConversionExtension);
 	bool hasPerformanceSettings = hasExtension(extensions, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
 	bool hasDisplayRefreshRate = hasExtension(extensions, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+	const char * foveationApiExtension = m_graphics->getFoveationExtension();
+	bool hasFoveation = foveationApiExtension
+	                    && hasExtension(extensions, XR_FB_FOVEATION_EXTENSION_NAME)
+	                    && hasExtension(extensions, XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME)
+	                    && hasExtension(extensions, foveationApiExtension)
+	                    && hasExtension(extensions, XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
 
 	std::vector<const char *> enabledExtensions = { m_graphics->getExtension() };
 	if(hasTimeConversion) {
@@ -693,6 +704,12 @@ bool VRSystem::initInstance() {
 	}
 	if(hasDisplayRefreshRate) {
 		enabledExtensions.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+	}
+	if(hasFoveation) {
+		enabledExtensions.push_back(XR_FB_FOVEATION_EXTENSION_NAME);
+		enabledExtensions.push_back(XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME);
+		enabledExtensions.push_back(foveationApiExtension);
+		enabledExtensions.push_back(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
 	}
 
 	XrInstanceCreateInfo createInfo = { XR_TYPE_INSTANCE_CREATE_INFO };
@@ -743,6 +760,18 @@ bool VRSystem::initInstance() {
 		xrGetInstanceProcAddr(m_instance, "xrRequestDisplayRefreshRateFB",
 		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_requestDisplayRefreshRate));
 	}
+	g_createFoveationProfile = nullptr;
+	g_destroyFoveationProfile = nullptr;
+	g_updateSwapchain = nullptr;
+	if(hasFoveation) {
+		xrGetInstanceProcAddr(m_instance, "xrCreateFoveationProfileFB",
+		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_createFoveationProfile));
+		xrGetInstanceProcAddr(m_instance, "xrDestroyFoveationProfileFB",
+		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_destroyFoveationProfile));
+		xrGetInstanceProcAddr(m_instance, "xrUpdateSwapchainFB",
+		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_updateSwapchain));
+	}
+	m_foveationSupported = (g_createFoveationProfile && g_destroyFoveationProfile && g_updateSwapchain);
 
 	if(!m_input.init(m_instance)) {
 		LogWarning << "OpenXR: controller input is not available";
@@ -847,6 +876,10 @@ void VRSystem::shutdown() {
 	g_enumerateDisplayRefreshRates = nullptr;
 	g_getDisplayRefreshRate = nullptr;
 	g_requestDisplayRefreshRate = nullptr;
+	g_createFoveationProfile = nullptr;
+	g_destroyFoveationProfile = nullptr;
+	g_updateSwapchain = nullptr;
+	m_foveationSupported = false;
 	m_systemId = XR_NULL_SYSTEM_ID;
 	m_graphics.reset();
 
@@ -998,6 +1031,7 @@ bool VRSystem::createSwapchains() {
 	}
 
 	m_multiviewSwapchain = m_graphics->usesMultiviewSwapchain();
+	m_foveatedSwapchain = false;
 
 	auto makeInfo = [&](uint32_t arraySize) {
 		XrSwapchainCreateInfo info = { XR_TYPE_SWAPCHAIN_CREATE_INFO };
@@ -1013,6 +1047,69 @@ bool VRSystem::createSwapchains() {
 	};
 
 	if(m_multiviewSwapchain) {
+		bool wantFoveation = m_foveationSupported && m_graphics->supportsFoveation()
+		                     && config.vr.foveation > 0 && !isDesktopViewShown();
+		if(wantFoveation) {
+			XrSwapchainCreateInfoFoveationFB foveationInfo = { XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB };
+			foveationInfo.flags = XR_SWAPCHAIN_CREATE_FOVEATION_FRAGMENT_DENSITY_MAP_BIT_FB;
+			XrSwapchainCreateInfo info = makeInfo(uint32_t(EyeCount));
+			info.next = &foveationInfo;
+			XrResult result = xrCreateSwapchain(m_session, &info, &m_swapchains[0].handle);
+			if(XR_SUCCEEDED(result)) {
+				static const XrFoveationLevelFB levels[] = {
+					XR_FOVEATION_LEVEL_NONE_FB,
+					XR_FOVEATION_LEVEL_LOW_FB,
+					XR_FOVEATION_LEVEL_MEDIUM_FB,
+					XR_FOVEATION_LEVEL_HIGH_FB,
+				};
+				static const char * const levelNames[] = { "none", "low", "medium", "high" };
+				int levelIndex = std::clamp(config.vr.foveation, 1, 3);
+				bool dynamic = config.vr.foveationDynamic && m_graphics->supportsDynamicFoveation();
+
+				XrFoveationLevelProfileCreateInfoFB levelProfile
+					= { XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB };
+				levelProfile.level = levels[levelIndex];
+				levelProfile.verticalOffset = 0.f;
+				levelProfile.dynamic = dynamic ? XR_FOVEATION_DYNAMIC_LEVEL_ENABLED_FB
+				                               : XR_FOVEATION_DYNAMIC_DISABLED_FB;
+				XrFoveationProfileCreateInfoFB profileInfo = { XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB };
+				profileInfo.next = &levelProfile;
+
+				XrFoveationProfileFB profile = XR_NULL_HANDLE;
+				bool configured = false;
+				if(check(g_createFoveationProfile(m_session, &profileInfo, &profile), "xrCreateFoveationProfileFB")) {
+					XrSwapchainStateFoveationFB state = { XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB };
+					state.flags = 0;
+					state.profile = profile;
+					configured = check(g_updateSwapchain(
+						m_swapchains[0].handle, reinterpret_cast<const XrSwapchainStateBaseHeaderFB *>(&state)),
+						"xrUpdateSwapchainFB");
+					g_destroyFoveationProfile(profile);
+				}
+
+				Vec2i fdmSize(0);
+				if(configured
+				   && m_graphics->enumerateFoveatedImages(m_swapchains[0].handle, m_swapchains[0].images, dynamic,
+				                                          fdmSize)) {
+					m_foveatedSwapchain = true;
+					m_graphics->setMultiviewSwapchain(true);
+					LogInfo << "OpenXR: eye swapchain foveation enabled (level: " << levelNames[levelIndex]
+					        << ", dynamic: " << (dynamic ? "on" : "off") << ", density map: "
+					        << fdmSize.x << 'x' << fdmSize.y << ')';
+					return true;
+				}
+
+				LogWarning << "OpenXR: foveated swapchain setup failed, falling back to non-foveated swapchain";
+				m_graphics->releaseSwapchainImages(m_swapchains[0].images);
+				xrDestroySwapchain(m_swapchains[0].handle);
+				m_swapchains[0] = EyeSwapchain();
+			} else {
+				m_swapchains[0].handle = XR_NULL_HANDLE;
+				LogWarning << "OpenXR: foveated eye swapchain creation failed (" << resultString(m_instance, result)
+				           << "), falling back to non-foveated swapchain";
+			}
+		}
+
 		XrSwapchainCreateInfo info = makeInfo(uint32_t(EyeCount));
 		XrResult result = xrCreateSwapchain(m_session, &info, &m_swapchains[0].handle);
 		if(XR_SUCCEEDED(result)) {
@@ -1065,7 +1162,10 @@ void VRSystem::destroySwapchains() {
 		swapchain = EyeSwapchain();
 	}
 	m_multiviewSwapchain = false;
+	m_foveatedSwapchain = false;
+	m_directStereoActive = false;
 	if(m_graphics) {
+		m_graphics->setDirectStereoImages(0, 0, false);
 		m_graphics->setMultiviewSwapchain(false);
 	}
 
@@ -1501,7 +1601,9 @@ void VRSystem::releaseEyeImage(size_t eye) {
 			layerView.subImage.imageArrayIndex = uint32_t(e);
 		}
 
-		m_rendered = true;
+		if(!m_eyeCopyFailed) {
+			m_rendered = true;
+		}
 		return;
 	}
 
@@ -1521,7 +1623,9 @@ void VRSystem::releaseEyeImage(size_t eye) {
 	layerView.subImage.imageRect.extent = { m_eyeSize.x, m_eyeSize.y };
 	layerView.subImage.imageArrayIndex = 0;
 
-	m_rendered = true;
+	if(!m_eyeCopyFailed) {
+		m_rendered = true;
+	}
 }
 
 void VRSystem::endFrame() {
@@ -1615,12 +1719,30 @@ bool VRSystem::beginStereoRender() {
 
 	arx_assert(!m_stereoActive);
 
+	m_directStereoActive = false;
+
 	if(!isRenderingFrame() || m_stereoViews.size() != EyeCount || !m_stereoTarget) {
 		return false;
 	}
 
-	if(!m_graphics->beginStereo(m_stereoViews)) {
-		return false;
+	if(m_multiviewSwapchain && !isDesktopViewShown() && m_graphics->supportsDirectStereo()) {
+		u64 image = acquireEyeImage(0);
+		if(!image) {
+			m_eyeCopyFailed = true;
+			return false;
+		}
+		m_graphics->setDirectStereoImages(image, image, m_foveatedSwapchain);
+		if(!m_graphics->beginStereo(m_stereoViews)) {
+			m_graphics->setDirectStereoImages(0, 0, false);
+			m_eyeCopyFailed = true;
+			return false;
+		}
+		m_directStereoActive = true;
+	} else {
+		m_graphics->setDirectStereoImages(0, 0, false);
+		if(!m_graphics->beginStereo(m_stereoViews)) {
+			return false;
+		}
 	}
 
 	m_stereoActive = true;
@@ -1637,6 +1759,54 @@ void VRSystem::endStereoRender(const Vec2i & windowSize) {
 
 	m_stereoActive = false;
 	VRPerfTimer timer(VRPerfEyes);
+
+	if(m_directStereoActive) {
+		m_directStereoActive = false;
+		bool rendered = m_graphics->endStereo(m_uiActive);
+		if(!rendered) {
+			m_eyeCopyFailed = true;
+			return;
+		}
+		if(!m_graphics->defersSwapchainRelease()) {
+			releaseEyeImage(0);
+		}
+		m_stereoRendered = true;
+		addVRPerfTime(VRPerfScene, std::chrono::steady_clock::now() - g_stereoStart);
+		return;
+	}
+
+	if(!m_multiviewSwapchain && !isDesktopViewShown() && m_graphics->supportsDirectStereo()) {
+		u64 eyeImages[EyeCount] = {};
+		bool acquiredAll = true;
+		for(size_t eye = 0; eye < EyeCount; eye++) {
+			eyeImages[eye] = acquireEyeImage(eye);
+			if(!eyeImages[eye]) {
+				acquiredAll = false;
+				break;
+			}
+		}
+		if(!acquiredAll) {
+			m_eyeCopyFailed = true;
+			m_graphics->setDirectStereoImages(0, 0, false);
+			m_graphics->abortStereo();
+			return;
+		}
+		m_graphics->setDirectStereoImages(eyeImages[0], eyeImages[1], false);
+		bool rendered = m_graphics->endStereo(m_uiActive);
+		if(!rendered) {
+			m_eyeCopyFailed = true;
+			return;
+		}
+		if(!m_graphics->defersSwapchainRelease()) {
+			for(size_t eye = 0; eye < EyeCount; eye++) {
+				releaseEyeImage(eye);
+			}
+		}
+		m_stereoRendered = true;
+		addVRPerfTime(VRPerfScene, std::chrono::steady_clock::now() - g_stereoStart);
+		return;
+	}
+
 	if(!m_graphics->endStereo(m_uiActive)) {
 		return;
 	}
@@ -1656,6 +1826,8 @@ void VRSystem::endStereoRender(const Vec2i & windowSize) {
 			if(!m_graphics->defersSwapchainRelease()) {
 				releaseEyeImage(0);
 			}
+		} else {
+			m_eyeCopyFailed = true;
 		}
 	} else {
 		for(size_t eye = 0; eye < EyeCount; eye++) {

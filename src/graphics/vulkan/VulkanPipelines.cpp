@@ -173,6 +173,8 @@ struct PipelineState {
 	bool stencilMark = false; //!< Set the scene stencil to 1: no effects there, see setSceneEffectsExcluded()
 	ShaderVariant shaderVariant = ShaderFull;
 	bool multiview = false; //!< Stereo multiview render pass (viewMask = 0b11)
+	uint8_t stereoPassMode = 0; //!< 0 = dynamic rendering, 1..3 = VkRenderPass2 StereoPassMode
+	bool foveated = false; //!< Stereo VkRenderPass2 has an FDM attachment
 
 	uint64_t key() const {
 		return uint64_t(vertexType) | (uint64_t(topology) << 2) | (uint64_t(blendSrc) << 5)
@@ -180,7 +182,8 @@ struct PipelineState {
 		       | (uint64_t(cull) << 15) | (uint64_t(depthTest) << 16) | (uint64_t(depthWrite) << 17)
 		       | (uint64_t(depthBias) << 18) | (uint64_t(wireframe) << 19) | (uint64_t(samples) << 20)
 		       | (uint64_t(premultipliedAlpha) << 27) | (uint64_t(stencilMark) << 28)
-		       | (uint64_t(shaderVariant) << 29) | (uint64_t(multiview) << 31);
+		       | (uint64_t(shaderVariant) << 29) | (uint64_t(multiview) << 31)
+		       | (uint64_t(stereoPassMode) << 32) | (uint64_t(foveated) << 34);
 	}
 
 	static PipelineState fromKey(uint64_t key) {
@@ -201,6 +204,8 @@ struct PipelineState {
 		state.stencilMark = ((key >> 28) & 1) != 0;
 		state.shaderVariant = ShaderVariant((key >> 29) & 3);
 		state.multiview = ((key >> 31) & 1) != 0;
+		state.stereoPassMode = uint8_t((key >> 32) & 3);
+		state.foveated = ((key >> 34) & 1) != 0;
 		return state;
 	}
 
@@ -670,7 +675,13 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 	rendering.stencilAttachmentFormat = m_depthFormat;
 
 	VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
-	info.pNext = &rendering;
+	if(state.stereoPassMode != 0) {
+		arx_assert(m_activeStereoRenderPass != VK_NULL_HANDLE);
+		info.renderPass = m_activeStereoRenderPass;
+		info.subpass = 0;
+	} else {
+		info.pNext = &rendering;
+	}
 	info.stageCount = uint32_t(std::size(stages));
 	info.pStages = stages;
 	info.pVertexInputState = &vertexInput;
@@ -713,6 +724,9 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	}
 
 	beginRendering();
+	if(!m_renderingActive) {
+		return false;
+	}
 
 	VkCommandBuffer commands = m_frames[m_frameIndex].commands;
 
@@ -874,6 +888,10 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	state.premultipliedAlpha = m_premultipliedAlpha && !m_inScene;
 	state.stencilMark = stencilMark;
 	state.multiview = multiview;
+	if(m_inScene && m_activeStereoRenderPass != VK_NULL_HANDLE) {
+		state.stereoPassMode = uint8_t(m_scenePassMode);
+		state.foveated = m_sceneSubsampled;
+	}
 
 	bool useSimple = (type != VertexWorld3 && !state.sampleShading
 	                  && psConstants.stages[0][3] == 0

@@ -122,7 +122,8 @@ constexpr const int
 	vrSnapTurnAngle = 30,
 	vrVignette = Standalone ? 2 : 0,
 	vrMSAASamples = Standalone ? 2 : 4,
-	vrRefreshRate = 0;
+	vrRefreshRate = 0,
+	vrFoveation = Standalone ? 2 : 0;
 
 constexpr const bool
 	fullscreen = true,
@@ -165,7 +166,8 @@ constexpr const bool
 	vrFullMouse = false,
 	vrShieldBlock = true,
 	vrNpcContact = true,
-	vrImprovedRuneDrawing = false;
+	vrImprovedRuneDrawing = false,
+	vrFoveationDynamic = true;
 
 #ifdef ARX_DEBUG
 const bool allowConsole = true;
@@ -395,7 +397,9 @@ constexpr const std::string_view
 	vrWindowResolution = "window_resolution",
 	vrVignette = "vignette",
 	vrMSAASamples = "msaa_samples",
-	vrRefreshRate = "refresh_rate";
+	vrRefreshRate = "refresh_rate",
+	vrFoveation = "foveation",
+	vrFoveationDynamic = "foveation_dynamic";
 
 // Input key options
 constexpr const std::string_view actions[NUM_ACTION_KEY] = {
@@ -722,6 +726,8 @@ bool Config::save() {
 	writer.writeKey(Key::vrVignette, vr.vignette);
 	writer.writeKey(Key::vrMSAASamples, vr.msaaSamples);
 	writer.writeKey(Key::vrRefreshRate, vr.refreshRate);
+	writer.writeKey(Key::vrFoveation, vr.foveation);
+	writer.writeKey(Key::vrFoveationDynamic, vr.foveationDynamic);
 
 	// key
 	writer.beginSection(Section::Key);
@@ -932,6 +938,8 @@ bool Config::init(const fs::path & file) {
 	vr.vignette = glm::clamp(reader.getKey(Section::VR, Key::vrVignette, Default::vrVignette), 0, 3);
 	vr.msaaSamples = (reader.getKey(Section::VR, Key::vrMSAASamples, Default::vrMSAASamples) <= 2) ? 2 : 4;
 	vr.refreshRate = std::max(reader.getKey(Section::VR, Key::vrRefreshRate, Default::vrRefreshRate), 0);
+	vr.foveation = glm::clamp(reader.getKey(Section::VR, Key::vrFoveation, Default::vrFoveation), 0, 3);
+	vr.foveationDynamic = reader.getKey(Section::VR, Key::vrFoveationDynamic, Default::vrFoveationDynamic);
 
 	// Get action key settings
 	for(size_t i = 0; i < NUM_ACTION_KEY; i++) {

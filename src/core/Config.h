@@ -309,6 +309,12 @@ public:
 		//! Headset display refresh rate in Hz (0 = system default, requires XR_FB_display_refresh_rate)
 		int refreshRate;
 
+		//! Fixed/dynamic foveated rendering level: 0 (off), 1 (low), 2 (medium), 3 (high) (requires XR_FB_foveation)
+		int foveation;
+
+		//! Dynamically adjust foveation level based on GPU load when supported by the runtime
+		bool foveationDynamic;
+
 		//! A shield raised towards a melee attacker blocks part of the hit, more with the Defense skill (VRCombat)
 		bool shieldBlock;
 

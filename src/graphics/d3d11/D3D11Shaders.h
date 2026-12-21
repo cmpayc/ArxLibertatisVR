@@ -92,6 +92,11 @@ cbuffer LightConstants : register(b6) {
 };
 
 Texture2D texture0 : register(t0);
+#ifdef __spirv__
+Texture2DArray texture0Array : register(t0);
+[[vk::input_attachment_index(0)]]
+SubpassInput<float4> subpassColor : register(t0);
+#endif
 Texture2D texture1 : register(t1);
 Texture2D texture2 : register(t2);
 Texture2D reliefMap : register(t3); // Slope and height of the stage 0 texture, see psNormalMap
@@ -725,6 +730,29 @@ half4_t psBlit(BlitOutput input) : SV_Target {
 	return half4_t(texture0.Sample(sampler0, input.uv));
 }
 
+#ifdef __spirv__
+struct BlitMultiviewOutput {
+	float4 position : SV_Position;
+	float2 uv : TEXCOORD0;
+	nointerpolation uint viewIndex : TEXCOORD1;
+};
+
+#ifdef MULTIVIEW
+BlitMultiviewOutput vsBlitMultiview(uint id : SV_VertexID, uint viewIndex : SV_ViewID) {
+	BlitMultiviewOutput o;
+	float2 p = float2((id << 1) & 2, id & 2);
+	o.position = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+	o.uv = blitRect.xy + p * blitRect.zw;
+	o.viewIndex = viewIndex;
+	return o;
+}
+#endif
+
+half4_t psBlitArray(BlitMultiviewOutput input) : SV_Target {
+	return half4_t(texture0Array.Sample(sampler0, float3(input.uv, float(input.viewIndex))));
+}
+#endif
+
 cbuffer MotionConstants : register(b2) {
 	float4x4 reprojection; // current clip space to previous clip space
 	float4 targetSize; // xy = size, zw = 1 / size
@@ -1230,9 +1258,9 @@ cbuffer GradingConstants : register(b5) {
 	float4 gradeTone;      // x = exposure, y = gamma (< 1 brightens dark areas), z = contrast pivot
 };
 
-half4_t psColorGrading(BlitOutput input) : SV_Target {
+half4_t applyColorGrading(half3_t color, float2 uv) {
 
-	half3_t color = half3_t(texture0.Sample(sampler0, input.uv).rgb) * half3_t(gradeTint.rgb) * half_t(gradeTone.x);
+	color *= half3_t(gradeTint.rgb) * half_t(gradeTone.x);
 
 	// Arx scenes are dark, lift the shadows and mid tones without changing white
 	color = pow(max(color, half_t(0)), half_t(gradeTone.y));
@@ -1248,12 +1276,27 @@ half4_t psColorGrading(BlitOutput input) : SV_Target {
 	color += half3_t(gradeHighlights.rgb) * smoothstep(half_t(0.4), half_t(1), luma);
 	
 	// Darken towards the corners
-	float2 offset = (input.uv - 0.5) * float2(gradeParams.w, 1);
+	float2 offset = (uv - 0.5) * float2(gradeParams.w, 1);
 	half_t vignette = half_t(smoothstep(0.35, 1.1, length(offset) * 1.4));
 	color *= half_t(1) - half_t(gradeParams.z) * vignette;
 	
 	return half4_t(saturate(color), half_t(1));
 }
+
+half4_t psColorGrading(BlitOutput input) : SV_Target {
+	return applyColorGrading(half3_t(texture0.Sample(sampler0, input.uv).rgb), input.uv);
+}
+
+#ifdef __spirv__
+half4_t psColorGradingArray(BlitMultiviewOutput input) : SV_Target {
+	return applyColorGrading(half3_t(texture0Array.Sample(sampler0, float3(input.uv, float(input.viewIndex))).rgb),
+	                         input.uv);
+}
+
+half4_t psColorGradingSubpass(BlitOutput input) : SV_Target {
+	return applyColorGrading(half3_t(subpassColor.SubpassLoad().rgb), input.uv);
+}
+#endif
 
 // Brightness of a texture mip level with bilinear filtering and clamping at the edges
 float coarseBrightness(float2 uv, int level) {
