@@ -659,6 +659,7 @@ bool VulkanRenderer::createDevice() {
 	m_features.independentBlend = supported.independentBlend;
 	m_features.imageCubeArray = supported.imageCubeArray;
 	m_features.tessellationShader = supported.tessellationShader;
+	m_features.textureCompressionASTC_LDR = supported.textureCompressionASTC_LDR;
 
 	VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRendering
 		= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };

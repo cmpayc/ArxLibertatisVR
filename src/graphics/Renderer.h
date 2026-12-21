@@ -376,6 +376,9 @@ public:
 	virtual void setMaxAnisotropy(float value) = 0;
 	
 	[[nodiscard]] virtual AlphaCutoutAntialising getMaxSupportedAlphaCutoutAntialiasing() const = 0;
+
+	//! \return true if the renderer supports hardware-compressed ASTC (.ktx) textures
+	[[nodiscard]] virtual bool supportsASTC() const { return false; }
 	
 	[[nodiscard]] virtual std::unique_ptr<VertexBuffer<TexturedVertex>> createVertexBufferTL(size_t capacity, BufferUsage usage) = 0;
 	[[nodiscard]] virtual std::unique_ptr<VertexBuffer<SMY_VERTEX>> createVertexBuffer(size_t capacity, BufferUsage usage) = 0;

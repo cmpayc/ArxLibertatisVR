@@ -113,6 +113,7 @@ public:
 	void setMaxAnisotropy(float value) override;
 
 	AlphaCutoutAntialising getMaxSupportedAlphaCutoutAntialiasing() const override;
+	bool supportsASTC() const override { return m_features.textureCompressionASTC_LDR == VK_TRUE; }
 
 	std::unique_ptr<VertexBuffer<TexturedVertex>> createVertexBufferTL(size_t capacity, BufferUsage usage) override;
 	std::unique_ptr<VertexBuffer<SMY_VERTEX>> createVertexBuffer(size_t capacity, BufferUsage usage) override;
@@ -197,6 +198,7 @@ public:
 
 	VkDevice device() const { return m_device; }
 	VmaAllocator allocator() const { return m_allocator; }
+	uint32_t maxImageDimension2D() const { return m_properties.limits.maxImageDimension2D; }
 
 	/*!
 	 * Command buffer for copies into textures, submitted before the commands of the current frame

@@ -76,6 +76,10 @@ protected:
 	{ }
 	
 	virtual bool create() = 0;
+	virtual bool loadCompressed(const res::path & filename) {
+		ARX_UNUSED(filename);
+		return false;
+	}
 	
 	Image::Format m_format;
 	TextureFlags m_flags;
