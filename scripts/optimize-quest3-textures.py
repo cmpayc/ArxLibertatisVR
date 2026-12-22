@@ -13,7 +13,10 @@ automatically:
       * Opaque textures -> GL_RGB  + ASTC 6x6 (3.56 bpp, 9x smaller than RGBA8)
       * Alpha textures  -> GL_RGBA + ASTC 4x4 (8.00 bpp, 4x smaller than RGBA8)
   - Optionally pre-bakes 256x256 ASTC .relief.ktx sidecar maps matching psNormalMap for 3D textures
-  - Copies non-texture mod assets (e.g. updated .ftl models) into the output directory
+  - Copies non-texture mod assets (e.g. updated .ftl models) into the output directory, keeping models and
+    precomputed scenes in game/ where the engine looks for them
+  - Fixes .ftl models with a moved origin vertex (the engine shifts them), with weapon hit points at the handle or with
+    the attach points of the hands at the wrong vertices (disable with --no-fix-models)
 """
 
 import argparse
@@ -78,6 +81,29 @@ NO_COLOR_KEY_PREFIXES = (
 )
 
 
+# Only loaded from below game/ (see ARX_FTL_Load() and FastSceneLoad()), all other assets from below graph/ or misc/
+GAME_DIR_EXTS = (".ftl", ".fts")
+
+# Structures in src/graphics/data/FTLFormat.h
+FTL_SECTIONS = struct.Struct("<6i")  # ARX_FTL_SECONDARY_HEADER
+FTL_SECTIONS_OFFSET = 8 + 512  # After ARX_FTL_PRIMARY_HEADER and the checksum
+FTL_3D_HEADER = struct.Struct("<7i256x")  # ARX_FTL_3D_DATA_HEADER
+FTL_VERTEX_SIZE = 56  # EERIE_OLD_VERTEX
+FTL_VERTEX_POS = struct.Struct("<32x3f")
+FTL_FACE_SIZE = 116  # EERIE_FACE_FTL
+FTL_MAP_SIZE = 256  # Texture_Container_FTL
+FTL_GROUP = struct.Struct("<256s3if")  # EERIE_GROUPLIST_FTL
+FTL_FACE_VERTICES = struct.Struct("<16x3H94x")
+FTL_ACTION = struct.Struct("<256si8x")  # EERIE_ACTIONLIST_FTL
+FTL_MAX_VERTICES = 65535  # Faces store vertex indices as u16
+
+# Farthest an origin vertex can be from (0,0,0) to be seen as a mistake, relative to the size of the model (up to 0.16 in
+# arx_enhanced)
+FTL_MAX_ORIGIN_OFFSET = 0.2
+# Farthest left_attach can be from the mirrored position of primary_attach (up to 2.6 for armor of the game)
+FTL_MAX_HAND_DISTANCE = 5.0
+
+
 def is_ui_icon(rel_stem: str) -> bool:
     """True for UI / item icon textures (including graph/obj3d/interactive/.../*[icon])."""
     return rel_stem.endswith("[icon]")
@@ -106,7 +132,12 @@ def find_astcenc(explicit_path: str | None) -> str:
 
 
 def normalize_game_relpath(raw_path: str) -> str | None:
-    """Strip wrapper directories like arx_enhanced/ or game/ and normalize to lowercase POSIX path."""
+    """
+    Strip wrapper directories like arx_enhanced/ and normalize to the lowercase POSIX path the engine loads the file from.
+
+    Models and precomputed scenes belong into game/graph/, also if they are in graph/ in the input: that is where
+    earlier versions of this script put them, and the engine silently ignores them there.
+    """
     p = raw_path.replace("\\", "/").strip("/")
     if not p:
         return None
@@ -123,7 +154,10 @@ def normalize_game_relpath(raw_path: str) -> str | None:
     # Find root game folder (graph/ or misc/)
     for idx, seg in enumerate(lower_parts):
         if seg in ("graph", "misc"):
-            return "/".join(lower_parts[idx:])
+            rel = "/".join(lower_parts[idx:])
+            if seg == "graph" and rel.endswith(GAME_DIR_EXTS):
+                return f"game/{rel}"
+            return rel
     return None
 
 
@@ -137,6 +171,19 @@ def collect_inputs(inputs: list[str]) -> tuple[dict[str, tuple[str, str, str]], 
     textures: dict[str, tuple[str, str, str, int]] = {}
     other_files: dict[str, tuple[str, str]] = {}
     relief_inputs: dict[str, int] = {}
+    game_dir_inputs: dict[str, tuple[int, bool]] = {}
+
+    def add_other_file(rel: str, raw_path: str, source: tuple[str, str], input_idx: int) -> None:
+        if rel.startswith("game/"):
+            # The engine ignores models that are not below game/, do not replace one it loads with one of these
+            in_place = f"/{raw_path}".replace("\\", "/").lower().endswith(f"/{rel}")
+            prev_idx, prev_in_place = game_dir_inputs.get(rel, (-1, False))
+            if prev_idx == input_idx and prev_in_place != in_place:
+                print(f"  Warning: ignored {rel.removeprefix('game/')}, {inputs[input_idx]} also has {rel}")
+                if prev_in_place:
+                    return
+            game_dir_inputs[rel] = (input_idx, in_place)
+        other_files[rel] = source
 
     for input_idx, inp in enumerate(inputs):
         p = Path(inp)
@@ -161,7 +208,7 @@ def collect_inputs(inputs: list[str]) -> tuple[dict[str, tuple[str, str, str]], 
                         if prev is None or input_idx > prev[3] or (input_idx == prev[3] and prio > TEXTURE_EXT_PRIORITY[prev[2]]):
                             textures[stem] = (f"zip:{p}", info.filename, ext, input_idx)
                     else:
-                        other_files[rel] = (f"zip:{p}", info.filename)
+                        add_other_file(rel, info.filename, (f"zip:{p}", info.filename), input_idx)
         elif p.is_dir():
             for root, _, files in os.walk(p):
                 for fn in files:
@@ -182,7 +229,7 @@ def collect_inputs(inputs: list[str]) -> tuple[dict[str, tuple[str, str, str]], 
                         if prev is None or input_idx > prev[3] or (input_idx == prev[3] and prio > TEXTURE_EXT_PRIORITY[prev[2]]):
                             textures[stem] = (f"file:{full}", "", ext, input_idx)
                     else:
-                        other_files[rel] = (f"file:{full}", "")
+                        add_other_file(rel, rel_raw, (f"file:{full}", ""), input_idx)
         else:
             raise FileNotFoundError(f"Input not found (expected directory or .zip): {inp}")
 
@@ -233,6 +280,213 @@ class SourceReader:
 
     def __exit__(self, *_: object) -> None:
         self.close()
+
+
+def ftl_name(raw: bytes) -> str:
+    return raw.split(b"\0", 1)[0].decode("latin-1").lower()
+
+
+class FtlModel:
+    """The parts of an uncompressed .ftl file that are needed to check it, see ARX_FTL_Load()"""
+
+    def __init__(self, data: bytes) -> None:
+        self.start = FTL_SECTIONS.unpack_from(data, FTL_SECTIONS_OFFSET)[0]
+        header = FTL_3D_HEADER.unpack_from(data, self.start)
+        vertex_count, face_count, map_count, group_count, action_count, _, self.origin = header
+
+        offset = self.start + FTL_3D_HEADER.size
+        self.vertices = [FTL_VERTEX_POS.unpack_from(data, offset + i * FTL_VERTEX_SIZE) for i in range(vertex_count)]
+        offset += vertex_count * FTL_VERTEX_SIZE
+
+        # Vertices used by faces, the others are only reference points
+        self.mesh = {index for i in range(face_count)
+                     for index in FTL_FACE_VERTICES.unpack_from(data, offset + i * FTL_FACE_SIZE)}
+        offset += face_count * FTL_FACE_SIZE + map_count * FTL_MAP_SIZE
+
+        group_headers = [FTL_GROUP.unpack_from(data, offset + i * FTL_GROUP.size) for i in range(group_count)]
+        offset += group_count * FTL_GROUP.size
+        self.pivots = {origin for _, origin, _, _, _ in group_headers}
+        self.groups: dict[str, set[int]] = {}
+        for name, _, count, _, _ in group_headers:
+            self.groups.setdefault(ftl_name(name), set()).update(struct.unpack_from(f"<{count}i", data, offset))
+            offset += count * 4
+
+        self.actions_offset = offset
+        actions = [FTL_ACTION.unpack_from(data, offset + i * FTL_ACTION.size) for i in range(action_count)]
+        self.actions = [(ftl_name(name), index) for name, index in actions]
+
+        # The engine does not load such files either
+        indices = {self.origin, *self.mesh, *self.pivots, *(index for _, index in self.actions)}
+        indices = indices.union(*self.groups.values())
+        if min(indices) < 0 or max(indices) >= vertex_count:
+            raise ValueError("invalid vertex index")
+
+    def find_action(self, name: str) -> int | None:
+        """Vertex of the first action point with that name, like getNamedVertex()"""
+        return next((index for action, index in self.actions if action == name), None)
+
+
+def add_ftl_vertex(data: bytes, position: tuple[float, float, float], neighbor: int) -> tuple[bytes, int]:
+    """Add a vertex that is not used by any face, and moves with the same bones as the vertex neighbor
+
+    Returns the new file and the index of the vertex.
+    """
+    sections = FTL_SECTIONS.unpack_from(data, FTL_SECTIONS_OFFSET)
+    start = sections[0]
+    vertex_count, face_count, map_count, group_count, *other = FTL_3D_HEADER.unpack_from(data, start)
+    if vertex_count >= FTL_MAX_VERTICES:
+        raise ValueError("too many vertices")
+    vertices_end = start + FTL_3D_HEADER.size + vertex_count * FTL_VERTEX_SIZE
+    groups = vertices_end + face_count * FTL_FACE_SIZE + map_count * FTL_MAP_SIZE
+    indices = groups + group_count * FTL_GROUP.size
+
+    group_headers = b""
+    group_indices = b""
+    for i in range(group_count):
+        name, group_origin, count, unused, size = FTL_GROUP.unpack_from(data, groups + i * FTL_GROUP.size)
+        members = struct.unpack_from(f"<{count}i", data, indices)
+        indices += count * 4
+        if neighbor in members:
+            members += (vertex_count,)
+        group_headers += FTL_GROUP.pack(name, group_origin, len(members), unused, size)
+        group_indices += struct.pack(f"<{len(members)}i", *members)
+
+    result = bytearray(data[:vertices_end])
+    result += bytes(FTL_VERTEX_SIZE)
+    FTL_VERTEX_POS.pack_into(result, vertices_end, *position)
+    result += data[vertices_end:groups]
+    result += group_headers + group_indices
+    result += data[indices:]
+    FTL_3D_HEADER.pack_into(result, start, vertex_count + 1, face_count, map_count, group_count, *other)
+    added = len(result) - len(data)
+    FTL_SECTIONS.pack_into(result, FTL_SECTIONS_OFFSET,
+                           *(offset + added if offset > start else offset for offset in sections))
+    return bytes(result), vertex_count
+
+
+def set_ftl_actions(data: bytes, vertices: dict[int, int]) -> bytes:
+    """Change the vertices of action points: index of the action point -> index of the vertex"""
+    offset = FtlModel(data).actions_offset
+    result = bytearray(data)
+    for action, vertex in vertices.items():
+        struct.pack_into("<i", result, offset + action * FTL_ACTION.size + 256, vertex)
+    return bytes(result)
+
+
+def fix_ftl_origin(data: bytes) -> tuple[bytes, str | None]:
+    """Give a model whose origin vertex is somewhere else an origin vertex at (0,0,0)
+
+    All models of the game have their origin vertex at (0,0,0). For others the engine moves the whole model until it is
+    there (see EERIE_OBJECT_CenterObjectCoordinates()): items lying in the world are then drawn beside their position or
+    sink into the ground. This happens when a mesh is edited without paying attention to the origin vertex.
+
+    If the origin vertex is far away for the size of the model, the whole model was probably moved together with it, and
+    the engine is right to move it back.
+    """
+    model = FtlModel(data)
+    position = model.vertices[model.origin]
+    if position == (0.0, 0.0, 0.0) or not model.mesh:
+        return data, None
+    where = "({:.1f}, {:.1f}, {:.1f})".format(*position)
+    axes = list(zip(*(model.vertices[index] for index in model.mesh)))
+    size = math.dist([min(axis) for axis in axes], [max(axis) for axis in axes])
+    if math.hypot(*position) > size * FTL_MAX_ORIGIN_OFFSET:
+        return data, f"Warning: origin vertex at {where} not changed, the engine moves the model by that"
+
+    if model.origin in model.mesh | model.pivots | {index for _, index in model.actions}:
+        data, vertex = add_ftl_vertex(data, (0.0, 0.0, 0.0), model.origin)
+        result = bytearray(data)
+        struct.pack_into("<i", result, model.start + 6 * 4, vertex)
+    else:
+        # Nothing else needs it. If it stayed there the engine would count it as a part of the model for its physics box
+        result = bytearray(data)
+        offset = model.start + FTL_3D_HEADER.size + model.origin * FTL_VERTEX_SIZE
+        FTL_VERTEX_POS.pack_into(result, offset, 0.0, 0.0, 0.0)
+    return bytes(result), f"moved the origin from {where} to (0, 0, 0)"
+
+
+def fix_ftl_hit_points(data: bytes) -> tuple[bytes, str | None]:
+    """Move the hit points of a weapon to its head if they are all behind the grip
+
+    The game looks for something to hit around the hit_* points of a weapon (see ARX_EQUIPMENT_Strike_Check()). They are
+    between the grip (primary_attach) and the tip for all weapons of the game. Edited models can have them at the end of
+    the handle, so that the weapon only hits what is close to the hand.
+    """
+    model = FtlModel(data)
+    grip = model.find_action("primary_attach")
+    points = {i: index for i, (name, index) in enumerate(model.actions) if name.startswith("hit_")}
+    if grip is None or not points or not model.mesh:
+        return data, None
+
+    grip_position = model.vertices[grip]
+    mesh = [model.vertices[index] for index in sorted(model.mesh)]
+    tip = max(mesh, key=lambda position: math.dist(position, grip_position))
+    axis = [a - b for a, b in zip(tip, grip_position)]
+    length_squared = sum(c * c for c in axis)
+    if length_squared == 0:
+        return data, None
+
+    def along(position: tuple[float, float, float]) -> float:
+        """0 at the grip, 1 at the tip"""
+        return sum((a - b) * c for a, b, c in zip(position, grip_position, axis)) / length_squared
+
+    def width(position: tuple[float, float, float]) -> float:
+        """Distance from the line through the grip and the tip"""
+        t = along(position)
+        return math.dist(position, [b + t * c for b, c in zip(grip_position, axis)])
+
+    if any(along(model.vertices[index]) >= 0 for index in points.values()):
+        return data, None
+    if along(max(mesh, key=width)) < 0:
+        # The head or the guard is behind the grip too: what looks like the tip is the end of a long handle
+        return data, None
+
+    head = [position for position in mesh if along(position) > 0.5]
+    center = tuple((min(values) + max(values)) / 2 for values in zip(*head))
+    data, vertex = add_ftl_vertex(data, center, grip)
+    return set_ftl_actions(data, dict.fromkeys(points, vertex)), "moved the hit points from the handle to the head"
+
+
+def fix_ftl_attach_points(data: bytes) -> tuple[bytes, str | None]:
+    """Move left_attach and view_attach of a character back to the left hand and the eyes
+
+    If vertices are removed from a mesh without updating its action points, these end up at the vertices after the ones
+    they belong to: left_attach at the eyes and view_attach at the right hand. The engine then attaches weapons and
+    spells of the left hand to the head.
+
+    The right vertices are still there, not used by anything. Models with only one of the points somewhere else are not
+    changed, the game has some (such as the priests, with left_attach at the wrist).
+    """
+    model = FtlModel(data)
+    left, right, view = (model.find_action(name) for name in ("left_attach", "primary_attach", "view_attach"))
+    left_hand, head = model.groups.get("left_hand", set()), model.groups.get("head", set())
+    if left is None or right is None or view is None or not left_hand or not head:
+        return data, None
+    if left in left_hand or view in head:
+        return data, None
+
+    others = {index for name, index in model.actions if name not in ("left_attach", "view_attach")}
+    used = model.mesh | model.pivots | {model.origin} | others
+    x, y, z = model.vertices[right]
+    hands = [index for index in left_hand - used if math.dist(model.vertices[index], (-x, y, z)) < FTL_MAX_HAND_DISTANCE]
+    eyes = list(head - used)
+    if len(hands) != 1 or len(eyes) != 1:
+        return data, "Warning: left_attach and view_attach are at the wrong vertices, could not find the right ones"
+
+    targets = {"left_attach": hands[0], "view_attach": eyes[0]}
+    data = set_ftl_actions(data, {i: targets[name] for i, (name, _) in enumerate(model.actions) if name in targets})
+    return data, "moved left_attach and view_attach back to the left hand and the eyes"
+
+
+def fix_ftl(data: bytes) -> tuple[bytes, list[str]]:
+    """Fix mistakes in edited models, returns the new file and what was changed or could not be fixed"""
+    notes = []
+    if data[:3] == b"FTL":  # Not compressed like the files of the original game
+        for fix in (fix_ftl_origin, fix_ftl_hit_points, fix_ftl_attach_points):
+            data, note = fix(data)
+            if note:
+                notes.append(note)
+    return data, notes
 
 
 def bleed_rgb_into_transparent(rgb: Image.Image, alpha: Image.Image, passes: int = 3) -> Image.Image:
@@ -599,6 +853,8 @@ def main() -> int:
                         help="Max dimension for pre-baked relief maps (default: 256)")
     parser.add_argument("--relief-block", default="5x5", choices=sorted(ASTC_GL_FORMATS.keys()),
                         help="ASTC block size for relief maps (default: 5x5 = 5.12 bpp)")
+    parser.add_argument("--fix-models", action=argparse.BooleanOptionalAction, default=True,
+                        help="Fix the origin, hit points and attach points of .ftl models (default: enabled)")
     args = parser.parse_args()
 
     astcenc_bin = find_astcenc(args.astcenc)
@@ -643,10 +899,22 @@ def main() -> int:
                 to_convert.append((rel_stem, src, inner, ext))
 
         # Copy non-texture assets (e.g. .ftl models and pre-existing .relief.ktx sidecars)
+        fixed_models = 0
         for rel, (src, inner) in sorted(other_files.items()):
             dest = out_dir / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(reader.read_bytes(src, inner))
+            data = reader.read_bytes(src, inner)
+            if args.fix_models and rel.endswith(".ftl"):
+                try:
+                    fixed, notes = fix_ftl(data)
+                except (struct.error, ValueError) as e:
+                    fixed, notes = data, [f"Warning: could not read the model, copied as it is ({e})"]
+                for note in notes:
+                    print(f"  {rel}: {note}")
+                if fixed != data:
+                    data = fixed
+                    fixed_models += 1
+            dest.write_bytes(data)
 
         total_src_disk = 0
         total_out_disk = 0
@@ -703,6 +971,8 @@ def main() -> int:
     if copied_raw:
         print(f"  Copied raw (UI/FX)     : {copied_raw}")
     print(f"  Copied non-textures    : {len(other_files)}")
+    if fixed_models:
+        print(f"  Fixed models           : {fixed_models}")
     print(f"  Disk size (textures)   : {total_src_disk / 1e6:.1f} MB -> {total_out_disk / 1e6:.1f} MB ({total_src_disk / max(total_out_disk, 1):.1f}x)")
     print(f"  GPU VRAM (with mips)   : {total_raw_vram / 1e6:.1f} MB -> {total_astc_vram / 1e6:.1f} MB ({total_raw_vram / max(total_astc_vram, 1):.1f}x)")
     if relief_count:
