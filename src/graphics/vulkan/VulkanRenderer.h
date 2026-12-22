@@ -163,7 +163,7 @@ public:
 	 */
 	void createReliefMap(VkImage sourceImage, VkImageView sourceView, VkFormat sourceFormat,
 	                     const VkComponentMapping & sourceComponents, uint32_t sourceLevels, const Vec2i & size,
-	                     VkImage & image, VmaAllocation & allocation, VkImageView & view);
+	                     VkImage & image, VmaAllocation & allocation, VkImageView & view, Vec2i & reliefSize);
 
 	VulkanTextureStage * GetTextureStage(size_t textureStage) {
 		return reinterpret_cast<VulkanTextureStage *>(Renderer::GetTextureStage(textureStage));

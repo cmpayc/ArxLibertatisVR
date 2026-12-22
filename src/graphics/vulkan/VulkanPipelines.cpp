@@ -911,6 +911,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 				psConstants.stages[0][3] = 1;
 				psConstants.relief[0] = m_normalMapStrength * NormalMapSlopeScale;
 				psConstants.relief[1] = m_parallaxStrength * ParallaxDepthScale;
+				psConstants.relief[3] = stage0Texture->reliefSizeLog2();
 			}
 		}
 
@@ -1366,11 +1367,11 @@ void VulkanRenderer::setPixelLights(const PixelLight * lights, size_t count) {
 		a[0] = light.position.x;
 		a[1] = light.position.y;
 		a[2] = light.position.z;
-		a[3] = light.fallStart;
+		a[3] = light.fallEnd;
 		b[0] = light.color.r * light.intensity;
 		b[1] = light.color.g * light.intensity;
 		b[2] = light.color.b * light.intensity;
-		b[3] = light.fallEnd;
+		b[3] = 1.f / std::max(light.fallEnd - light.fallStart, 0.0001f);
 	}
 	size_t newSize = sizeof(LightConstants::count) + count * 2 * sizeof(LightConstants::lights[0]);
 	if(newSize == m_lightDataSize && std::memcmp(m_lightData.data(), &constants, newSize) == 0) {
@@ -1498,7 +1499,7 @@ VkPipeline VulkanRenderer::getReliefPipeline() {
 void VulkanRenderer::createReliefMap(VkImage sourceImage, VkImageView sourceView, VkFormat sourceFormat,
                                      const VkComponentMapping & sourceComponents, uint32_t sourceLevels,
                                      const Vec2i & size, VkImage & image, VmaAllocation & allocation,
-                                     VkImageView & view) {
+                                     VkImageView & view, Vec2i & reliefSize) {
 
 	VkPipeline pipeline = getReliefPipeline();
 	if(!pipeline || !sourceImage || !sourceView || sourceLevels <= 1 || size.x <= 0 || size.y <= 0) {
@@ -1657,5 +1658,7 @@ void VulkanRenderer::createReliefMap(VkImage sourceImage, VkImageView sourceView
 			vkDestroyImageView(device, shiftedSource, nullptr);
 		}
 	});
+
+	reliefSize = Vec2i(s32(width), s32(height));
 
 }

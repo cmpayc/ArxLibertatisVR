@@ -44,6 +44,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <utility>
 #include <vector>
 
@@ -801,24 +802,21 @@ static void Insertllight(std::array<EERIE_LIGHT *, llightsSize> & llights,
 	if(!el)
 		return;
 	
-	float dist = glm::distance(el->pos, pos);
-	
-	if(forPlayerColor) {
-		if(el->fallstart <= 10.f || el->fallend <= 100.f) {
-			return;
-		}
-		dist -= el->fallstart;
-	}
-	
-	float threshold = el->fallend + 560.f;
-	if(dist > threshold) {
+	if(forPlayerColor && (el->fallstart <= 10.f || el->fallend <= 100.f)) {
 		return;
 	}
 	
-	float val = dist - el->fallend;
-	if(val < 0) {
-		val = 0;
+	const float range = el->fallend + (forPlayerColor ? el->fallstart : 0.f);
+	const float maxDistance = range + 560.f;
+	if(maxDistance < 0.f) {
+		return;
 	}
+	const float distance2 = arx::distance2(el->pos, pos);
+	if(distance2 > maxDistance * maxDistance) {
+		return;
+	}
+	
+	const float val = std::max(std::sqrt(distance2) - range, 0.f);
 	
 	for(size_t i = 0; i < MAX_LLIGHTS; i++) {
 		if(!llights[i]) {
@@ -978,6 +976,35 @@ float GetColorz(const Vec3f & pos) {
 	return (std::min(ff.r, 255.f) + std::min(ff.g, 255.f) + std::min(ff.b, 255.f)) * (1.f / 3);
 }
 
+/*!
+ * Intensity of a point light on a surface, from its falloff and the angle to the normal
+ *
+ * Lights behind the surface or too far away are rejected without a square root: this runs for each vertex and light.
+ */
+template <typename LightType>
+static float getSurfaceLightIntensity(const LightType & light, const Vec3f & position, const Vec3f & normal) {
+	
+	const Vec3f toLight = light.pos - position;
+	const float projection = glm::dot(normal, toLight);
+	if(!(projection > 0.f)) {
+		return 0.f;
+	}
+	
+	const float distance2 = glm::dot(toLight, toLight);
+	const float range = std::max(light.fallstart, light.fallend);
+	if(!(distance2 > 0.f) || range <= 0.f || distance2 > range * range) {
+		return 0.f;
+	}
+	
+	const float distance = std::sqrt(distance2);
+	const float intensity = (projection / distance) * (light.intensity * GLOBAL_LIGHT_FACTOR);
+	if(distance <= light.fallstart) {
+		return intensity;
+	}
+	
+	return intensity * std::max((light.fallend - distance) * light.falldiffmul, 0.f);
+}
+
 ColorRGBA ApplyLight(ShaderLight lights[], size_t lightsCount, const Vec3f & position,
                      const Vec3f & normal, const ColorMod & colorMod, float materialDiffuse) {
 	
@@ -987,29 +1014,9 @@ ColorRGBA ApplyLight(ShaderLight lights[], size_t lightsCount, const Vec3f & pos
 	for(size_t l = 0; l != lightsCount; l++) {
 		const ShaderLight & light = lights[l];
 		
-		Vec3f vLight = glm::normalize(light.pos - position);
-		
-		float cosangle = glm::dot(normal, vLight);
-		
-		// If light visible
-		if(cosangle > 0.f) {
-			float distance = fdist(position, light.pos);
-			
-			// Evaluate its intensity depending on the distance Light<->Object
-			if(distance <= light.fallstart) {
-				cosangle *= light.intensity * GLOBAL_LIGHT_FACTOR;
-			} else {
-				float p = ((light.fallend - distance) * light.falldiffmul);
-				
-				if(p <= 0.f)
-					cosangle = 0.f;
-				else
-					cosangle *= p * (light.intensity * GLOBAL_LIGHT_FACTOR);
-			}
-			
-			cosangle *= materialDiffuse;
-
-			tempColor += light.rgb255 * cosangle;
+		float intensity = getSurfaceLightIntensity(light, position, normal);
+		if(intensity != 0.f) {
+			tempColor += light.rgb255 * (intensity * materialDiffuse);
 		}
 	}
 
@@ -1052,25 +1059,10 @@ void ApplyTileLights(EERIEPOLY * ep, Vec2s index) {
 		
 		for(const EERIE_LIGHT & light : util::dereference(lights)) {
 			
-			float cosangle = glm::dot(normal, glm::normalize(light.pos - position));
-			if(cosangle <= 0.f) {
-				continue;
+			float intensity = getSurfaceLightIntensity(light, position, normal);
+			if(intensity != 0.f) {
+				tempColor += light.rgb255 * lightInfraFactor * (intensity * 0.5f);
 			}
-			
-			float distance = fdist(light.pos, position);
-			if(distance <= light.fallstart) {
-				cosangle *= light.intensity * GLOBAL_LIGHT_FACTOR;
-			} else {
-				float p = (light.fallend - distance) * light.falldiffmul;
-				if(p <= 0.f) {
-					cosangle = 0.f;
-				} else {
-					cosangle *= p * (light.intensity * GLOBAL_LIGHT_FACTOR);
-				}
-			}
-			cosangle *= 0.5f;
-			
-			tempColor += light.rgb255 * lightInfraFactor * cosangle;
 			
 		}
 		

@@ -73,7 +73,9 @@ cbuffer PSConstants : register(b0) {
 	int4 stages[3]; // x = color op, y = alpha op, z = has texture
 	float4 fogColor;
 	float4 fogParams; // x = start, y = end, z = enabled, w = alpha reference (< 0: no test)
-	float4 reliefParams; // x = normal map slope scale, y = parallax depth relative to the texture size, z = cavity darkening of models
+	// x = normal map slope scale, y = parallax depth relative to the texture size, z = cavity darkening of models,
+	// w = log2 of the relief map size (only set by Vulkan)
+	float4 reliefParams;
 	float4 specularParams; // x = highlight strength, y = exponent, z = metallic, w = highlight setting
 	float4 surfaceParams; // x = reflectivity, y = 1 for blended draws, z = 1 for water surfaces, w = 1 for models
 	float4 effectParams; // x = time in seconds (repeating), y = lava glow
@@ -88,7 +90,7 @@ cbuffer ClearConstants : register(b1) {
 // Lights for per-pixel lighting of world geometry, see ApplyTileLights()
 cbuffer LightConstants : register(b6) {
 	int4 lightCount; // x = dynamic lights, y = debug view, z = all lights including the ones only for highlights
-	float4 lights[256]; // Per light: position + fall start, color * intensity + fall end
+	float4 lights[256]; // Per light: position + fall end, color * intensity + 1 / (fall end - fall start)
 };
 
 #if defined(__spirv__) && defined(SCENE_SET1)
@@ -284,9 +286,7 @@ VSOutput vsWorld3(float3 position : POSITION, half4_t color : COLOR, float2 uv0 
 #ifdef MOBILE_RELIEF
 static const float ParallaxFadeStart = 450;
 static const float ParallaxFadeEnd = 900;
-static const float PomLinearMax = 6;
-static const float PomLinearMin = 3;
-static const int PomBinarySteps = 2;
+static const float PomMaxSteps = 6;
 #else
 static const float ParallaxFadeStart = 1200;
 static const float ParallaxFadeEnd = 2000;
@@ -300,42 +300,43 @@ static const float LeatherExponent = 12;
 static const float LeatherHighlight = 0.3;
 
 // Diffuse light of the first diffuseCount lights and Blinn-Phong highlights of all lights if the exponent is not
-// zero, with the same falloff as ApplyTileLights()
+// zero, with the same falloff as ApplyTileLights(). The normal and the view direction must be normalized.
 void pixelLighting(float3 position, float3 normal, float3 view, int diffuseCount, int count, float exponent,
                    out half3_t diffuse, out half3_t specular) {
 	diffuse = half3_t(0, 0, 0);
 	specular = half3_t(0, 0, 0);
-	half3_t halfNormal = half3_t(normal);
+	float normalView = 0;
+	// Highlights are below 1/4096 past this squared cosine, which is the case for most lights
+	float minCosHalf2 = 0;
+	[branch] if(exponent > 0) {
+		normalView = dot(normal, view);
+		minCosHalf2 = exp2(-24 / max(exponent, 1));
+	}
 	[loop] for(int i = 0; i < count; i++) {
 		float4 a = lights[i * 2];
-		float4 b = lights[i * 2 + 1];
 		float3 toLight = a.xyz - position;
 		float distance2 = dot(toLight, toLight);
-		if(distance2 >= b.w * b.w) {
+		float normalLight = dot(normal, toLight);
+		if(distance2 >= a.w * a.w || normalLight <= 0) {
 			continue;
 		}
+		float4 b = lights[i * 2 + 1];
 		float invDist = rsqrt(max(distance2, 1e-8));
-		float distance = distance2 * invDist;
-		float3 direction = toLight * invDist;
-		half_t cosAngle = dot(halfNormal, half3_t(direction));
-		if(cosAngle <= half_t(0)) {
-			continue;
-		}
-		half_t falloff = (distance <= a.w)
-		                 ? half_t(1)
-		                 : half_t(saturate((b.w - distance) / max(b.w - a.w, 0.0001)));
-		half3_t lightColor = half3_t(b.rgb);
+		float cosAngle = normalLight * invDist;
+		half3_t lightColor = half3_t(b.rgb) * half_t(saturate((a.w - distance2 * invDist) * b.w));
 		if(i < diffuseCount) {
-			diffuse += lightColor * (cosAngle * falloff);
+			diffuse += lightColor * half_t(cosAngle);
 		}
 		if(exponent > 0) {
-			// Full precision for the highlight shape: in FP16 the steps of cosHalf near 1 raised to exponents up
+			// The half vector is the sum of two unit vectors, so its products follow from those of the vectors.
+			// Full precision for the highlight shape: in FP16 the steps of the cosine near 1 raised to exponents up
 			// to 128 (glass, water, crystal) show up as bands
-			float3 h = direction + view;
-			float hLen2 = dot(h, h);
-			float cosHalf = (hLen2 > 1e-8) ? saturate(dot(normal, h * rsqrt(hLen2))) : 0;
-			if(cosHalf > 0) {
-				specular += lightColor * half_t(pow(cosHalf, exponent) * falloff);
+			float normalHalf = cosAngle + normalView;
+			float halfLength2 = 2 + 2 * dot(toLight, view) * invDist;
+			// There is no half vector if the light is opposite to the viewer, only rounding errors
+			if(normalHalf > 0 && halfLength2 > 1e-6 && normalHalf * normalHalf > minCosHalf2 * halfLength2) {
+				float cosHalf2 = saturate(normalHalf * normalHalf / halfLength2);
+				specular += lightColor * half_t(pow(cosHalf2, exponent * 0.5));
 			}
 		}
 	}
@@ -383,20 +384,23 @@ void modelReliefLighting(float3 position, float3 normal, float3 bumped, int coun
 	bumpedLight = 0;
 	[loop] for(int i = 0; i < count; i++) {
 		float4 a = lights[i * 2];
-		float4 b = lights[i * 2 + 1];
 		float3 toLight = a.xyz - position;
 		float distance2 = dot(toLight, toLight);
-		if(distance2 >= b.w * b.w) {
+		if(distance2 >= a.w * a.w) {
 			continue;
 		}
+		float4 b = lights[i * 2 + 1];
 		float distance = sqrt(distance2);
 		float3 direction = toLight / max(distance, 0.0001);
-		float falloff = (distance <= a.w) ? 1 : saturate((b.w - distance) / max(b.w - a.w, 0.0001));
-		float intensity = dot(b.rgb, float3(0.333, 0.333, 0.333)) * falloff;
+		float intensity = dot(b.rgb, float3(0.333, 0.333, 0.333)) * saturate((a.w - distance) * b.w);
 		flatLight += intensity * saturate(dot(normal, direction));
 		bumpedLight += intensity * saturate(dot(bumped, direction));
 	}
 }
+
+#ifdef MOBILE_RELIEF
+float2 parallaxMobile(float2 uv0, float2 offset, float2 dx0, float2 dy0); // In vulkanShaderSource
+#endif
 
 // Lava churns: its texture is slowly pushed around by overlapping waves over the surface (frequencies of the time are
 // multiples of 0.1, see LavaTimePeriod)
@@ -501,6 +505,9 @@ PSOutput psMain(PSInput input) {
 			[branch] if(cosView > 0.05 && fade > 0 && abs(det) > 1e-20 && uvPerWorld > 0) {
 				float depth = reliefParams.y * fade / uvPerWorld;
 				float2 offset = -float2(dot(gradU, viewDir), dot(gradV, viewDir)) / det * (depth / max(cosView, 0.2));
+				#ifdef MOBILE_RELIEF
+				uv0 = parallaxMobile(uv0, offset, dx0, dy0);
+				#else
 				int steps = int(lerp(PomLinearMax, PomLinearMin, saturate(cosView)));
 				float stepSize = 1.0 / steps;
 				float2 uv = uv0 - offset * 0.5;
@@ -535,6 +542,7 @@ PSOutput psMain(PSInput input) {
 				uv0 = (startUV + endUV) * 0.5;
 				cachedRelief = reliefSample;
 				hasReliefSample = true;
+				#endif
 			}
 		}
 
@@ -646,6 +654,9 @@ PSOutput psMain(PSInput input
 			// Texture coordinate change from the surface to the full depth along the view ray
 			float depth = reliefParams.y * fade / uvPerWorld;
 			float2 offset = -float2(dot(gradU, view), dot(gradV, view)) / det * (depth / max(cosView, 0.2));
+			#ifdef MOBILE_RELIEF
+			uv0 = parallaxMobile(uv0, offset, dx0, dy0);
+			#else
 			int steps = int(lerp(PomLinearMax, PomLinearMin, saturate(cosView)));
 			float stepSize = 1.0 / steps;
 			float2 uv = uv0 - offset * 0.5;
@@ -681,6 +692,7 @@ PSOutput psMain(PSInput input
 			uv0 = (startUV + endUV) * 0.5;
 			cachedRelief = reliefSample;
 			hasReliefSample = true;
+			#endif
 		}
 	}
 	
@@ -1682,6 +1694,42 @@ Texture2DArray texture0Array : register(t0);
 Texture2DArray texture1Array : register(t1);
 [[vk::input_attachment_index(0)]]
 SubpassInput<float4> subpassColor : register(t0);
+
+#ifdef MOBILE_RELIEF
+/*
+ * Parallax occlusion mapping for standalone headsets: the texture coordinates where the view ray hits the height field.
+ * The offset is their change along the ray from the top to the bottom of the height field, whose middle is at uv0.
+ *
+ * The height comes from a mip level of about 64 texels (see psNormalMap). More than two steps per such texel and
+ * anisotropic filtering cost a lot of texture bandwidth without showing more, so the steps depend on the length of the
+ * offset (few when looking straight at a surface or from far away) and sample an explicit mip level.
+ */
+float2 parallaxMobile(float2 uv0, float2 offset, float2 dx0, float2 dy0) {
+	float offset2 = dot(offset, offset);
+	float footprint2 = max(max(dot(dx0, dx0), dot(dy0, dy0)), 1e-20);
+	// The surface moves by a fraction of the offset, nothing to see if that is less than a pixel
+	[branch] if(offset2 <= footprint2) {
+		return uv0;
+	}
+	float steps = clamp(ceil(sqrt(offset2) * 128), 1, PomMaxSteps);
+	float mip = 0.5 * log2(footprint2) + reliefParams.w - 1;
+	float stepSize = 1 / steps;
+	float2 delta = offset * stepSize;
+	float2 uv = uv0 - offset * 0.5;
+	float layer = 0;
+	// How far the ray is above the surface
+	float above = 1 - reliefMap.SampleLevel(sampler0, uv, mip).b;
+	float previous = above;
+	[loop] for(int i = 0; i < int(steps) && above > 0; i++) {
+		previous = above;
+		uv += delta;
+		layer += stepSize;
+		above = 1 - reliefMap.SampleLevel(sampler0, uv, mip).b - layer;
+	}
+	// The surface is about flat between the last two steps
+	return uv - delta * saturate(above / min(above - previous, -1e-4));
+}
+#endif
 
 struct BlitMultiviewOutput {
 	float4 position : SV_Position;

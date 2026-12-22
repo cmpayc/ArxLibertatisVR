@@ -70,6 +70,9 @@ public:
 	//! Slope and height of the texture brightness for normal and parallax mapping, VK_NULL_HANDLE if not generated
 	VkImageView reliefView() const { return m_reliefView; }
 
+	//! Base 2 logarithm of the larger side of the relief map
+	float reliefSizeLog2() const { return m_reliefSizeLog2; }
+
 	//! Load or generate the relief map if the texture can be used for normal mapping and does not have one yet
 	void updateReliefMap();
 	void releaseReliefMap();
@@ -99,6 +102,7 @@ private:
 	VkImage m_relief;
 	VmaAllocation m_reliefAllocation;
 	VkImageView m_reliefView;
+	float m_reliefSizeLog2;
 	bool m_reliefFailed;
 
 	TextureMaterial m_material;

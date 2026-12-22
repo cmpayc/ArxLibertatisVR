@@ -20,6 +20,7 @@
 #include "graphics/vulkan/VulkanTexture.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -43,6 +44,7 @@ VulkanTexture::VulkanTexture(VulkanRenderer * renderer)
 	, m_relief(VK_NULL_HANDLE)
 	, m_reliefAllocation(VK_NULL_HANDLE)
 	, m_reliefView(VK_NULL_HANDLE)
+	, m_reliefSizeLog2(0.f)
 	, m_reliefFailed(false)
 	, m_isNPOT(false)
 { }
@@ -656,6 +658,8 @@ bool VulkanTexture::loadCompressedRelief(const res::path & filename) {
 		return false;
 	}
 
+	m_reliefSizeLog2 = std::log2(float(std::max(ktx.width, ktx.height)));
+
 	static bool loggedFirstReliefASTC = false;
 	if(!loggedFirstReliefASTC) {
 		loggedFirstReliefASTC = true;
@@ -685,11 +689,14 @@ void VulkanTexture::updateReliefMap() {
 		}
 	}
 
+	Vec2i reliefSize(1);
 	m_renderer->createReliefMap(m_texture, m_view, m_textureFormat, m_textureComponents, m_textureLevels,
-	                            m_textureSize, m_relief, m_reliefAllocation, m_reliefView);
+	                            m_textureSize, m_relief, m_reliefAllocation, m_reliefView, reliefSize);
 	if(!m_reliefView) {
 		m_reliefFailed = true;
+		return;
 	}
+	m_reliefSizeLog2 = std::log2(float(std::max(reliefSize.x, reliefSize.y)));
 
 }
 
@@ -720,6 +727,7 @@ void VulkanTexture::releaseReliefMap() {
 	m_relief = VK_NULL_HANDLE;
 	m_reliefAllocation = VK_NULL_HANDLE;
 	m_reliefView = VK_NULL_HANDLE;
+	m_reliefSizeLog2 = 0.f;
 
 }
 
