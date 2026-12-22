@@ -2397,6 +2397,15 @@ void ArxGame::onRendererInit(Renderer & renderer) {
 	renderer.setUpscaler(config.video.upscaler, config.video.dlssPreset);
 	renderer.setUpscalerSharpness(config.video.fsrSharpness);
 	renderer.setAmbientOcclusion(config.video.ambientOcclusion);
+	if(config.video.bloomIsDefault) {
+		config.video.bloomIsDefault = false;
+		if(config.video.bloom > 0.f && config.vr.foveation > 0 && renderer.bloomDisablesFoveation()) {
+			LogInfo << "Bloom is off by default: this device does not support it together with foveated rendering";
+			config.video.bloom = 0.f;
+			// The defaults may already be saved, see initConfig()
+			config.save();
+		}
+	}
 	renderer.setBloom(config.video.bloom);
 	renderer.setNormalMaps(config.video.normalMaps);
 	renderer.setParallaxMapping(config.video.parallaxMapping);

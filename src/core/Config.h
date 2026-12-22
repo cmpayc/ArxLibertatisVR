@@ -147,6 +147,7 @@ public:
 		float fsrSharpness;
 		float ambientOcclusion; //!< Strength in [0, 1], 0 = off
 		float bloom; //!< Strength in [0, 1], 0 = off
+		bool bloomIsDefault; //!< Not set in the config file, the default can still depend on the device (not saved)
 		float normalMaps; //!< Strength in [0, 1], 0 = off
 		float parallaxMapping; //!< Depth in [0, 1], 0 = off
 		float specular; //!< Strength of the highlights on shiny world surfaces in [0, 1], 0 = off

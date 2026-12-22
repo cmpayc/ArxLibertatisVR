@@ -267,6 +267,7 @@ public:
 	bool supportsFragmentDensityMap() const { return m_fragmentDensityMap; }
 	//! Whether VK_EXT_fragment_density_map dynamic density maps are supported
 	bool supportsDynamicFragmentDensityMap() const { return m_fragmentDensityMapDynamic; }
+	bool bloomDisablesFoveation() const override;
 	/*!
 	 * Associate an XR_FB_foveation_vulkan density map VkImage with its OpenXR swapchain VkImage
 	 * \return false if the 2-layer color view or the density map view of the image cannot be created
@@ -555,8 +556,10 @@ private:
 	                       VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples,
 	                       uint32_t layers = 1, VkImageCreateFlags flags = 0);
 	void releaseImageTarget(ImageTarget & target);
+	bool canUseMobileBloom(bool multiview);
 	bool createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview = false,
-	                        StereoPassMode passMode = StereoPassDynamic, bool subsampled = false);
+	                        StereoPassMode passMode = StereoPassDynamic, bool foveated = false,
+	                        bool subsampled = false);
 	void releaseSceneTargets();
 	//! Size of the current target relative to the window, the game uses window pixels
 	Vec2f targetScale() const;
@@ -564,13 +567,15 @@ private:
 	//! Draw the scene into the window target
 	// Post-processing of the scene, see VulkanPostProcess.cpp
 
-	//! Descriptor set layout of a full-screen pass: vsBlit with a pixel shader reading one source texture
+	//! Descriptor set layout of a full-screen pass: vsBlit with a pixel shader reading one or two source textures
 	struct PostLayout {
 		VkDescriptorSetLayout set = VK_NULL_HANDLE;
 		VkPipelineLayout pipeline = VK_NULL_HANDLE;
-		uint32_t constantsBinding = 0; //!< The constant buffer of the pixel shader, 0 if none
+		uint32_t constantsBinding = 0; //!< First constant buffer of the pixel shader, 0 if none
+		uint32_t secondConstantsBinding = 0; //!< Second constant buffer of the pixel shader (> constantsBinding), 0 if none
 		bool sceneMask = false; //!< The pixel shader reads the scene stencil (t4)
 		bool inputAttachment = false; //!< Source binding is VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT (no sampler)
+		bool secondSource = false; //!< The pixel shader reads a second sampled image (t1)
 	};
 	//! Vertex shader, pixel shader, target format, render pass (VK_NULL_HANDLE for dynamic), subpass, additive, overlay
 	typedef std::tuple<VkShaderModule, VkShaderModule, VkFormat, VkRenderPass, uint32_t, bool, bool> PostPipelineKey;
@@ -584,7 +589,8 @@ private:
 	bool createPostProcessResources();
 	void releasePostProcessResources();
 	bool createPostLayout(PostLayout & layout, uint32_t constantsBinding, bool sceneMask,
-	                      bool inputAttachment = false);
+	                      bool inputAttachment = false, uint32_t secondConstantsBinding = 0,
+	                      bool secondSource = false);
 	void releasePostLayout(PostLayout & layout);
 	//! \param format VK_FORMAT_UNDEFINED for the window target
 	VkPipeline getPostPipeline(VkShaderModule pixelShader, const char * entry, const PostLayout & layout,
@@ -597,7 +603,8 @@ private:
 	 */
 	bool drawPostPass(VkPipeline pipeline, const PostLayout & layout, VkImageView source, const Vec4f & sourceRect,
 	                  const void * constants, size_t constantsSize, const Vec2i & targetSize,
-	                  const Vec4f & targetRect);
+	                  const Vec4f & targetRect, const void * secondConstants = nullptr,
+	                  size_t secondConstantsSize = 0, VkImageView secondSource = VK_NULL_HANDLE);
 	//! A full-screen pass from one image into another, for each region
 	void postPass(ImageTarget & target, VkFormat format, const Vec2i & targetSize, ImageTarget & source,
 	              VkShaderModule shader, const char * entry, const PostLayout & layout,
@@ -606,11 +613,20 @@ private:
 	//! The views of the scene target: both eyes of the stereo scene, or the whole target
 	std::vector<Vec4f> sceneRegions() const;
 	void renderBloom(ImageTarget & scene);
+	//! Pipeline of a mobile bloom pass, VK_NULL_HANDLE if it or its render pass cannot be created
+	VkPipeline getMobileBloomPipeline(VkShaderModule shader, const char * entry, bool additive);
+	//! Whether all passes of renderBloomMobile() can be drawn
+	bool hasMobileBloomPipelines();
+	//! Lightweight quarter-res multiview bloom chain (Android); returns true if m_bloomTargets[0] is ready for compose
+	bool renderBloomMobile(ImageTarget & scene);
+	//! Composite mobile bloom onto scene per eye when fused direct-multiview compose is not used
+	void compositeMobileBloomFallback(ImageTarget & scene);
 	//! Draw the scene into a target with the color grading, the window target for VK_FORMAT_UNDEFINED
 	void composeScene(ImageTarget & scene, ImageTarget * target, VkFormat format, const Vec2i & size,
 	                  bool vignette);
 	//! Compose a 2-layer multiview scene directly into an OpenXR 2-layer eye swapchain image in one pass
-	bool composeSceneToDirectMultiview(ImageTarget & scene, VkImage targetImage, bool hasFdm);
+	bool composeSceneToDirectMultiview(ImageTarget & scene, VkImage targetImage, bool hasFdm,
+	                                   bool withBloom = false);
 	//! Compose a stereo scene directly into two per-eye OpenXR swapchain images (or layers of a 2-layer image)
 	bool composeSceneToDirectEyes(ImageTarget & scene, VkImage eye0, VkImage eye1, bool multiviewTarget = false);
 	//! Execute Subpass 1 (in-pass color grading from transient GMEM input attachment) of StereoPassDirectGrading
@@ -619,6 +635,7 @@ private:
 	VkRenderPass getStereoRenderPass(StereoPassMode mode, VkSampleCountFlagBits samples, bool hasFdm,
 	                                 bool storeStencil);
 	VkRenderPass getStereoComposeRenderPass(bool hasFdm);
+	VkRenderPass getBloomRenderPass(bool additive);
 	VkFramebuffer getStereoFramebuffer(VkRenderPass renderPass, const VkImageView * attachments, uint32_t count,
 	                                   const Vec2i & size);
 	void releaseStereoFramebuffers(bool defer);
@@ -688,6 +705,7 @@ private:
 	bool m_multiview; //!< Multiview (Vulkan 1.1 core) enabled with >= 2 views
 	bool m_fragmentDensityMap; //!< VK_EXT_fragment_density_map enabled on the device
 	bool m_fragmentDensityMapDynamic; //!< VK_EXT_fragment_density_map dynamic density maps enabled
+	bool m_fragmentDensityMapNonSubsampled; //!< VK_EXT_fragment_density_map non-subsampled images enabled
 	VkPhysicalDeviceFeatures m_features; //!< Features enabled on the device
 	uint32_t m_queueFamily;
 	VkDevice m_device;
@@ -720,13 +738,17 @@ private:
 	bool m_scenePassStarted = false; //!< Since beginScene(), the scene pass is never resumed (see beginRendering)
 	bool m_sceneMultiview = false; //!< Current scene targets are 2-layer multiview arrays
 	StereoPassMode m_scenePassMode = StereoPassDynamic;
+	bool m_sceneFoveated = false; //!< Stereo VkRenderPass2 attaches the OpenXR fragment density map
 	bool m_sceneSubsampled = false; //!< Scene targets created with VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT for FDM
 	VkRenderPass m_activeStereoRenderPass = VK_NULL_HANDLE;
+	bool m_activeStereoFoveated = false; //!< Active stereo VkRenderPass2 has an FDM attachment
 	uint32_t m_activeStereoSubpass = 0;
 	uint32_t m_activeStereoSubpassCount = 0;
 	std::map<StereoRenderPassKey, VkRenderPass> m_stereoRenderPasses;
 	VkRenderPass m_stereoComposeRenderPasses[2] = {}; //!< 0 = no FDM, 1 = with FDM
 	bool m_stereoComposeRenderPassFailed[2] = {};
+	VkRenderPass m_bloomRenderPasses[2] = {}; //!< 0 = replace (DONT_CARE), 1 = additive (LOAD)
+	bool m_bloomRenderPassFailed[2] = {};
 	std::map<StereoFramebufferKey, VkFramebuffer> m_stereoFramebuffers;
 	Vec2i m_sceneSize;
 	ImageTarget m_sceneColor;
@@ -799,19 +821,26 @@ private:
 	VkShaderModule m_blitPixelShader;
 	VkShaderModule m_blitMultiviewVertexShader = VK_NULL_HANDLE;
 	VkShaderModule m_blitArrayPixelShader = VK_NULL_HANDLE;
+	VkShaderModule m_blitBloomArrayShader = VK_NULL_HANDLE;
 	PostLayout m_blitLayout;
+	PostLayout m_blitBloomLayout;
 	PostLayout m_bloomPrefilterLayout;
 	PostLayout m_bloomLayout;
 	PostLayout m_gradingLayout;
+	PostLayout m_gradingBloomLayout;
 	PostLayout m_gradingSubpassLayout;
 	std::map<PostPipelineKey, VkPipeline> m_postPipelines;
 	VkShaderModule m_bloomPrefilterShader;
 	VkShaderModule m_bloomPrefilterShaderMS = VK_NULL_HANDLE; //!< Reads the stencil of a multisampled scene
+	VkShaderModule m_bloomPrefilterArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_bloomDownsampleShader;
+	VkShaderModule m_bloomDownsampleArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_bloomUpsampleShader;
+	VkShaderModule m_bloomUpsampleArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_bloomCompositeShader;
 	VkShaderModule m_gradingShader;
 	VkShaderModule m_gradingArrayShader = VK_NULL_HANDLE;
+	VkShaderModule m_gradingBloomArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_gradingSubpassShader = VK_NULL_HANDLE;
 	ImageTarget m_noSceneMask; //!< Bound as the scene stencil: no pixel is excluded from the effects
 	VkImageView m_postSceneMask = VK_NULL_HANDLE; //!< The scene stencil for the next passes instead, see renderBloom()
@@ -837,10 +866,13 @@ private:
 
 	// Bloom and color grading of the 3D scene
 	static constexpr size_t BloomLevels = 6;
+	static constexpr size_t MobileBloomLevels = 4;
 	float m_bloomStrength;
 	bool m_bloom;
+	bool m_sceneMobileBloom = false; //!< Android quarter-res multiview bloom with transient depth & alpha book mask
+	size_t m_sceneBloomLevels = 0;
 	VkFormat m_bloomFormat;
-	ImageTarget m_bloomTargets[BloomLevels]; //!< From half the scene size down
+	ImageTarget m_bloomTargets[BloomLevels]; //!< From half (or quarter on mobile) the scene size down
 	Vec2i m_bloomSizes[BloomLevels];
 	size_t m_colorGrading; //!< Preset index, 0 = off
 	VkShaderModule m_reliefPixelShader;

@@ -52,8 +52,9 @@
 namespace {
 
 /*
- * Standalone headsets (Android: Quest, Steam Frame) start with cheaper graphics: 2x MSAA, no bloom, per-pixel lighting
- * and surface effects or model smoothing, the natural color grading instead, and a medium comfort vignette
+ * Standalone headsets (Android: Quest, Steam Frame) start with tuned mobile defaults: 2x MSAA, medium foveation,
+ * 8x anisotropic filtering, no alpha-to-coverage or model smoothing, mobile bloom, per-pixel lighting, relief/specular
+ * surface effects and natural color grading enabled, and a medium comfort vignette
  */
 #ifdef __ANDROID__
 constexpr bool Standalone = true;
@@ -103,7 +104,7 @@ constexpr const int
 	levelOfDetail = Standalone ? 0 : 2, // Low on standalone headsets: fewer lights per object, splats and decals
 	vsync = -1,
 	fpsLimit = -1,
-	maxAnisotropicFiltering = Standalone ? 4 : 9001,
+	maxAnisotropicFiltering = Standalone ? 8 : 9001,
 	characterSmoothing = Standalone ? 0 : 2,
 	objectSmoothing = Standalone ? 0 : 2,
 	shadows = Standalone ? 2 : 3,
@@ -132,7 +133,7 @@ constexpr const bool
 	showCrosshair = true,
 	antialiasing = true,
 	colorkeyAntialiasing = true,
-	pixelLighting = !Standalone,
+	pixelLighting = true,
 	limitSpeechWidth = true,
 	hudScaleInteger = true,
 	bookScaleInteger = false,
@@ -183,10 +184,10 @@ constexpr const float
 	fsrSharpness = 0.f,
 	// Menu strengths: low = 0.3, medium = 0.5, high = 0.75
 	ambientOcclusion = Standalone ? 0.5f : 0.3f,
-	bloom = Standalone ? 0.f : 0.3f,
-	normalMaps = Standalone ? 0.f : 0.3f,
-	parallaxMapping = Standalone ? 0.f : 0.5f,
-	specular = Standalone ? 0.f : 0.5f,
+	bloom = 0.3f,
+	normalMaps = 0.3f,
+	parallaxMapping = 0.5f,
+	specular = 0.5f,
 	reflections = Standalone ? 0.5f : 0.75f,
 	hudScale = 0.5f,
 	bookScale = 1.f,
@@ -818,6 +819,7 @@ bool Config::init(const fs::path & file) {
 	video.ambientOcclusion = glm::clamp(ambientOcclusion, 0.f, 1.f);
 	float bloom = reader.getKey(Section::Video, Key::bloom, Default::bloom);
 	video.bloom = glm::clamp(bloom, 0.f, 1.f);
+	video.bloomIsDefault = (reader.getKey(Section::Video, Key::bloom) == nullptr);
 	float normalMaps = reader.getKey(Section::Video, Key::normalMaps, Default::normalMaps);
 	video.normalMaps = glm::clamp(normalMaps, 0.f, 1.f);
 	float parallaxMapping = reader.getKey(Section::Video, Key::parallaxMapping, Default::parallaxMapping);

@@ -33,13 +33,18 @@
 // SPIR-V compiled from D3D11Shaders.h by cmake/SPIRVShaders.cmake
 #include "vsBlitMultiview.h"
 #include "psBlitArray.h"
+#include "psBlitBloomArray.h"
 #include "psBloomPrefilter.h"
 #include "psBloomPrefilterMS.h"
+#include "psBloomPrefilterArray.h"
 #include "psBloomDownsample.h"
+#include "psBloomDownsampleArray.h"
 #include "psBloomUpsample.h"
+#include "psBloomUpsampleArray.h"
 #include "psBloomComposite.h"
 #include "psColorGrading.h"
 #include "psColorGradingArray.h"
+#include "psColorGradingBloomArray.h"
 #include "psColorGradingSubpass.h"
 #include "vsOverlay.h"
 
@@ -50,6 +55,7 @@ const uint32_t BlitConstantsBinding = 8;  // VS b8
 const uint32_t BloomConstantsBinding = 64 + 4; // PS b4
 const uint32_t GradingConstantsBinding = 64 + 5; // PS b5
 const uint32_t SourceBinding = 64 + 16; // PS t0
+const uint32_t BloomSourceBinding = 64 + 16 + 1; // PS t1
 const uint32_t SceneMaskBinding = 64 + 16 + 4; // PS t4
 const uint32_t SamplerBinding = 64 + 48; // PS s0
 
@@ -119,6 +125,24 @@ VkShaderModule createModule(VkDevice device, const unsigned char * code, size_t 
 	return module;
 }
 
+BloomConstants makeBloomConstants(const Vec2i & sourceSize, float strength, size_t levels,
+                                  const Vec4f & rect = FullRect) {
+	BloomConstants bloom = {};
+	bloom.params[0] = BloomThreshold;
+	bloom.params[1] = BloomKnee;
+	// The upsampled levels add up, normalize the result
+	bloom.params[2] = 6.f * strength / float(levels);
+	bloom.source[0] = 1.f / float(sourceSize.x);
+	bloom.source[1] = 1.f / float(sourceSize.y);
+	bloom.source[2] = float(sourceSize.x);
+	bloom.source[3] = float(sourceSize.y);
+	bloom.clamp[0] = rect.x + 0.5f * bloom.source[0];
+	bloom.clamp[1] = rect.y + 0.5f * bloom.source[1];
+	bloom.clamp[2] = rect.x + rect.z - 0.5f * bloom.source[0];
+	bloom.clamp[3] = rect.y + rect.w - 0.5f * bloom.source[1];
+	return bloom;
+}
+
 GradingConstants makeGradingConstants(size_t presetIndex, const Vec2i & size, bool vignette) {
 	GradingConstants constants = {};
 	const ColorGradingPreset & preset = ColorGradingPresets[presetIndex];
@@ -141,7 +165,9 @@ GradingConstants makeGradingConstants(size_t presetIndex, const Vec2i & size, bo
 } // anonymous namespace
 
 bool VulkanRenderer::createPostLayout(PostLayout & layout, uint32_t constantsBinding, bool sceneMask,
-                                      bool inputAttachment) {
+                                      bool inputAttachment, uint32_t secondConstantsBinding, bool secondSource) {
+
+	arx_assert(!secondConstantsBinding || (constantsBinding && secondConstantsBinding > constantsBinding));
 
 	std::vector<VkDescriptorSetLayoutBinding> bindings;
 	auto addBinding = [&bindings](uint32_t binding, VkDescriptorType type, VkShaderStageFlags stages) {
@@ -156,9 +182,15 @@ bool VulkanRenderer::createPostLayout(PostLayout & layout, uint32_t constantsBin
 	if(constantsBinding) {
 		addBinding(constantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_FRAGMENT_BIT);
 	}
+	if(secondConstantsBinding) {
+		addBinding(secondConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_FRAGMENT_BIT);
+	}
 	addBinding(SourceBinding,
 	           inputAttachment ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
 	           VK_SHADER_STAGE_FRAGMENT_BIT);
+	if(secondSource) {
+		addBinding(BloomSourceBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
+	}
 	if(sceneMask) {
 		addBinding(SceneMaskBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
 	}
@@ -181,8 +213,10 @@ bool VulkanRenderer::createPostLayout(PostLayout & layout, uint32_t constantsBin
 	}
 
 	layout.constantsBinding = constantsBinding;
+	layout.secondConstantsBinding = secondConstantsBinding;
 	layout.sceneMask = sceneMask;
 	layout.inputAttachment = inputAttachment;
+	layout.secondSource = secondSource;
 
 	return true;
 }
@@ -211,16 +245,28 @@ bool VulkanRenderer::createPostProcessResources() {
 		m_blitMultiviewVertexShader = createModule(m_device, spirv_vsBlitMultiview, sizeof(spirv_vsBlitMultiview),
 		                                           "vsBlitMultiview");
 		m_blitArrayPixelShader = createModule(m_device, spirv_psBlitArray, sizeof(spirv_psBlitArray), "psBlitArray");
+		m_blitBloomArrayShader = createModule(m_device, spirv_psBlitBloomArray, sizeof(spirv_psBlitBloomArray),
+		                                      "psBlitBloomArray");
+		m_bloomPrefilterArrayShader = createModule(m_device, spirv_psBloomPrefilterArray,
+		                                           sizeof(spirv_psBloomPrefilterArray), "psBloomPrefilterArray");
+		m_bloomDownsampleArrayShader = createModule(m_device, spirv_psBloomDownsampleArray,
+		                                            sizeof(spirv_psBloomDownsampleArray), "psBloomDownsampleArray");
+		m_bloomUpsampleArrayShader = createModule(m_device, spirv_psBloomUpsampleArray,
+		                                          sizeof(spirv_psBloomUpsampleArray), "psBloomUpsampleArray");
 		m_gradingArrayShader = createModule(m_device, spirv_psColorGradingArray, sizeof(spirv_psColorGradingArray),
 		                                    "psColorGradingArray");
+		m_gradingBloomArrayShader = createModule(m_device, spirv_psColorGradingBloomArray,
+		                                         sizeof(spirv_psColorGradingBloomArray), "psColorGradingBloomArray");
 		m_gradingSubpassShader = createModule(m_device, spirv_psColorGradingSubpass,
 		                                      sizeof(spirv_psColorGradingSubpass), "psColorGradingSubpass");
 	}
 
 	if(!createPostLayout(m_blitLayout, 0, false)
+	   || !createPostLayout(m_blitBloomLayout, BloomConstantsBinding, false, false, 0, true)
 	   || !createPostLayout(m_bloomPrefilterLayout, BloomConstantsBinding, true)
 	   || !createPostLayout(m_bloomLayout, BloomConstantsBinding, false)
 	   || !createPostLayout(m_gradingLayout, GradingConstantsBinding, false)
+	   || !createPostLayout(m_gradingBloomLayout, BloomConstantsBinding, false, false, GradingConstantsBinding, true)
 	   || !createPostLayout(m_gradingSubpassLayout, GradingConstantsBinding, false, true)) {
 		LogError << "Failed to create the Vulkan post-processing layouts";
 		return false;
@@ -285,15 +331,19 @@ void VulkanRenderer::releasePostProcessResources() {
 	releaseStereoRenderPasses();
 
 	releasePostLayout(m_blitLayout);
+	releasePostLayout(m_blitBloomLayout);
 	releasePostLayout(m_bloomPrefilterLayout);
 	releasePostLayout(m_bloomLayout);
 	releasePostLayout(m_gradingLayout);
+	releasePostLayout(m_gradingBloomLayout);
 	releasePostLayout(m_gradingSubpassLayout);
 
-	for(VkShaderModule * module : { &m_bloomPrefilterShader, &m_bloomPrefilterShaderMS, &m_bloomDownsampleShader,
-	                                &m_bloomUpsampleShader, &m_bloomCompositeShader, &m_gradingShader,
-	                                &m_gradingArrayShader, &m_gradingSubpassShader, &m_blitMultiviewVertexShader,
-	                                &m_blitArrayPixelShader, &m_overlayVertexShader }) {
+	for(VkShaderModule * module : { &m_bloomPrefilterShader, &m_bloomPrefilterShaderMS, &m_bloomPrefilterArrayShader,
+	                                &m_bloomDownsampleShader, &m_bloomDownsampleArrayShader, &m_bloomUpsampleShader,
+	                                &m_bloomUpsampleArrayShader, &m_bloomCompositeShader, &m_gradingShader,
+	                                &m_gradingArrayShader, &m_gradingBloomArrayShader, &m_gradingSubpassShader,
+	                                &m_blitMultiviewVertexShader, &m_blitArrayPixelShader, &m_blitBloomArrayShader,
+	                                &m_overlayVertexShader }) {
 		vkDestroyShaderModule(m_device, *module, nullptr);
 		*module = VK_NULL_HANDLE;
 	}
@@ -422,16 +472,21 @@ VkPipeline VulkanRenderer::getPostPipeline(VkShaderModule pixelShader, const cha
 
 bool VulkanRenderer::drawPostPass(VkPipeline pipeline, const PostLayout & layout, VkImageView source,
                                   const Vec4f & sourceRect, const void * constants, size_t constantsSize,
-                                  const Vec2i & targetSize, const Vec4f & targetRect) {
+                                  const Vec2i & targetSize, const Vec4f & targetRect,
+                                  const void * secondConstants, size_t secondConstantsSize,
+                                  VkImageView secondSource) {
 
 	VkDeviceSize alignment = std::max<VkDeviceSize>(m_properties.limits.minUniformBufferOffsetAlignment, 16);
 
 	VkDescriptorSet set = pipeline ? allocateDescriptorSet(layout.set) : VK_NULL_HANDLE;
 	RingAllocation blitConstants;
 	RingAllocation passConstants;
+	RingAllocation secondPassConstants;
 	if(!set || !allocate(m_frames[m_frameIndex].constants, sizeof(BlitConstants), alignment, blitConstants)
 	   || (layout.constantsBinding
-	       && !allocate(m_frames[m_frameIndex].constants, constantsSize, alignment, passConstants))) {
+	       && !allocate(m_frames[m_frameIndex].constants, constantsSize, alignment, passConstants))
+	   || (layout.secondConstantsBinding
+	       && !allocate(m_frames[m_frameIndex].constants, secondConstantsSize, alignment, secondPassConstants))) {
 		return false;
 	}
 	BlitConstants blit = { { sourceRect.x, sourceRect.y, sourceRect.z, sourceRect.w } };
@@ -439,10 +494,15 @@ bool VulkanRenderer::drawPostPass(VkPipeline pipeline, const PostLayout & layout
 	if(layout.constantsBinding) {
 		std::memcpy(passConstants.data, constants, constantsSize);
 	}
+	if(layout.secondConstantsBinding) {
+		std::memcpy(secondPassConstants.data, secondConstants, secondConstantsSize);
+	}
 
 	VkDescriptorBufferInfo blitBuffer = { blitConstants.buffer, 0, sizeof(BlitConstants) };
 	VkDescriptorBufferInfo passBuffer = { passConstants.buffer, 0, VkDeviceSize(constantsSize) };
+	VkDescriptorBufferInfo secondPassBuffer = { secondPassConstants.buffer, 0, VkDeviceSize(secondConstantsSize) };
 	VkDescriptorImageInfo image = { VK_NULL_HANDLE, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	VkDescriptorImageInfo secondImage = { VK_NULL_HANDLE, secondSource, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	VkDescriptorImageInfo mask = { VK_NULL_HANDLE, m_noSceneMask.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	if(m_postSceneMask) {
 		mask = { VK_NULL_HANDLE, m_postSceneMask, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
@@ -470,9 +530,15 @@ bool VulkanRenderer::drawPostPass(VkPipeline pipeline, const PostLayout & layout
 	if(layout.constantsBinding) {
 		addWrite(layout.constantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, &passBuffer, nullptr);
 	}
+	if(layout.secondConstantsBinding) {
+		addWrite(layout.secondConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, &secondPassBuffer, nullptr);
+	}
 	addWrite(SourceBinding,
 	         layout.inputAttachment ? VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
 	         nullptr, &image);
+	if(layout.secondSource) {
+		addWrite(BloomSourceBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &secondImage);
+	}
 	if(layout.sceneMask) {
 		addWrite(SceneMaskBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &mask);
 	}
@@ -484,10 +550,17 @@ bool VulkanRenderer::drawPostPass(VkPipeline pipeline, const PostLayout & layout
 	VkCommandBuffer commands = m_frames[m_frameIndex].commands;
 
 	vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-	// Dynamic offsets in the order of the bindings: VS b8, then the PS constants
-	uint32_t offsets[2] = { uint32_t(blitConstants.offset), uint32_t(passConstants.offset) };
+	// Dynamic offsets in ascending order of bindings: VS b8, then PS constants
+	uint32_t offsets[3] = { uint32_t(blitConstants.offset), 0, 0 };
+	uint32_t offsetCount = 1;
+	if(layout.constantsBinding) {
+		offsets[offsetCount++] = uint32_t(passConstants.offset);
+	}
+	if(layout.secondConstantsBinding) {
+		offsets[offsetCount++] = uint32_t(secondPassConstants.offset);
+	}
 	vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &set,
-	                        layout.constantsBinding ? 2 : 1, offsets);
+	                        offsetCount, offsets);
 
 	// Negative height: the y axis points up in clip space like in Direct3D
 	float x = targetRect.x * float(targetSize.x);
@@ -1096,6 +1169,68 @@ VkRenderPass VulkanRenderer::getStereoComposeRenderPass(bool hasFdm) {
 	return renderPass;
 }
 
+VkRenderPass VulkanRenderer::getBloomRenderPass(bool additive) {
+
+	if(!m_createRenderPass2 || m_bloomFormat == VK_FORMAT_UNDEFINED) {
+		return VK_NULL_HANDLE;
+	}
+
+	size_t slot = additive ? 1 : 0;
+	if(m_bloomRenderPasses[slot]) {
+		return m_bloomRenderPasses[slot];
+	}
+	if(m_bloomRenderPassFailed[slot]) {
+		return VK_NULL_HANDLE;
+	}
+
+	const uint32_t viewMask = 0x3u;
+	VkAttachmentDescription2 attachment = { VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2 };
+	attachment.format = m_bloomFormat;
+	attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+	attachment.loadOp = additive ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	attachment.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+	VkAttachmentReference2 colorRef = { VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr, 0,
+	                                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT };
+	VkSubpassDescription2 subpass = { VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2 };
+	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	subpass.viewMask = viewMask;
+	subpass.colorAttachmentCount = 1;
+	subpass.pColorAttachments = &colorRef;
+
+	VkSubpassDependency2 dependency = { VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2 };
+	dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+	dependency.dstSubpass = 0;
+	dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	dependency.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+	VkRenderPassCreateInfo2 info = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2 };
+	info.attachmentCount = 1;
+	info.pAttachments = &attachment;
+	info.subpassCount = 1;
+	info.pSubpasses = &subpass;
+	info.dependencyCount = 1;
+	info.pDependencies = &dependency;
+	info.correlatedViewMaskCount = 1;
+	info.pCorrelatedViewMasks = &viewMask;
+
+	VkRenderPass renderPass = VK_NULL_HANDLE;
+	if(m_createRenderPass2(m_device, &info, nullptr, &renderPass) != VK_SUCCESS) {
+		LogError << "Failed to create Vulkan multiview bloom VkRenderPass2 (additive " << additive << ')';
+		m_bloomRenderPassFailed[slot] = true;
+		return VK_NULL_HANDLE;
+	}
+
+	m_bloomRenderPasses[slot] = renderPass;
+	return renderPass;
+}
+
 VkFramebuffer VulkanRenderer::getStereoFramebuffer(VkRenderPass renderPass, const VkImageView * attachments,
                                                    uint32_t count, const Vec2i & size) {
 
@@ -1172,11 +1307,15 @@ void VulkanRenderer::releaseStereoRenderPasses() {
 
 	m_stereoComposeRenderPassFailed[0] = false;
 	m_stereoComposeRenderPassFailed[1] = false;
+	m_bloomRenderPassFailed[0] = false;
+	m_bloomRenderPassFailed[1] = false;
 
 	if(!m_device) {
 		m_stereoRenderPasses.clear();
 		m_stereoComposeRenderPasses[0] = VK_NULL_HANDLE;
 		m_stereoComposeRenderPasses[1] = VK_NULL_HANDLE;
+		m_bloomRenderPasses[0] = VK_NULL_HANDLE;
+		m_bloomRenderPasses[1] = VK_NULL_HANDLE;
 		return;
 	}
 
@@ -1188,6 +1327,13 @@ void VulkanRenderer::releaseStereoRenderPasses() {
 	m_stereoRenderPasses.clear();
 
 	for(VkRenderPass & pass : m_stereoComposeRenderPasses) {
+		if(pass) {
+			vkDestroyRenderPass(m_device, pass, nullptr);
+			pass = VK_NULL_HANDLE;
+		}
+	}
+
+	for(VkRenderPass & pass : m_bloomRenderPasses) {
 		if(pass) {
 			vkDestroyRenderPass(m_device, pass, nullptr);
 			pass = VK_NULL_HANDLE;
@@ -1301,21 +1447,8 @@ void VulkanRenderer::renderBloom(ImageTarget & scene) {
 		                VkImageView sourceView = VK_NULL_HANDLE) {
 			for(size_t i = 0; i < rectCount; i++) {
 				const Vec4f & rect = rects[i];
-				BloomConstants & bloom = constants[i];
-				bloom = BloomConstants();
-				bloom.params[0] = BloomThreshold;
-				bloom.params[1] = BloomKnee;
-				// The upsampled levels add up, normalize the result
-				bloom.params[2] = 6.f * m_bloomStrength / float(BloomLevels);
-				bloom.source[0] = 1.f / float(sourceSize.x);
-				bloom.source[1] = 1.f / float(sourceSize.y);
-				bloom.source[2] = float(sourceSize.x);
-				bloom.source[3] = float(sourceSize.y);
-				bloom.clamp[0] = rect.x + 0.5f * bloom.source[0];
-				bloom.clamp[1] = rect.y + 0.5f * bloom.source[1];
-				bloom.clamp[2] = rect.x + rect.z - 0.5f * bloom.source[0];
-				bloom.clamp[3] = rect.y + rect.w - 0.5f * bloom.source[1];
-				regions[i] = { rect, &bloom };
+				constants[i] = makeBloomConstants(sourceSize, m_bloomStrength, BloomLevels, rect);
+				regions[i] = { rect, &constants[i] };
 			}
 			postPass(target, format, targetSize, source, shader, entry, layout, regions, rectCount,
 			         sizeof(BloomConstants), additive, targetView, sourceView);
@@ -1346,6 +1479,102 @@ void VulkanRenderer::renderBloom(ImageTarget & scene) {
 	} else {
 		std::vector<Vec4f> rects = sceneRegions();
 		runChain(rects.data(), rects.size(), scene.view, useStencilMask ? m_sceneStencilViews[0] : VK_NULL_HANDLE);
+	}
+
+}
+
+VkPipeline VulkanRenderer::getMobileBloomPipeline(VkShaderModule shader, const char * entry, bool additive) {
+
+	VkRenderPass renderPass = (shader && m_blitMultiviewVertexShader) ? getBloomRenderPass(additive) : VK_NULL_HANDLE;
+	if(!renderPass) {
+		return VK_NULL_HANDLE;
+	}
+
+	return getPostPipeline(shader, entry, m_bloomLayout, m_bloomFormat, additive, false, m_blitMultiviewVertexShader,
+	                       "vsBlitMultiview", renderPass, 0);
+}
+
+bool VulkanRenderer::hasMobileBloomPipelines() {
+	return getMobileBloomPipeline(m_bloomPrefilterArrayShader, "psBloomPrefilterArray", false) != VK_NULL_HANDLE
+	       && getMobileBloomPipeline(m_bloomDownsampleArrayShader, "psBloomDownsampleArray", false) != VK_NULL_HANDLE
+	       && getMobileBloomPipeline(m_bloomUpsampleArrayShader, "psBloomUpsampleArray", true) != VK_NULL_HANDLE;
+}
+
+bool VulkanRenderer::renderBloomMobile(ImageTarget & scene) {
+
+	// The scene only has the targets of the mobile bloom if the pipelines are available, see canUseMobileBloom()
+	if(!m_bloomTargets[0].image || m_sceneBloomLevels == 0 || scene.layers != 2 || !hasMobileBloomPipelines()) {
+		return false;
+	}
+
+	auto runPass = [&](ImageTarget & target, const Vec2i & targetSize, ImageTarget & source, const Vec2i & sourceSize,
+	                   VkShaderModule shader, const char * entry, bool additive) -> bool {
+		VkRenderPass renderPass = getBloomRenderPass(additive);
+		VkFramebuffer framebuffer = getStereoFramebuffer(renderPass, &target.view, 1, targetSize);
+		if(!framebuffer) {
+			return false;
+		}
+
+		endRendering();
+		transition(source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+		transition(target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+
+		BloomConstants bloom = makeBloomConstants(sourceSize, m_bloomStrength, m_sceneBloomLevels);
+
+		VkCommandBuffer commands = m_frames[m_frameIndex].commands;
+		VkRenderPassBeginInfo beginInfo = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+		beginInfo.renderPass = renderPass;
+		beginInfo.framebuffer = framebuffer;
+		beginInfo.renderArea = { { 0, 0 }, { uint32_t(targetSize.x), uint32_t(targetSize.y) } };
+		VkSubpassBeginInfo subpassBegin = { VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO };
+		subpassBegin.contents = VK_SUBPASS_CONTENTS_INLINE;
+		VkSubpassEndInfo subpassEnd = { VK_STRUCTURE_TYPE_SUBPASS_END_INFO };
+
+		m_cmdBeginRenderPass2(commands, &beginInfo, &subpassBegin);
+		bool drawn = drawPostPass(getMobileBloomPipeline(shader, entry, additive), m_bloomLayout, source.view, FullRect,
+		                          &bloom, sizeof(bloom), targetSize, FullRect);
+		if(drawn) {
+			vkCmdDraw(commands, 3, 1, 0, 0);
+		}
+		m_cmdEndRenderPass2(commands, &subpassEnd);
+		return drawn;
+	};
+
+	if(!runPass(m_bloomTargets[0], m_bloomSizes[0], scene, m_sceneSize, m_bloomPrefilterArrayShader,
+	            "psBloomPrefilterArray", false)) {
+		return false;
+	}
+	for(size_t i = 1; i < m_sceneBloomLevels; i++) {
+		if(!runPass(m_bloomTargets[i], m_bloomSizes[i], m_bloomTargets[i - 1], m_bloomSizes[i - 1],
+		            m_bloomDownsampleArrayShader, "psBloomDownsampleArray", false)) {
+			return false;
+		}
+	}
+	for(size_t i = m_sceneBloomLevels - 1; i > 0; i--) {
+		if(!runPass(m_bloomTargets[i - 1], m_bloomSizes[i - 1], m_bloomTargets[i], m_bloomSizes[i],
+		            m_bloomUpsampleArrayShader, "psBloomUpsampleArray", true)) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+void VulkanRenderer::compositeMobileBloomFallback(ImageTarget & scene) {
+
+	if(!m_bloomTargets[0].image || m_sceneBloomLevels == 0 || !m_bloomCompositeShader) {
+		return;
+	}
+
+	BloomConstants bloom = makeBloomConstants(m_bloomSizes[0], m_bloomStrength, m_sceneBloomLevels);
+
+	PostRegion region = { FullRect, &bloom };
+	for(uint32_t eye = 0; eye < scene.layers; eye++) {
+		VkImageView bloomView = (m_bloomTargets[0].layers > 1) ? m_bloomTargets[0].layerViews[eye]
+		                                                       : m_bloomTargets[0].view;
+		VkImageView sceneView = (scene.layers > 1) ? scene.layerViews[eye] : scene.view;
+		postPass(scene, m_colorFormat, m_sceneSize, m_bloomTargets[0], m_bloomCompositeShader, "psBloomComposite",
+		         m_bloomLayout, &region, 1, sizeof(BloomConstants), true, sceneView, bloomView);
 	}
 
 }
@@ -1434,7 +1663,8 @@ bool VulkanRenderer::runDirectGradingSubpass() {
 
 }
 
-bool VulkanRenderer::composeSceneToDirectMultiview(ImageTarget & scene, VkImage targetImage, bool hasFdm) {
+bool VulkanRenderer::composeSceneToDirectMultiview(ImageTarget & scene, VkImage targetImage, bool hasFdm,
+                                                   bool withBloom) {
 
 	arx_assert(scene.layers == 2);
 	if(!targetImage) {
@@ -1459,24 +1689,69 @@ bool VulkanRenderer::composeSceneToDirectMultiview(ImageTarget & scene, VkImage 
 			// A subsampled (foveated) image needs its density map, see registerRuntimeFoveationImage()
 			return false;
 		}
+		if(withBloom) {
+			compositeMobileBloomFallback(scene);
+		}
 		// No single-pass multiview compose (no VkRenderPass2, shaders, array view or framebuffer): draw each layer
 		return composeSceneToDirectEyes(scene, targetImage, targetImage, true);
+	}
+
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	const PostLayout * layout = &m_blitLayout;
+	if(withBloom && m_bloomTargets[0].image && m_sceneBloomLevels > 0) {
+		if(m_colorGrading != 0 && m_gradingBloomArrayShader) {
+			layout = &m_gradingBloomLayout;
+			pipeline = getPostPipeline(m_gradingBloomArrayShader, "psColorGradingBloomArray", m_gradingBloomLayout,
+			                           m_colorFormat, false, false, m_blitMultiviewVertexShader, "vsBlitMultiview",
+			                           renderPass, 0);
+		} else if(m_colorGrading == 0 && m_blitBloomArrayShader) {
+			layout = &m_blitBloomLayout;
+			pipeline = getPostPipeline(m_blitBloomArrayShader, "psBlitBloomArray", m_blitBloomLayout, m_colorFormat,
+			                           false, false, m_blitMultiviewVertexShader, "vsBlitMultiview", renderPass, 0);
+		}
+	}
+	// Without the fused pipeline add the bloom to the scene first, then compose it like without bloom
+	bool fuseBloom = (pipeline != VK_NULL_HANDLE);
+	if(withBloom && !fuseBloom) {
+		compositeMobileBloomFallback(scene);
 	}
 
 	beginFrame();
 	endRendering();
 
 	transition(scene, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+	if(fuseBloom) {
+		transition(m_bloomTargets[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+	}
 
-	VkPipeline pipeline = VK_NULL_HANDLE;
-	const PostLayout * layout = &m_blitLayout;
-	GradingConstants constants = {};
-	if(m_colorGrading != 0 && m_gradingArrayShader) {
-		constants = makeGradingConstants(m_colorGrading, m_stereoSize, false);
+	GradingConstants gradingConstants = {};
+	BloomConstants bloomConstants = {};
+	const void * firstConstants = nullptr;
+	size_t firstConstantsSize = 0;
+	const void * secondConstants = nullptr;
+	size_t secondConstantsSize = 0;
+	VkImageView bloomView = VK_NULL_HANDLE;
+
+	if(fuseBloom) {
+		bloomConstants = makeBloomConstants(m_bloomSizes[0], m_bloomStrength, m_sceneBloomLevels);
+		bloomView = m_bloomTargets[0].view;
+		firstConstants = &bloomConstants;
+		firstConstantsSize = sizeof(bloomConstants);
+
+		if(m_colorGrading != 0) {
+			gradingConstants = makeGradingConstants(m_colorGrading, m_stereoSize, false);
+			secondConstants = &gradingConstants;
+			secondConstantsSize = sizeof(gradingConstants);
+		}
+	} else if(m_colorGrading != 0 && m_gradingArrayShader) {
+		gradingConstants = makeGradingConstants(m_colorGrading, m_stereoSize, false);
+		firstConstants = &gradingConstants;
+		firstConstantsSize = sizeof(gradingConstants);
 		layout = &m_gradingLayout;
 		pipeline = getPostPipeline(m_gradingArrayShader, "psColorGradingArray", m_gradingLayout, m_colorFormat, false,
 		                           false, m_blitMultiviewVertexShader, "vsBlitMultiview", renderPass, 0);
 	} else {
+		layout = &m_blitLayout;
 		pipeline = getPostPipeline(m_blitArrayPixelShader, "psBlitArray", m_blitLayout, m_colorFormat, false, false,
 		                           m_blitMultiviewVertexShader, "vsBlitMultiview", renderPass, 0);
 	}
@@ -1491,8 +1766,8 @@ bool VulkanRenderer::composeSceneToDirectMultiview(ImageTarget & scene, VkImage 
 	VkSubpassEndInfo subpassEnd = { VK_STRUCTURE_TYPE_SUBPASS_END_INFO };
 
 	m_cmdBeginRenderPass2(commands, &beginInfo, &subpassBegin);
-	bool drawn = drawPostPass(pipeline, *layout, scene.view, FullRect, &constants, sizeof(constants), m_stereoSize,
-	                          FullRect);
+	bool drawn = drawPostPass(pipeline, *layout, scene.view, FullRect, firstConstants, firstConstantsSize,
+	                          m_stereoSize, FullRect, secondConstants, secondConstantsSize, bloomView);
 	if(drawn) {
 		vkCmdDraw(commands, 3, 1, 0, 0);
 	}
@@ -1615,13 +1890,21 @@ bool VulkanRenderer::finishStereoScene() {
 
 	ImageTarget & scene = m_sceneResolved.image ? m_sceneResolved : m_sceneColor;
 
+	bool fusedBloom = false;
 	if(m_bloom) {
-		renderBloom(scene);
+		if(m_sceneMobileBloom) {
+			fusedBloom = renderBloomMobile(scene);
+		} else {
+			renderBloom(scene);
+		}
 	}
 
 	// Compose directly into the OpenXR eye swapchain(s) when the desktop mirror is off (eliminates m_stereoOutput)
 	if(m_stereoDirectMultiview && m_stereoDirectEyes[0] != VK_NULL_HANDLE) {
-		return composeSceneToDirectMultiview(scene, m_stereoDirectEyes[0], m_stereoDirectFoveated);
+		return composeSceneToDirectMultiview(scene, m_stereoDirectEyes[0], m_stereoDirectFoveated, fusedBloom);
+	}
+	if(fusedBloom) {
+		compositeMobileBloomFallback(scene);
 	}
 	if(!m_stereoDirectMultiview && m_stereoDirectEyes[0] != VK_NULL_HANDLE
 	   && m_stereoDirectEyes[1] != VK_NULL_HANDLE) {

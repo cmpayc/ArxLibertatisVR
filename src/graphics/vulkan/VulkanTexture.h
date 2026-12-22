@@ -20,6 +20,8 @@
 #ifndef ARX_GRAPHICS_VULKAN_VULKANTEXTURE_H
 #define ARX_GRAPHICS_VULKAN_VULKANTEXTURE_H
 
+#include <string>
+
 #include <volk.h>
 #include <vk_mem_alloc.h>
 
@@ -68,7 +70,7 @@ public:
 	//! Slope and height of the texture brightness for normal and parallax mapping, VK_NULL_HANDLE if not generated
 	VkImageView reliefView() const { return m_reliefView; }
 
-	//! Generate the relief map if the texture can be used for normal mapping and does not have one yet
+	//! Load or generate the relief map if the texture can be used for normal mapping and does not have one yet
 	void updateReliefMap();
 	void releaseReliefMap();
 
@@ -81,6 +83,7 @@ public:
 private:
 
 	void releaseImage();
+	bool loadCompressedRelief(const res::path & filename);
 
 	VulkanRenderer * m_renderer;
 
@@ -91,6 +94,7 @@ private:
 	VkComponentMapping m_textureComponents;
 	Vec2i m_textureSize;
 	uint32_t m_textureLevels;
+	std::string m_albedoId; //!< Identifies the contents of a .ktx texture, a pre-baked relief map must have the same
 
 	VkImage m_relief;
 	VmaAllocation m_reliefAllocation;

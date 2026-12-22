@@ -443,6 +443,9 @@ public:
 	//! Set the strength of the bloom for the 3D scene in [0, 1], 0 disables it
 	virtual void setBloom(float strength) { ARX_UNUSED(strength); }
 	
+	//! \return true if this renderer supports foveated rendering of the 3D scene, but only without bloom
+	[[nodiscard]] virtual bool bloomDisablesFoveation() const { return false; }
+	
 	//! \return true if this renderer supports color grading for the 3D scene
 	[[nodiscard]] virtual bool supportsColorGrading() const { return false; }
 	

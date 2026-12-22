@@ -180,6 +180,7 @@ VulkanRenderer::VulkanRenderer()
 	, m_multiview(false)
 	, m_fragmentDensityMap(false)
 	, m_fragmentDensityMapDynamic(false)
+	, m_fragmentDensityMapNonSubsampled(false)
 	, m_features()
 	, m_queueFamily(0)
 	, m_device(VK_NULL_HANDLE)
@@ -629,6 +630,7 @@ bool VulkanRenderer::selectPhysicalDevice() {
 		bool multiview = (multiviewFeatures.multiview == VK_TRUE && multiviewProperties.maxMultiviewViewCount >= 2);
 		bool fdm = (fdmExtension && fdmFeatures.fragmentDensityMap == VK_TRUE);
 		bool fdmDynamic = (fdm && fdmFeatures.fragmentDensityMapDynamic == VK_TRUE);
+		bool fdmNonSubsampled = (fdm && fdmFeatures.fragmentDensityMapNonSubsampledImages == VK_TRUE);
 
 		uint32_t familyCount = 0;
 		vkGetPhysicalDeviceQueueFamilyProperties(device, &familyCount, nullptr);
@@ -662,6 +664,7 @@ bool VulkanRenderer::selectPhysicalDevice() {
 			m_multiview = multiview;
 			m_fragmentDensityMap = fdm;
 			m_fragmentDensityMapDynamic = fdmDynamic;
+			m_fragmentDensityMapNonSubsampled = fdmNonSubsampled;
 		}
 
 	}
@@ -710,6 +713,7 @@ bool VulkanRenderer::createDevice() {
 		= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_DENSITY_MAP_FEATURES_EXT };
 	fdmFeatures.fragmentDensityMap = m_fragmentDensityMap ? VK_TRUE : VK_FALSE;
 	fdmFeatures.fragmentDensityMapDynamic = m_fragmentDensityMapDynamic ? VK_TRUE : VK_FALSE;
+	fdmFeatures.fragmentDensityMapNonSubsampledImages = m_fragmentDensityMapNonSubsampled ? VK_TRUE : VK_FALSE;
 	VkPhysicalDeviceMultiviewFeatures multiviewFeatures
 		= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
 	multiviewFeatures.multiview = m_multiview ? VK_TRUE : VK_FALSE;
@@ -1223,8 +1227,30 @@ void VulkanRenderer::releaseSizeDependentResources() {
 
 }
 
+bool VulkanRenderer::canUseMobileBloom(bool multiview) {
+#ifdef __ANDROID__
+	// On Android, keep m_sceneDepth transient (avoiding ~47 MB MSAA D24S8 GMEM->DRAM store), mask the held book/note
+	// via the scene alpha channel, and run a 4-level quarter-res multiview bloom chain fused into final compose.
+	// The scene targets do not fit the desktop bloom then, so use that one if any of the mobile passes cannot be drawn.
+	return m_bloom && multiview && supportsRenderPass2() && hasMobileBloomPipelines();
+#else
+	ARX_UNUSED(multiview);
+	return false;
+#endif
+}
+
+bool VulkanRenderer::bloomDisablesFoveation() const {
+#ifdef __ANDROID__
+	// Bloom needs the offscreen scene pass, only foveated with non-subsampled images (see beginScene)
+	return m_fragmentDensityMap && !m_fragmentDensityMapNonSubsampled;
+#else
+	// No mobile bloom, see canUseMobileBloom()
+	return m_fragmentDensityMap;
+#endif
+}
+
 bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview,
-                                        StereoPassMode passMode, bool subsampled) {
+                                        StereoPassMode passMode, bool foveated, bool subsampled) {
 
 	releaseSceneTargets();
 
@@ -1252,9 +1278,11 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 		resolvedUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
 	}
 
-	// Only bloom samples the scene stencil (see setSceneEffectsExcluded); otherwise keep depth/stencil transient
+	bool mobileBloom = canUseMobileBloom(multiview);
+
+	// Only desktop bloom samples the scene stencil (see setSceneEffectsExcluded); otherwise keep depth/stencil transient
 	bool sampledStencil = false;
-	if(m_bloom && (passMode == StereoPassOffscreen || passMode == StereoPassDynamic)) {
+	if(m_bloom && !mobileBloom && (passMode == StereoPassOffscreen || passMode == StereoPassDynamic)) {
 		VkFormatProperties depthProperties;
 		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_depthFormat, &depthProperties);
 		sampledStencil = (depthProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
@@ -1298,17 +1326,23 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 			}
 		}
 	}
-	if(m_bloom && (passMode == StereoPassOffscreen || passMode == StereoPassDynamic) && !hasSceneStencilView()) {
+	if(m_bloom && !mobileBloom && (passMode == StereoPassOffscreen || passMode == StereoPassDynamic)
+	   && !hasSceneStencilView()) {
 		LogWarning << "Vulkan scene stencil cannot be sampled: the held book gets the effects";
 	}
 
-	// Bloom chain from half the scene size down (single-eye 2D chain when multiview, run sequentially per eye)
+	// Bloom chain: 4 quarter-res multiview levels on Android, or 6 half-res 2D levels on desktop
+	size_t bloomLevels = 0;
 	if(m_bloom) {
-		for(size_t i = 0; i < BloomLevels; i++) {
-			m_bloomSizes[i] = Vec2i(std::max<s32>(size.x >> (i + 1), 1), std::max<s32>(size.y >> (i + 1), 1));
+		bloomLevels = mobileBloom ? MobileBloomLevels : BloomLevels;
+		uint32_t bloomLayers = mobileBloom ? 2 : 1;
+		uint32_t baseShift = mobileBloom ? 2 : 1;
+		for(size_t i = 0; i < bloomLevels; i++) {
+			m_bloomSizes[i] = Vec2i(std::max<s32>(size.x >> (i + baseShift), 1),
+			                        std::max<s32>(size.y >> (i + baseShift), 1));
 			if(!createImageTarget(m_bloomTargets[i], m_bloomFormat,
 			                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-			                      VK_IMAGE_ASPECT_COLOR_BIT, m_bloomSizes[i], VK_SAMPLE_COUNT_1_BIT)) {
+			                      VK_IMAGE_ASPECT_COLOR_BIT, m_bloomSizes[i], VK_SAMPLE_COUNT_1_BIT, bloomLayers)) {
 				LogError << "Failed to create " << m_bloomSizes[i].x << "x" << m_bloomSizes[i].y
 				         << " Vulkan bloom target";
 				releaseSceneTargets();
@@ -1321,7 +1355,10 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 	m_sceneSamples = samples;
 	m_sceneMultiview = multiview;
 	m_scenePassMode = passMode;
+	m_sceneFoveated = foveated;
 	m_sceneSubsampled = subsampled;
+	m_sceneMobileBloom = mobileBloom;
+	m_sceneBloomLevels = bloomLevels;
 
 	if(multiview) {
 		const char * modeName = "offscreen";
@@ -1333,7 +1370,9 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 			modeName = "dynamic";
 		}
 		LogInfo << "Vulkan stereo scene: " << size.x << 'x' << size.y << "x2, " << int(samples) << "x MSAA, "
-		        << modeName << (subsampled ? ", foveated (FDM)" : "");
+		        << modeName
+		        << (foveated ? (subsampled ? ", foveated (FDM)" : ", foveated (FDM, non-subsampled)") : "")
+		        << (mobileBloom ? ", mobile bloom (4x quarter-res)" : "");
 	}
 
 	return true;
@@ -1372,7 +1411,10 @@ void VulkanRenderer::releaseSceneTargets() {
 	m_sceneSamples = VK_SAMPLE_COUNT_1_BIT;
 	m_sceneMultiview = false;
 	m_scenePassMode = StereoPassDynamic;
+	m_sceneFoveated = false;
 	m_sceneSubsampled = false;
+	m_sceneMobileBloom = false;
+	m_sceneBloomLevels = 0;
 
 }
 
@@ -1428,6 +1470,7 @@ void VulkanRenderer::beginScene() {
 	VkSampleCountFlagBits samples = m_msaaSamples;
 	bool multiview = false;
 	StereoPassMode passMode = StereoPassDynamic;
+	bool foveated = false;
 	bool subsampled = false;
 
 	if(!m_stereoViews.empty()) {
@@ -1465,9 +1508,18 @@ void VulkanRenderer::beginScene() {
 						   && getStereoRenderPass(directMode, samples, m_stereoDirectFoveated, false)
 						      != VK_NULL_HANDLE) {
 							passMode = directMode;
+							foveated = m_stereoDirectFoveated;
 							subsampled = m_stereoDirectFoveated;
 						}
 					}
+				}
+				if(passMode == StereoPassOffscreen && (!m_bloom || canUseMobileBloom(multiview))
+				   && m_stereoDirectMultiview && m_stereoDirectEyes[0] != VK_NULL_HANDLE && m_stereoDirectFoveated
+				   && m_sceneScale >= 1.f && m_fragmentDensityMapNonSubsampled
+				   && getRuntimeFdmImageView(m_stereoDirectEyes[0]) != VK_NULL_HANDLE
+				   && getStereoRenderPass(StereoPassOffscreen, samples, true, false) != VK_NULL_HANDLE) {
+					// Keep peripheral foveated shading on the 3D scene pass when mobile bloom runs offscreen
+					foveated = true;
 				}
 			}
 		} else {
@@ -1482,14 +1534,15 @@ void VulkanRenderer::beginScene() {
 		return;
 	}
 	if(size != m_sceneSize || samples != m_sceneSamples || multiview != m_sceneMultiview
-	   || passMode != m_scenePassMode || subsampled != m_sceneSubsampled
-	   || bool(m_bloomTargets[0].image) != m_bloom) {
-		if(!createSceneTargets(size, samples, multiview, passMode, subsampled)) {
+	   || passMode != m_scenePassMode || foveated != m_sceneFoveated || subsampled != m_sceneSubsampled
+	   || bool(m_bloomTargets[0].image) != m_bloom || canUseMobileBloom(multiview) != m_sceneMobileBloom) {
+		if(!createSceneTargets(size, samples, multiview, passMode, foveated, subsampled)) {
 			// Fall back to non-subsampled offscreen targets if direct / subsampled creation failed
 			if(passMode == StereoPassDirectResolve || passMode == StereoPassDirectGrading) {
 				passMode = StereoPassOffscreen;
+				foveated = false;
 				subsampled = false;
-				if(!createSceneTargets(size, samples, multiview, passMode, subsampled)) {
+				if(!createSceneTargets(size, samples, multiview, passMode, foveated, subsampled)) {
 					m_drawingScene = false;
 					return;
 				}
@@ -1804,16 +1857,17 @@ void VulkanRenderer::beginRendering() {
 		VkImageView fdmView = VK_NULL_HANDLE;
 		if(direct) {
 			swapchainView = getRuntimeArrayImageView(m_stereoDirectEyes[0]);
-			if(m_sceneSubsampled) {
-				fdmView = getRuntimeFdmImageView(m_stereoDirectEyes[0]);
-			}
-			if(!swapchainView || (m_sceneSubsampled && !fdmView)) {
-				return;
-			}
+		}
+		if(m_sceneFoveated && m_stereoDirectEyes[0] != VK_NULL_HANDLE) {
+			fdmView = getRuntimeFdmImageView(m_stereoDirectEyes[0]);
+		}
+		if(direct && (!swapchainView || (m_sceneFoveated && !fdmView))) {
+			return;
 		}
 
+		bool useFdm = m_sceneFoveated && (fdmView != VK_NULL_HANDLE);
 		bool storeStencil = (m_scenePassMode == StereoPassOffscreen && hasSceneStencilView());
-		VkRenderPass renderPass = getStereoRenderPass(m_scenePassMode, m_sceneSamples, m_sceneSubsampled, storeStencil);
+		VkRenderPass renderPass = getStereoRenderPass(m_scenePassMode, m_sceneSamples, useFdm, storeStencil);
 		VkFramebuffer framebuffer = VK_NULL_HANDLE;
 		if(renderPass) {
 			VkImageView attachments[5] = {};
@@ -1842,7 +1896,7 @@ void VulkanRenderer::beginRendering() {
 					attachments[attachmentCount++] = m_sceneResolved.view;
 				}
 			}
-			if(m_sceneSubsampled) {
+			if(useFdm) {
 				attachments[attachmentCount++] = fdmView;
 			}
 
@@ -1861,6 +1915,10 @@ void VulkanRenderer::beginRendering() {
 			VkClearValue clearValues[2] = {};
 			if(pending.color) {
 				clearValues[0].color = pending.colorValue;
+			}
+			if(m_sceneMobileBloom) {
+				// Alpha = 0 marks normal scene pixels eligible for bloom; held book/note writes alpha = 1
+				clearValues[0].color.float32[3] = 0.f;
 			}
 			clearValues[1].depthStencil = { pending.depth ? pending.depthValue : 1.f,
 			                                pending.stencil ? pending.stencilValue : 0u };
@@ -1889,6 +1947,7 @@ void VulkanRenderer::beginRendering() {
 			}
 
 			m_activeStereoRenderPass = renderPass;
+			m_activeStereoFoveated = useFdm;
 			m_activeStereoSubpass = 0;
 			m_activeStereoSubpassCount = (m_scenePassMode == StereoPassDirectGrading) ? 2u : 1u;
 			m_scenePassStarted = true;
@@ -1962,6 +2021,12 @@ void VulkanRenderer::beginRendering() {
 	if(pending.color) {
 		color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		color.clearValue.color = pending.colorValue;
+		if(m_inScene && m_sceneMobileBloom) {
+			color.clearValue.color.float32[3] = 0.f;
+		}
+	} else if(m_inScene && m_sceneMobileBloom) {
+		color.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		color.clearValue.color = { { 0.f, 0.f, 0.f, 0.f } };
 	} else if(colorTransient || colorOldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
 		color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 	} else {
@@ -2031,6 +2096,7 @@ void VulkanRenderer::endRendering() {
 		}
 		m_cmdEndRenderPass2(commands, &subpassEnd);
 		m_activeStereoRenderPass = VK_NULL_HANDLE;
+		m_activeStereoFoveated = false;
 		m_activeStereoSubpass = 0;
 		m_activeStereoSubpassCount = 0;
 	} else {
@@ -2083,7 +2149,11 @@ void VulkanRenderer::initialize() {
 	LogInfo << " ├─ MSAA: " << int(m_msaaSamples) << "x, VR scene " << int(m_stereoSamples) << "x"
 	        << (m_multiview ? ", multiview" : "")
 	        << (supportsRenderPass2() ? ", renderpass2" : "")
-	        << (m_fragmentDensityMap ? (m_fragmentDensityMapDynamic ? ", FDM (dynamic)" : ", FDM (fixed)") : "");
+	        << (m_fragmentDensityMap
+	            ? (m_fragmentDensityMapDynamic
+	               ? (m_fragmentDensityMapNonSubsampled ? ", FDM (dynamic, non-subsampled)" : ", FDM (dynamic)")
+	               : (m_fragmentDensityMapNonSubsampled ? ", FDM (fixed, non-subsampled)" : ", FDM (fixed)"))
+	            : "");
 	LogInfo << " └─ VRAM: " << (totalVRAM / 1024 / 1024) << " MiB";
 	CrashHandler::setVariable("VRAM size", totalVRAM);
 
@@ -2277,7 +2347,8 @@ void VulkanRenderer::Clear(BufferFlags bufferFlags, Color clearColor, float clea
 		VkClearAttachment & attachment = attachments[count++];
 		attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		attachment.colorAttachment = 0;
-		attachment.clearValue.color = { { color.r, color.g, color.b, color.a } };
+		attachment.clearValue.color = { { color.r, color.g, color.b,
+		                                  (m_inScene && m_sceneMobileBloom) ? 0.f : color.a } };
 	}
 	if(bufferFlags & DepthBuffer) {
 		VkClearAttachment & attachment = attachments[count++];

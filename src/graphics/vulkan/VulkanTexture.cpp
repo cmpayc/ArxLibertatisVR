@@ -23,6 +23,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "graphics/Math.h"
@@ -331,16 +332,57 @@ uint32_t readU32LE(const char * ptr) {
 	return value;
 }
 
-} // anonymous namespace
+struct KtxMipSlice {
+	size_t srcOffset;
+	VkDeviceSize dstOffset;
+	uint32_t size;
+	uint32_t width;
+	uint32_t height;
+};
 
-bool VulkanTexture::loadCompressed(const res::path & filename) {
+struct ParsedKtxAstc {
+	std::string buffer;
+	VkFormat format = VK_FORMAT_UNDEFINED;
+	uint32_t width = 0;
+	uint32_t height = 0;
+	uint32_t levels = 0;
+	bool hasAlpha = false;
+	VkDeviceSize totalBytes = 0;
+	std::vector<KtxMipSlice> slices;
+	std::string albedoId; //!< See KtxAlbedoIdKey, empty if the file has none
+};
 
-	if(!m_renderer || !m_renderer->supportsASTC()) {
-		return false;
+/*!
+ * Key of the KTX metadata entry that scripts/optimize-quest3-textures.py writes with the same value into a texture and
+ * the relief map baked from it, to recognize relief maps that belong to another version of the texture
+ */
+constexpr std::string_view KtxAlbedoIdKey = "ArxAlbedoId";
+
+//! Find a string in the key-value data of a KTX file: 32-bit size, key, NUL, value (with NUL), padding to 4 bytes
+std::string_view findKtxValue(std::string_view data, std::string_view key) {
+
+	while(data.size() >= 4) {
+		size_t size = readU32LE(data.data());
+		data.remove_prefix(4);
+		if(size > data.size()) {
+			break;
+		}
+		std::string_view entry = data.substr(0, size);
+		size_t separator = entry.find('\0');
+		if(separator != std::string_view::npos && entry.substr(0, separator) == key) {
+			std::string_view value = entry.substr(separator + 1);
+			return value.substr(0, value.find('\0'));
+		}
+		data.remove_prefix(std::min(size + ((4 - (size & 3u)) & 3u), data.size()));
 	}
 
-	std::string buffer = g_resources->read(filename);
-	if(buffer.size() < 64) {
+	return {};
+}
+
+bool parseKtx1Astc(const res::path & filename, uint32_t maxDim, bool wantMipmaps, ParsedKtxAstc & out) {
+
+	out.buffer = g_resources->read(filename);
+	if(out.buffer.size() < 64) {
 		LogError << "Invalid KTX texture (too small): " << filename;
 		return false;
 	}
@@ -348,12 +390,12 @@ bool VulkanTexture::loadCompressed(const res::path & filename) {
 	static constexpr u8 KtxIdentifier[12] = {
 		0xAB, 0x4B, 0x54, 0x58, 0x20, 0x31, 0x31, 0xBB, 0x0D, 0x0A, 0x1A, 0x0A
 	};
-	if(std::memcmp(buffer.data(), KtxIdentifier, sizeof(KtxIdentifier)) != 0) {
+	if(std::memcmp(out.buffer.data(), KtxIdentifier, sizeof(KtxIdentifier)) != 0) {
 		LogError << "Invalid KTX magic header: " << filename;
 		return false;
 	}
 
-	const char * hdr = buffer.data() + 12;
+	const char * hdr = out.buffer.data() + 12;
 	uint32_t endianness            = readU32LE(hdr + 0);
 	uint32_t glType                = readU32LE(hdr + 4);
 	uint32_t glFormat              = readU32LE(hdr + 12);
@@ -375,7 +417,6 @@ bool VulkanTexture::loadCompressed(const res::path & filename) {
 		return false;
 	}
 
-	uint32_t maxDim = m_renderer->maxImageDimension2D();
 	if(maxDim == 0 || maxDim > uint32_t(std::numeric_limits<s32>::max())) {
 		maxDim = uint32_t(std::numeric_limits<s32>::max());
 	}
@@ -391,33 +432,27 @@ bool VulkanTexture::loadCompressed(const res::path & filename) {
 		return false;
 	}
 
-	if(size_t(bytesOfKeyValueData) > buffer.size() - 64) {
+	if(size_t(bytesOfKeyValueData) > out.buffer.size() - 64) {
 		LogError << "Truncated KTX key-value data in " << filename;
 		return false;
 	}
+	out.albedoId = findKtxValue(std::string_view(out.buffer).substr(64, bytesOfKeyValueData), KtxAlbedoIdKey);
 	size_t offset = 64 + size_t(bytesOfKeyValueData);
 
 	uint32_t fileLevels = std::max(numberOfMipmapLevels, uint32_t(1));
 	uint32_t maxLevels = vulkanMipLevels(pixelWidth, pixelHeight);
-	uint32_t levels = hasMipmaps() ? std::min(fileLevels, maxLevels) : 1;
+	uint32_t levels = wantMipmaps ? std::min(fileLevels, maxLevels) : 1;
 
-	struct MipSlice {
-		size_t srcOffset;
-		VkDeviceSize dstOffset;
-		uint32_t size;
-		uint32_t width;
-		uint32_t height;
-	};
-	std::vector<MipSlice> slices;
-	slices.reserve(levels);
+	out.slices.clear();
+	out.slices.reserve(levels);
 	VkDeviceSize totalBytes = 0;
 
 	for(uint32_t level = 0; level < levels; level++) {
-		if(buffer.size() - offset < 4) {
+		if(out.buffer.size() - offset < 4) {
 			LogError << "Truncated KTX mip header in " << filename;
 			return false;
 		}
-		uint32_t imageSize = readU32LE(buffer.data() + offset);
+		uint32_t imageSize = readU32LE(out.buffer.data() + offset);
 		offset += 4;
 
 		uint32_t mipWidth = std::max(pixelWidth >> level, uint32_t(1));
@@ -426,38 +461,41 @@ bool VulkanTexture::loadCompressed(const res::path & filename) {
 		uint32_t blocksY = uint32_t((uint64_t(mipHeight) + astc.blockHeight - 1) / astc.blockHeight);
 		uint64_t expectedBytes = uint64_t(blocksX) * blocksY * 16u;
 
-		if(imageSize != expectedBytes || size_t(imageSize) > buffer.size() - offset) {
+		if(imageSize != expectedBytes || size_t(imageSize) > out.buffer.size() - offset) {
 			LogError << "Invalid KTX mip " << level << " size in " << filename;
 			return false;
 		}
 
-		slices.push_back({ offset, totalBytes, imageSize, mipWidth, mipHeight });
+		out.slices.push_back({ offset, totalBytes, imageSize, mipWidth, mipHeight });
 		totalBytes += imageSize;
 		offset += size_t(imageSize);
 		size_t pad = (4 - (imageSize & 3u)) & 3u;
-		if(pad > buffer.size() - offset) {
-			offset = buffer.size();
+		if(pad > out.buffer.size() - offset) {
+			offset = out.buffer.size();
 		} else {
 			offset += pad;
 		}
 	}
 
-	bool hasAlphaChannel = (glBaseInternalFormat == 0x1908u); // GL_RGBA vs GL_RGB
-	m_format = hasAlphaChannel ? Image::Format_R8G8B8A8 : Image::Format_R8G8B8;
-	m_size = Vec2i(s32(pixelWidth), s32(pixelHeight));
+	out.format = astc.format;
+	out.width = pixelWidth;
+	out.height = pixelHeight;
+	out.levels = levels;
+	out.hasAlpha = (glBaseInternalFormat == 0x1908u); // GL_RGBA vs GL_RGB
+	out.totalBytes = totalBytes;
+	return true;
+}
 
-	if(!create()) {
-		return false;
-	}
-
-	releaseImage();
+bool uploadKtx1Astc(VulkanRenderer * renderer, const res::path & filename, const ParsedKtxAstc & ktx,
+                    VkImage & outImage, VmaAllocation & outAllocation, VkImageView & outView,
+                    VkComponentMapping & outComponents) {
 
 	VkImageCreateInfo info = {};
 	info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 	info.imageType = VK_IMAGE_TYPE_2D;
-	info.format = astc.format;
-	info.extent = { pixelWidth, pixelHeight, 1 };
-	info.mipLevels = levels;
+	info.format = ktx.format;
+	info.extent = { ktx.width, ktx.height, 1 };
+	info.mipLevels = ktx.levels;
 	info.arrayLayers = 1;
 	info.samples = VK_SAMPLE_COUNT_1_BIT;
 	info.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -465,48 +503,50 @@ bool VulkanTexture::loadCompressed(const res::path & filename) {
 	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-	VmaAllocationCreateInfo allocation = {};
-	allocation.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	VmaAllocationCreateInfo allocationInfo = {};
+	allocationInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 
-	VkResult result = vmaCreateImage(m_renderer->allocator(), &info, &allocation, &m_texture, &m_allocation, nullptr);
-	if(result != VK_SUCCESS) {
-		LogError << "Failed to create " << pixelWidth << "x" << pixelHeight << " ASTC Vulkan texture " << filename;
-		m_texture = VK_NULL_HANDLE;
-		m_allocation = VK_NULL_HANDLE;
+	VkImage image = VK_NULL_HANDLE;
+	VmaAllocation allocation = VK_NULL_HANDLE;
+	if(vmaCreateImage(renderer->allocator(), &info, &allocationInfo, &image, &allocation, nullptr) != VK_SUCCESS) {
+		LogError << "Failed to create " << ktx.width << "x" << ktx.height << " ASTC Vulkan texture " << filename;
 		return false;
 	}
 
-	VkImageViewCreateInfo view = {};
-	view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-	view.image = m_texture;
-	view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-	view.format = astc.format;
-	view.components = hasAlphaChannel
+	VkComponentMapping components = ktx.hasAlpha
 		? VkComponentMapping{ VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
 		                      VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY }
 		: VkComponentMapping{ VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
 		                      VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_ONE };
-	view.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, 1 };
-	if(vkCreateImageView(m_renderer->device(), &view, nullptr, &m_view) != VK_SUCCESS) {
+
+	VkImageViewCreateInfo viewInfo = {};
+	viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	viewInfo.image = image;
+	viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	viewInfo.format = ktx.format;
+	viewInfo.components = components;
+	viewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, ktx.levels, 0, 1 };
+	VkImageView view = VK_NULL_HANDLE;
+	if(vkCreateImageView(renderer->device(), &viewInfo, nullptr, &view) != VK_SUCCESS) {
 		LogError << "Failed to create ASTC Vulkan texture view for " << filename;
-		m_view = VK_NULL_HANDLE;
-		releaseImage();
+		vmaDestroyImage(renderer->allocator(), image, allocation);
 		return false;
 	}
 
 	VkBuffer staging = VK_NULL_HANDLE;
-	void * data = m_renderer->createStagingBuffer(totalBytes, staging);
+	void * data = renderer->createStagingBuffer(ktx.totalBytes, staging);
 	if(!data) {
-		releaseImage();
+		vkDestroyImageView(renderer->device(), view, nullptr);
+		vmaDestroyImage(renderer->allocator(), image, allocation);
 		return false;
 	}
 
 	std::vector<VkBufferImageCopy> regions;
-	regions.reserve(levels);
+	regions.reserve(ktx.levels);
 	u8 * dstBase = static_cast<u8 *>(data);
-	for(uint32_t level = 0; level < levels; level++) {
-		const MipSlice & slice = slices[level];
-		std::memcpy(dstBase + slice.dstOffset, buffer.data() + slice.srcOffset, slice.size);
+	for(uint32_t level = 0; level < ktx.levels; level++) {
+		const KtxMipSlice & slice = ktx.slices[level];
+		std::memcpy(dstBase + slice.dstOffset, ktx.buffer.data() + slice.srcOffset, slice.size);
 
 		VkBufferImageCopy copy = {};
 		copy.bufferOffset = slice.dstOffset;
@@ -515,28 +555,112 @@ bool VulkanTexture::loadCompressed(const res::path & filename) {
 		regions.push_back(copy);
 	}
 
-	VkCommandBuffer commands = m_renderer->beginUpload();
+	VkCommandBuffer commands = renderer->beginUpload();
 
-	imageBarrier(commands, m_texture, 0, levels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+	imageBarrier(commands, image, 0, ktx.levels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 	             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
-	vkCmdCopyBufferToImage(commands, staging, m_texture, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+	vkCmdCopyBufferToImage(commands, staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 	                       uint32_t(regions.size()), regions.data());
 
-	imageBarrier(commands, m_texture, 0, levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+	imageBarrier(commands, image, 0, ktx.levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
 	             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
 	             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 
-	m_textureFormat = astc.format;
-	m_textureComponents = view.components;
+	outImage = image;
+	outAllocation = allocation;
+	outView = view;
+	outComponents = components;
+	return true;
+}
+
+} // anonymous namespace
+
+bool VulkanTexture::loadCompressed(const res::path & filename) {
+
+	if(!m_renderer || !m_renderer->supportsASTC()) {
+		return false;
+	}
+
+	ParsedKtxAstc ktx;
+	if(!parseKtx1Astc(filename, m_renderer->maxImageDimension2D(), hasMipmaps(), ktx)) {
+		return false;
+	}
+
+	m_format = ktx.hasAlpha ? Image::Format_R8G8B8A8 : Image::Format_R8G8B8;
+	m_size = Vec2i(s32(ktx.width), s32(ktx.height));
+
+	if(!create()) {
+		return false;
+	}
+
+	releaseImage();
+
+	VkComponentMapping components = {};
+	if(!uploadKtx1Astc(m_renderer, filename, ktx, m_texture, m_allocation, m_view, components)) {
+		return false;
+	}
+
+	m_textureFormat = ktx.format;
+	m_textureComponents = components;
 	m_textureSize = m_size;
-	m_textureLevels = levels;
+	m_textureLevels = ktx.levels;
+	m_albedoId = ktx.albedoId;
 
 	static bool loggedFirstASTC = false;
 	if(!loggedFirstASTC) {
 		loggedFirstASTC = true;
-		LogInfo << "Vulkan: loaded ASTC .ktx texture " << filename << " (" << pixelWidth << "x" << pixelHeight
-		        << ", " << levels << " mips, " << (hasAlphaChannel ? "RGBA" : "RGB") << ")";
+		LogInfo << "Vulkan: loaded ASTC .ktx texture " << filename << " (" << ktx.width << "x" << ktx.height
+		        << ", " << ktx.levels << " mips, " << (ktx.hasAlpha ? "RGBA" : "RGB") << ")";
+	}
+
+	return true;
+
+}
+
+bool VulkanTexture::loadCompressedRelief(const res::path & filename) {
+
+	if(!m_renderer || !m_renderer->supportsASTC()) {
+		return false;
+	}
+
+	auto logMismatch = [&]() {
+		// A texture pack can replace the texture but not the relief map of another pack
+		static bool loggedFirstMismatch = false;
+		if(!loggedFirstMismatch) {
+			loggedFirstMismatch = true;
+			LogWarning << "Pre-baked ASTC relief map " << filename << " was made for another version of "
+			           << getFileName() << ", falling back to GPU generation (only logged once)";
+		}
+	};
+
+	if(m_albedoId.empty()) {
+		logMismatch();
+		return false;
+	}
+
+	ParsedKtxAstc ktx;
+	if(!parseKtx1Astc(filename, m_renderer->maxImageDimension2D(), true, ktx)) {
+		LogWarning << "Failed to load pre-baked ASTC relief map " << filename << ", falling back to GPU generation";
+		return false;
+	}
+
+	if(ktx.albedoId.empty() || ktx.albedoId != m_albedoId) {
+		logMismatch();
+		return false;
+	}
+
+	VkComponentMapping components = {};
+	if(!uploadKtx1Astc(m_renderer, filename, ktx, m_relief, m_reliefAllocation, m_reliefView, components)) {
+		LogWarning << "Failed to load pre-baked ASTC relief map " << filename << ", falling back to GPU generation";
+		return false;
+	}
+
+	static bool loggedFirstReliefASTC = false;
+	if(!loggedFirstReliefASTC) {
+		loggedFirstReliefASTC = true;
+		LogInfo << "Vulkan: loaded pre-baked ASTC .ktx relief map " << filename << " (" << ktx.width << "x"
+		        << ktx.height << ", " << ktx.levels << " mips)";
 	}
 
 	return true;
@@ -549,6 +673,16 @@ void VulkanTexture::updateReliefMap() {
 	if(m_reliefView || m_reliefFailed || !m_view || m_textureLevels <= 1
 	   || !m_renderer || !m_renderer->reliefMapsEnabled()) {
 		return;
+	}
+
+	// Relief maps are only baked for .ktx textures, one next to an uncompressed texture was made for another one
+	if(getFileName().ext() == ".ktx") {
+		res::path reliefPath = getFileName();
+		// Not set_ext(), which only allows a single dot
+		reliefPath.remove_ext().append(".relief.ktx");
+		if(g_resources->getFile(reliefPath) != nullptr && loadCompressedRelief(reliefPath)) {
+			return;
+		}
 	}
 
 	m_renderer->createReliefMap(m_texture, m_view, m_textureFormat, m_textureComponents, m_textureLevels,
@@ -650,6 +784,7 @@ void recordVulkanMipmaps(VkCommandBuffer commands, VkImage image, uint32_t width
 void VulkanTexture::releaseImage() {
 
 	releaseReliefMap();
+	m_albedoId.clear();
 
 	if(!m_texture || !m_renderer) {
 		return;
