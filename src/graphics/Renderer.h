@@ -376,6 +376,9 @@ public:
 	virtual void setMaxAnisotropy(float value) = 0;
 	
 	[[nodiscard]] virtual AlphaCutoutAntialising getMaxSupportedAlphaCutoutAntialiasing() const = 0;
+
+	//! \return true if the renderer supports hardware-compressed ASTC (.ktx) textures
+	[[nodiscard]] virtual bool supportsASTC() const { return false; }
 	
 	[[nodiscard]] virtual std::unique_ptr<VertexBuffer<TexturedVertex>> createVertexBufferTL(size_t capacity, BufferUsage usage) = 0;
 	[[nodiscard]] virtual std::unique_ptr<VertexBuffer<SMY_VERTEX>> createVertexBuffer(size_t capacity, BufferUsage usage) = 0;
@@ -439,6 +442,9 @@ public:
 	
 	//! Set the strength of the bloom for the 3D scene in [0, 1], 0 disables it
 	virtual void setBloom(float strength) { ARX_UNUSED(strength); }
+	
+	//! \return true if this renderer supports foveated rendering of the 3D scene, but only without bloom
+	[[nodiscard]] virtual bool bloomDisablesFoveation() const { return false; }
 	
 	//! \return true if this renderer supports color grading for the 3D scene
 	[[nodiscard]] virtual bool supportsColorGrading() const { return false; }
@@ -509,6 +515,15 @@ public:
 	
 	//! Mark the following triangle lists as model batches that may be tessellated, until reset
 	virtual void setModelTessellation(bool enabled) { ARX_UNUSED(enabled); }
+
+	//! \return true if the renderer uses per-vertex previous clip positions for motion vectors
+	[[nodiscard]] virtual bool needsMotionVectors() const { return false; }
+
+	//! \return true if the renderer uses per-vertex model normals for lighting, reflections, shadows or tessellation
+	[[nodiscard]] virtual bool needsModelNormals() const { return false; }
+
+	//! Persist any newly compiled GPU pipeline cache to disk on the game thread
+	virtual void savePipelineCache() { }
 	
 	/*!
 	 * Set the lights for per-pixel lighting of world vertices with a non-zero normal.

@@ -172,6 +172,13 @@ void PrecalcDynamicLighting(const Vec3f & camPos, float camDepth);
 //! Pass the lights from \ref PrecalcDynamicLighting() to the renderer if it lights world geometry per pixel
 void UploadPixelLights();
 
+#ifdef __ANDROID__
+//! Upload the subset of per-pixel lights intersecting a room, capped for mobile GPUs
+void UploadRoomPixelLights(RoomHandle room);
+//! Restore the camera-culled per-pixel lights after per-room world rendering (for entities and water)
+void RestoreScenePixelLights();
+#endif
+
 //! Choose the lights near the camera that cast dynamic shadows and pass them to the renderer
 void UploadShadowLights();
 

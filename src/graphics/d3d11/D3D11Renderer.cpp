@@ -184,7 +184,7 @@ const float ReflectionDistance = 2000.f;
 
 struct LightConstants {
 	s32 count[4];
-	// Per light: position + fall start, color * intensity + fall end
+	// Per light: position + fall end, color * intensity + 1 / (fall end - fall start)
 	float lights[MaxPixelLights * 2][4];
 };
 
@@ -3055,11 +3055,11 @@ void D3D11Renderer::setPixelLights(const PixelLight * lights, size_t count) {
 		a[0] = light.position.x;
 		a[1] = light.position.y;
 		a[2] = light.position.z;
-		a[3] = light.fallStart;
+		a[3] = light.fallEnd;
 		b[0] = light.color.r * light.intensity;
 		b[1] = light.color.g * light.intensity;
 		b[2] = light.color.b * light.intensity;
-		b[3] = light.fallEnd;
+		b[3] = 1.f / std::max(light.fallEnd - light.fallStart, 0.0001f);
 	}
 	
 	m_context->UpdateSubresource(m_lightConstants.Get(), 0, nullptr, &constants, 0, 0);

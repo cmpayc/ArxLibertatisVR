@@ -131,6 +131,7 @@ private:
 public:
 
 	[[nodiscard]] bool isFrameActive() const { return m_frameActive; }
+	[[nodiscard]] bool supportsSharpening() const { return m_layerSettingsSupported; }
 	[[nodiscard]] Vec2i getEyeSize() const { return m_eyeSize; }
 	//! Timestamp shared by the located head and controller poses, for motion history.
 	[[nodiscard]] XrTime getTrackingTime() const { return m_displayTime; }
@@ -338,6 +339,11 @@ private:
 	int m_sessionFailures = 0; //!< Failed attempts to create a session with the current instance
 
 	std::array<EyeSwapchain, EyeCount> m_swapchains;
+	bool m_multiviewSwapchain = false; //!< Single 2-layer OpenXR eye swapchain in m_swapchains[0]
+	bool m_foveationSupported = false; //!< XR_FB_foveation* + XR_FB_swapchain_update_state enabled
+	bool m_layerSettingsSupported = false; //!< XR_FB_composition_layer_settings: sharpening by the compositor
+	bool m_foveatedSwapchain = false; //!< Eye swapchain created with XR_FB_foveation FDM
+	bool m_directStereoActive = false; //!< Multiview eye swapchain acquired before beginStereo() for direct rendering
 	std::array<XrView, EyeCount> m_views;
 	std::array<XrCompositionLayerProjectionView, EyeCount> m_layerViews;
 	Vec2i m_eyeSize;
@@ -477,6 +483,7 @@ private:
 	bool m_frameActive;
 	bool m_shouldRender;
 	bool m_rendered;
+	bool m_eyeCopyFailed; //!< An eye image was not acquired or written this frame: no projection layer, see endFrame()
 
 	std::string m_runtimeName;
 	std::string m_systemName;

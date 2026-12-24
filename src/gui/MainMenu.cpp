@@ -1836,6 +1836,23 @@ public:
 			addCenter(std::move(cb));
 		}
 
+		#ifdef __ANDROID__
+		{
+			// Sharpening by the compositor of the headset, applies immediately
+			std::string_view label = getLocalised("system_menus_options_vr_sharpening", "Sharpening");
+			auto cb = std::make_unique<CycleTextWidget>(sliderSize(), hFontMenu, label);
+			cb->addEntry(getLocalised("system_menus_options_vr_sharpening_off", "Off"));
+			cb->addEntry(getLocalised("system_menus_options_vr_sharpening_normal", "Normal"));
+			cb->addEntry(getLocalised("system_menus_options_vr_sharpening_quality", "High quality"));
+			cb->setValue(config.vr.sharpening);
+			cb->valueChanged = [](int pos, std::string_view /* string */) noexcept {
+				config.vr.sharpening = pos;
+			};
+			cb->setEnabled(g_vr && g_vr->supportsSharpening());
+			addCenter(std::move(cb));
+		}
+		#endif
+
 		// Standalone headsets (Android) are played with the controllers only
 		#ifndef __ANDROID__
 		{

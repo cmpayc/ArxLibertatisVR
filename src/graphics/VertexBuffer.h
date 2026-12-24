@@ -72,9 +72,19 @@ public:
 	size_t capacity() const { return m_capacity; }
 	
 	virtual void setData(const Vertex * vertices, size_t count, size_t offset = 0, BufferFlags flags = 0) = 0;
+	//! Upload and immediately draw a single slice (streaming backends may bypass CPU shadow buffers)
+	virtual void drawData(Renderer::Primitive primitive, const Vertex * vertices, size_t count,
+	                      size_t offset = 0, BufferFlags flags = 0) {
+		setData(vertices, count, offset, flags);
+		draw(primitive, count, offset);
+	}
 	
 	virtual Vertex * lock(BufferFlags flags = 0, size_t offset = 0, size_t count = size_t(-1)) = 0;
 	virtual void unlock() = 0;
+	//! True if the pointer returned by lock() points to readable CPU memory (safe to compare before writing)
+	virtual bool isReadableOnLock() const { return false; }
+	//! Unlock without invalidating the GPU copy when the caller verified no vertex data changed
+	virtual void unlockUnchanged() { unlock(); }
 	
 	virtual void draw(Renderer::Primitive primitive, size_t count, size_t offset = 0) const = 0;
 	virtual void drawIndexed(Renderer::Primitive primitive, size_t count, size_t offset, const unsigned short * indices, size_t nbindices) const = 0;
@@ -126,8 +136,7 @@ public:
 		
 		size_t dst_offset = (pos + num > m_buffer->capacity()) ? 0 : pos;
 		
-		m_buffer->setData(src, num, dst_offset, dst_offset ? NoOverwrite : DiscardBuffer);
-		m_buffer->draw(primitive, num, dst_offset);
+		m_buffer->drawData(primitive, src, num, dst_offset, dst_offset ? NoOverwrite : DiscardBuffer);
 		
 		pos = dst_offset + num;
 		src += num, count -= num;
@@ -142,8 +151,7 @@ public:
 				do {
 					num = std::min(count, m_buffer->capacity());
 					num -= num % 3;
-					m_buffer->setData(src, num, 0, DiscardBuffer);
-					m_buffer->draw(primitive, num);
+					m_buffer->drawData(primitive, src, num, 0, DiscardBuffer);
 					src += num, count -= num, pos = num;
 				} while(count);
 				break;
@@ -157,8 +165,7 @@ public:
 						// Draw an even number of triangles so we don't flip front and back faces between draw calls.
 						num -= num & 1;
 					}
-					m_buffer->setData(src, num, 0, DiscardBuffer);
-					m_buffer->draw(primitive, num);
+					m_buffer->drawData(primitive, src, num, 0, DiscardBuffer);
 					src += num, count -= num, pos = num;
 				} while(count);
 				break;
@@ -179,8 +186,7 @@ public:
 			case Renderer::LineList: {
 				do {
 					num = std::min(count, m_buffer->capacity()) & ~1;
-					m_buffer->setData(src, num, 0, DiscardBuffer);
-					m_buffer->draw(primitive, num);
+					m_buffer->drawData(primitive, src, num, 0, DiscardBuffer);
 					src += num, count -= num, pos = num;
 				} while(count);
 				break;
@@ -190,8 +196,7 @@ public:
 				do {
 					count += 1, src -= 1;
 					num = std::min(count, m_buffer->capacity());
-					m_buffer->setData(src, num, 0, DiscardBuffer);
-					m_buffer->draw(primitive, num);
+					m_buffer->drawData(primitive, src, num, 0, DiscardBuffer);
 					src += num, count -= num, pos = num;
 				} while(count);
 				break;

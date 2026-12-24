@@ -56,8 +56,8 @@ uint32_t toVulkanVersion(XrVersion version) {
 
 /*!
  * OpenXR with the Vulkan renderer (XR_KHR_vulkan_enable2): the runtime creates the Vulkan instance and device of the
- * renderer, which draws the eyes side by side into its scene targets with all effects, like the Direct3D 11 backend.
- * The result is copied into the eye images.
+ * renderer, which renders stereo eyes via VK_KHR_multiview into 2-layer array targets (falling back to side-by-side
+ * stereo if multiview is unavailable) with all effects, then blits the result into the OpenXR eye swapchain image(s).
  */
 class VRGraphicsVulkan final : public VRGraphics, public vulkan::ExternalDevice {
 
@@ -71,14 +71,32 @@ public:
 	const char * getExtension() const override { return XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME; }
 	bool isDirect3D11() const override { return false; }
 	bool isVulkan() const override { return true; }
-	//! The images are drawn into through a view with the renderer's (non-sRGB) format, see copyToRuntimeImage()
+	bool defersSwapchainRelease() const override { return true; }
+	void submitFrame() override;
+	bool usesMultiviewSwapchain() const override;
+	void setMultiviewSwapchain(bool enabled) override { m_multiviewSwapchain = enabled; }
+	bool supportsDirectStereo() const override;
+	bool supportsFoveation() const override;
+	const char * getFoveationExtension() const override { return XR_FB_FOVEATION_VULKAN_EXTENSION_NAME; }
+	bool supportsDynamicFoveation() const override;
+	bool enumerateFoveatedImages(XrSwapchain swapchain, std::vector<u64> & images, bool dynamic,
+	                             Vec2i & fdmSize) override;
+	void setDirectStereoImages(u64 eye0, u64 eye1, bool foveated) override;
+	void abortStereo() override;
+	//! The images are drawn into through a view with the renderer's (non-sRGB) format, see drawToRuntimeImage()
 	XrSwapchainUsageFlags getExtraSwapchainUsage() const override { return XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT; }
+	//! Eye swapchains are drawn into via a graphics pass (never vkCmdCopyImage), omitting TRANSFER_DST_BIT: if the
+	//! renderer cannot create a view of an eye image, copyEyeToImage() fails and the frame skips the projection layer
+	XrSwapchainUsageFlags getEyeSwapchainUsage() const override {
+		return XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | getExtraSwapchainUsage();
+	}
 
 	bool checkRequirements(XrInstance instance, XrSystemId system) override;
 	const void * getSessionBinding(XrInstance instance, XrSystemId system) override;
 
 	s64 selectColorFormat(const std::vector<s64> & formats) const override;
 	bool enumerateImages(XrSwapchain swapchain, std::vector<u64> & images) override;
+	void releaseSwapchainImages(const std::vector<u64> & images) override;
 	// Vulkan images start at the top
 	bool areImageRectsFromTop(bool metaRuntime) const override { ARX_UNUSED(metaRuntime); return true; }
 	bool isPanelCopyFlipped() const override { return false; }
@@ -87,7 +105,7 @@ public:
 	void destroyStereoTarget() override { }
 	bool beginStereo(const std::vector<StereoView> & views) override;
 	bool endStereo(bool uiActive) override;
-	void copyEyeToImage(size_t eye, u64 image) override;
+	bool copyEyeToImage(size_t eye, u64 image) override;
 	void drawEyeToWindow(const Vec2i & windowSize) override;
 
 	bool createUITarget(const Vec2i & size) override;
@@ -124,6 +142,7 @@ private:
 	XrGraphicsBindingVulkan2KHR m_binding = { XR_TYPE_GRAPHICS_BINDING_VULKAN2_KHR };
 
 	Vec2i m_eyeSize = Vec2i(0);
+	bool m_multiviewSwapchain = false;
 
 };
 
@@ -314,12 +333,118 @@ bool VRGraphicsVulkan::enumerateImages(XrSwapchain swapchain, std::vector<u64> &
 	return true;
 }
 
+void VRGraphicsVulkan::releaseSwapchainImages(const std::vector<u64> & images) {
+
+	if(images.empty()) {
+		return;
+	}
+
+	if(VulkanRenderer * renderer = getVulkanRenderer()) {
+		std::vector<VkImage> vkImages;
+		vkImages.reserve(images.size());
+		for(u64 image : images) {
+			if(image) {
+				vkImages.push_back(toImage(image));
+			}
+		}
+		renderer->releaseRuntimeImageViews(vkImages);
+	}
+
+}
+
+bool VRGraphicsVulkan::usesMultiviewSwapchain() const {
+	VulkanRenderer * renderer = getVulkanRenderer();
+	return renderer && renderer->supportsMultiview();
+}
+
+bool VRGraphicsVulkan::supportsDirectStereo() const {
+	return getVulkanRenderer() != nullptr;
+}
+
+bool VRGraphicsVulkan::supportsFoveation() const {
+	VulkanRenderer * renderer = getVulkanRenderer();
+	return renderer && renderer->supportsMultiview() && renderer->supportsRenderPass2()
+	       && renderer->supportsFragmentDensityMap();
+}
+
+bool VRGraphicsVulkan::supportsDynamicFoveation() const {
+	VulkanRenderer * renderer = getVulkanRenderer();
+	return supportsFoveation() && renderer->supportsDynamicFragmentDensityMap();
+}
+
+bool VRGraphicsVulkan::enumerateFoveatedImages(XrSwapchain swapchain, std::vector<u64> & images, bool dynamic,
+                                               Vec2i & fdmSize) {
+
+	VulkanRenderer * renderer = getVulkanRenderer();
+	if(!renderer) {
+		return false;
+	}
+
+	uint32_t imageCount = 0;
+	if(XR_FAILED(xrEnumerateSwapchainImages(swapchain, 0, &imageCount, nullptr)) || imageCount == 0) {
+		LogError << "OpenXR: xrEnumerateSwapchainImages failed for foveated swapchain";
+		return false;
+	}
+
+	std::vector<XrSwapchainImageVulkan2KHR> vulkanImages(imageCount, { XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR });
+	std::vector<XrSwapchainImageFoveationVulkanFB> foveationImages(imageCount,
+	                                                               { XR_TYPE_SWAPCHAIN_IMAGE_FOVEATION_VULKAN_FB });
+	for(uint32_t i = 0; i < imageCount; i++) {
+		vulkanImages[i].next = &foveationImages[i];
+	}
+
+	if(XR_FAILED(xrEnumerateSwapchainImages(swapchain, imageCount, &imageCount,
+	                                        reinterpret_cast<XrSwapchainImageBaseHeader *>(vulkanImages.data())))) {
+		LogError << "OpenXR: xrEnumerateSwapchainImages failed for foveated swapchain";
+		return false;
+	}
+
+	for(uint32_t i = 0; i < imageCount; i++) {
+		if(!vulkanImages[i].image || !foveationImages[i].image
+		   || foveationImages[i].width == 0 || foveationImages[i].height == 0) {
+			LogWarning << "OpenXR: foveated swapchain image " << i << " has no fragment density map";
+			return false;
+		}
+	}
+
+	// Registered images are listed even on failure, so that the caller releases their views with the swapchain
+	images.clear();
+	images.reserve(imageCount);
+	for(uint32_t i = 0; i < imageCount; i++) {
+		images.push_back(u64(reinterpret_cast<uintptr_t>(vulkanImages[i].image)));
+		if(!renderer->registerRuntimeFoveationImage(vulkanImages[i].image, foveationImages[i].image, dynamic)) {
+			LogWarning << "OpenXR: foveated swapchain image " << i << " cannot be rendered to";
+			return false;
+		}
+	}
+	fdmSize = Vec2i(s32(foveationImages[0].width), s32(foveationImages[0].height));
+
+	return true;
+}
+
+void VRGraphicsVulkan::setDirectStereoImages(u64 eye0, u64 eye1, bool foveated) {
+	if(VulkanRenderer * renderer = getVulkanRenderer()) {
+		renderer->setStereoDirectImages(toImage(eye0), toImage(eye1), foveated);
+	}
+}
+
+void VRGraphicsVulkan::abortStereo() {
+	if(VulkanRenderer * renderer = getVulkanRenderer()) {
+		renderer->setStereoViews({ }, Vec2i(0));
+	}
+}
+
 bool VRGraphicsVulkan::createStereoTarget(const Vec2i & eyeSize) {
 
 	// The renderer creates its stereo scene targets when the scene is drawn
 	m_eyeSize = eyeSize;
 
-	LogInfo << "VR stereo render target: " << (m_eyeSize.x * 2) << 'x' << m_eyeSize.y << ", Vulkan";
+	VulkanRenderer * renderer = getVulkanRenderer();
+	if(renderer && renderer->supportsMultiview()) {
+		LogInfo << "VR stereo render target: " << m_eyeSize.x << 'x' << m_eyeSize.y << "x2 (multiview), Vulkan";
+	} else {
+		LogInfo << "VR stereo render target: " << (m_eyeSize.x * 2) << 'x' << m_eyeSize.y << ", Vulkan";
+	}
 
 	return true;
 }
@@ -331,7 +456,8 @@ bool VRGraphicsVulkan::beginStereo(const std::vector<StereoView> & views) {
 		return false;
 	}
 
-	renderer->setStereoViews(views, Vec2i(m_eyeSize.x * 2, m_eyeSize.y));
+	Vec2i size = renderer->supportsMultiview() ? m_eyeSize : Vec2i(m_eyeSize.x * 2, m_eyeSize.y);
+	renderer->setStereoViews(views, size);
 
 	return true;
 }
@@ -347,17 +473,19 @@ bool VRGraphicsVulkan::endStereo(bool uiActive) {
 	return rendered;
 }
 
-void VRGraphicsVulkan::copyEyeToImage(size_t eye, u64 image) {
+bool VRGraphicsVulkan::copyEyeToImage(size_t eye, u64 image) {
 
 	VulkanRenderer * renderer = getVulkanRenderer();
-	renderer->copyStereoEyeToImage(eye, toImage(image));
-
-	// The image is released next: the copy must be submitted before
-	renderer->submitCommands();
+	return renderer && renderer->copyStereoEyeToImage(eye, toImage(image), m_multiviewSwapchain ? uint32_t(eye) : 0u);
 
 }
 
 void VRGraphicsVulkan::drawEyeToWindow(const Vec2i & windowSize) {
+
+	VulkanRenderer * renderer = getVulkanRenderer();
+	if(!renderer) {
+		return;
+	}
 
 	Vec2f crop(m_eyeSize);
 	if(m_eyeSize.x * windowSize.y > windowSize.x * m_eyeSize.y) {
@@ -367,8 +495,9 @@ void VRGraphicsVulkan::drawEyeToWindow(const Vec2i & windowSize) {
 	}
 	Vec2f offset = (Vec2f(m_eyeSize) - crop) * 0.5f;
 
-	// The left half of the output
-	Vec2f size(float(m_eyeSize.x * 2), float(m_eyeSize.y));
+	// With multiview, drawOverlay() samples eye 0's 2D view ([0, 1]); otherwise the left half of the side-by-side output
+	Vec2f size = renderer->supportsMultiview() ? Vec2f(float(m_eyeSize.x), float(m_eyeSize.y))
+	                                           : Vec2f(float(m_eyeSize.x * 2), float(m_eyeSize.y));
 	Vec2f uvMin = offset / size;
 	Vec2f uvMax = (offset + crop) / size;
 	const VulkanRenderer::OverlayVertex quad[4] = {
@@ -377,7 +506,7 @@ void VRGraphicsVulkan::drawEyeToWindow(const Vec2i & windowSize) {
 		{ { -1.f, 1.f, 0.f, 1.f }, { uvMin.x, uvMin.y } },
 		{ { 1.f, 1.f, 0.f, 1.f }, { uvMax.x, uvMin.y } },
 	};
-	getVulkanRenderer()->drawOverlay(VulkanRenderer::StereoOutput, quad, 4, false);
+	renderer->drawOverlay(VulkanRenderer::StereoOutput, quad, 4, false);
 
 }
 
@@ -423,9 +552,6 @@ void VRGraphicsVulkan::copyUIToImage(u64 image) {
 	VulkanRenderer * renderer = getVulkanRenderer();
 	renderer->copyOutputToImage(toImage(image));
 
-	// The image is released next: the copy must be submitted before
-	renderer->submitCommands();
-
 }
 
 bool VRGraphicsVulkan::copyUIToTexture(Texture * texture, const Rect & area) {
@@ -439,8 +565,13 @@ void VRGraphicsVulkan::copyWindowToImage(u64 image, const Vec2i & windowSize) {
 	VulkanRenderer * renderer = getVulkanRenderer();
 	renderer->copyWindowToImage(toImage(image));
 
-	// The image is released next: the copy must be submitted before
-	renderer->submitCommands();
+}
+
+void VRGraphicsVulkan::submitFrame() {
+
+	if(VulkanRenderer * renderer = getVulkanRenderer()) {
+		renderer->submitCommands();
+	}
 
 }
 
