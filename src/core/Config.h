@@ -316,6 +316,18 @@ public:
 		//! Dynamically adjust foveation level based on GPU load when supported by the runtime
 		bool foveationDynamic;
 
+		/*!
+		 * Sharpening of the eye images by the VR compositor: 0 (off), 1 (normal) or 2 (quality), for eye images smaller
+		 * than the display (requires XR_FB_composition_layer_settings)
+		 */
+		int sharpening;
+
+		/*!
+		 * Largest size of a sprite (flames, smoke, halos) relative to the smaller side of the view, 0 for no limit:
+		 * next to a fire many large blended sprites are on top of each other, too much for standalone headsets
+		 */
+		float spriteSizeLimit;
+
 		//! A shield raised towards a melee attacker blocks part of the hit, more with the Defense skill (VRCombat)
 		bool shieldBlock;
 

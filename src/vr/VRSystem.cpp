@@ -694,6 +694,7 @@ bool VRSystem::initInstance() {
 	                    && hasExtension(extensions, XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME)
 	                    && hasExtension(extensions, foveationApiExtension)
 	                    && hasExtension(extensions, XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
+	m_layerSettingsSupported = hasExtension(extensions, XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
 
 	std::vector<const char *> enabledExtensions = { m_graphics->getExtension() };
 	if(hasTimeConversion) {
@@ -710,6 +711,9 @@ bool VRSystem::initInstance() {
 		enabledExtensions.push_back(XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME);
 		enabledExtensions.push_back(foveationApiExtension);
 		enabledExtensions.push_back(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
+	}
+	if(m_layerSettingsSupported) {
+		enabledExtensions.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
 	}
 
 	XrInstanceCreateInfo createInfo = { XR_TYPE_INSTANCE_CREATE_INFO };
@@ -1010,6 +1014,8 @@ bool VRSystem::createSession() {
 	}
 
 	LogInfo << "OpenXR session created";
+	LogInfo << "OpenXR: sharpening of the eye images by the compositor "
+	        << (m_layerSettingsSupported ? "supported" : "not supported") << " (setting: " << config.vr.sharpening << ")";
 
 	return true;
 }
@@ -1657,10 +1663,18 @@ void VRSystem::endFrame() {
 
 	// An unwritten eye image is released (it was acquired) but must not be shown
 	XrCompositionLayerProjection projection = { XR_TYPE_COMPOSITION_LAYER_PROJECTION };
+	XrCompositionLayerSettingsFB layerSettings = { XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB };
 	if(m_shouldRender && m_rendered && !m_eyeCopyFailed) {
 		projection.space = m_stageSpace;
 		projection.viewCount = uint32_t(m_layerViews.size());
 		projection.views = m_layerViews.data();
+		// Runs in the compositor, which samples the eye images anyway: works for images smaller than the display
+		if(m_layerSettingsSupported && config.vr.sharpening > 0) {
+			layerSettings.layerFlags = (config.vr.sharpening == 1)
+			                           ? XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB
+			                           : XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+			projection.next = &layerSettings;
+		}
 		layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader *>(&projection));
 	}
 

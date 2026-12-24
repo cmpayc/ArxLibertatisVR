@@ -939,7 +939,8 @@ bool ArxGame::initGame()
 	LogInfo << "Graphics: antialiasing " << config.video.antialiasing << " (VR MSAA " << config.vr.msaaSamples
 	        << "x, colorkey " << config.video.colorkeyAntialiasing << ", alpha cutout "
 	        << config.video.alphaCutoutAntialiasing << "), render scale " << config.video.renderScale
-	        << ", VR resolution scale " << config.vr.resolutionScale << ", upscaler " << config.video.upscaler
+	        << ", VR resolution scale " << config.vr.resolutionScale << ", sharpening " << config.vr.sharpening
+	        << ", sprite size limit " << config.vr.spriteSizeLimit << ", upscaler " << config.video.upscaler
 	        << ", pixel lighting " << config.video.pixelLighting << ", shadows " << config.video.shadows
 	        << ", ambient occlusion " << config.video.ambientOcclusion << ", bloom " << config.video.bloom
 	        << ", normal maps " << config.video.normalMaps << ", parallax " << config.video.parallaxMapping
