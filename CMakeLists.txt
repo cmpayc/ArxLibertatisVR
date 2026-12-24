@@ -1431,6 +1431,8 @@ if(USE_VULKAN AND ARX_HAVE_SDL2)
 		endif()
 		spirv_shader(psMain Scene.hlsl psMain ps_6_0 SCENE_SET1=1 ${spirv_relief_defines})
 		spirv_shader(psWorldRelief Scene.hlsl psMain ps_6_0 SCENE_SET1=1 WORLD_RELIEF_SHADER=1 ${spirv_relief_defines})
+		spirv_shader(psWorldIce Scene.hlsl psMain ps_6_0 SCENE_SET1=1 WORLD_RELIEF_SHADER=1 WORLD_ICE=1
+		             ${spirv_relief_defines})
 		foreach(entry IN ITEMS psBlit psBlitArray psBlitBloomArray psBloomPrefilter psBloomPrefilterArray
 		                       psBloomDownsample psBloomDownsampleArray psBloomUpsample psBloomUpsampleArray
 		                       psBloomComposite psColorGrading psColorGradingArray psColorGradingBloomArray

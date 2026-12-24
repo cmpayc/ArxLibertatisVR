@@ -142,6 +142,7 @@ public:
 	bool supportsSpecular() const override { return true; }
 	void setSpecular(float strength) override;
 	void setWaterSurface(bool water) override { m_waterSurface = water; }
+	void setModelTessellation(bool enabled) override { m_modelBatch = enabled; }
 	bool supportsBloom() const override { return true; }
 	void setBloom(float strength) override;
 	bool supportsColorGrading() const override { return true; }
@@ -807,6 +808,7 @@ private:
 	VkShaderModule m_pixelShaderSimple;
 	VkShaderModule m_pixelShaderCutout;
 	VkShaderModule m_pixelShaderWorldRelief;
+	VkShaderModule m_pixelShaderWorldIce; //!< Opaque ice
 	VkShaderModule m_pixelShaderSampleShading;
 	VkDescriptorSetLayout m_constantsSetLayout;
 	VkDescriptorSetLayout m_materialSetLayout;
@@ -888,6 +890,7 @@ private:
 	float m_parallaxStrength;
 	float m_specularStrength;
 	bool m_waterSurface;
+	bool m_modelBatch; //!< Drawing the triangle lists of models, see setModelTessellation()
 	bool m_drawingScene; //!< Between beginScene() and endScene(), also without the scene targets
 	float m_effectTime; //!< Seconds, repeating, for the lava
 	std::vector<u8> m_lightData; //!< LightConstants, see setPixelLights()

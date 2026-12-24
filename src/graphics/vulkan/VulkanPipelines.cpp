@@ -57,6 +57,7 @@
 #include "psSimple.h"
 #include "psCutout.h"
 #include "psWorldRelief.h"
+#include "psWorldIce.h"
 #include "psMainSampleShading.h"
 #include "vsBlit.h"
 #include "psBlit.h"
@@ -153,8 +154,10 @@ enum ShaderVariant : unsigned {
 	ShaderFull = 0,
 	ShaderSimple = 1,
 	ShaderCutout = 2,
-	ShaderWorldRelief = 3
+	ShaderWorldRelief = 3,
+	ShaderWorldIce = 4
 };
+static_assert(ShaderWorldIce < 8, "ShaderVariant must fit in the 3 bits packed by PipelineState::key()");
 
 struct PipelineState {
 
@@ -185,9 +188,10 @@ struct PipelineState {
 		       | (uint64_t(cull) << 15) | (uint64_t(depthTest) << 16) | (uint64_t(depthWrite) << 17)
 		       | (uint64_t(depthBias) << 18) | (uint64_t(wireframe) << 19) | (uint64_t(samples) << 20)
 		       | (uint64_t(premultipliedAlpha) << 27) | (uint64_t(stencilMark) << 28)
-		       | (uint64_t(shaderVariant) << 29) | (uint64_t(multiview) << 31)
+		       | (uint64_t(shaderVariant & 3) << 29) | (uint64_t(multiview) << 31)
 		       | (uint64_t(stereoPassMode) << 32) | (uint64_t(foveated) << 34)
-		       | (uint64_t(preserveAlpha) << 35) | (uint64_t(clearAlpha) << 36);
+		       | (uint64_t(preserveAlpha) << 35) | (uint64_t(clearAlpha) << 36)
+		       | (uint64_t(shaderVariant >> 2) << 37);
 	}
 
 	static PipelineState fromKey(uint64_t key) {
@@ -206,7 +210,7 @@ struct PipelineState {
 		state.samples = VkSampleCountFlagBits((key >> 20) & 127);
 		state.premultipliedAlpha = ((key >> 27) & 1) != 0;
 		state.stencilMark = ((key >> 28) & 1) != 0;
-		state.shaderVariant = ShaderVariant((key >> 29) & 3);
+		state.shaderVariant = ShaderVariant(((key >> 29) & 3) | (((key >> 37) & 1) << 2));
 		state.multiview = ((key >> 31) & 1) != 0;
 		state.stereoPassMode = uint8_t((key >> 32) & 3);
 		state.foveated = ((key >> 34) & 1) != 0;
@@ -306,9 +310,11 @@ bool VulkanRenderer::createPipelineResources() {
 	m_pixelShaderCutout = createShaderModule(m_device, spirv_psCutout, sizeof(spirv_psCutout), "psCutout");
 	m_pixelShaderWorldRelief = createShaderModule(m_device, spirv_psWorldRelief, sizeof(spirv_psWorldRelief),
 	                                              "psWorldRelief");
+	m_pixelShaderWorldIce = createShaderModule(m_device, spirv_psWorldIce, sizeof(spirv_psWorldIce), "psWorldIce");
 	if(!m_vertexShaders[VertexTL] || !m_vertexShaders[VertexWorld] || !m_vertexShaders[VertexWorld3]
 	   || !m_vertexShadersSimple[VertexTL] || !m_vertexShadersSimple[VertexWorld] || !m_vertexShaderWorldRelief
-	   || !m_pixelShader || !m_pixelShaderSimple || !m_pixelShaderCutout || !m_pixelShaderWorldRelief) {
+	   || !m_pixelShader || !m_pixelShaderSimple || !m_pixelShaderCutout || !m_pixelShaderWorldRelief
+	   || !m_pixelShaderWorldIce) {
 		return false;
 	}
 	m_blitVertexShader = createShaderModule(m_device, spirv_vsBlit, sizeof(spirv_vsBlit), "vsBlit");
@@ -574,6 +580,8 @@ void VulkanRenderer::releasePipelineResources() {
 	m_pixelShaderCutout = VK_NULL_HANDLE;
 	vkDestroyShaderModule(m_device, m_pixelShaderWorldRelief, nullptr);
 	m_pixelShaderWorldRelief = VK_NULL_HANDLE;
+	vkDestroyShaderModule(m_device, m_pixelShaderWorldIce, nullptr);
+	m_pixelShaderWorldIce = VK_NULL_HANDLE;
 	vkDestroyShaderModule(m_device, m_pixelShaderSampleShading, nullptr);
 	m_pixelShaderSampleShading = VK_NULL_HANDLE;
 
@@ -595,9 +603,10 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 	static const char * const vertexEntries[VertexTypeCount] = { "vsTL", "vsWorld", "vsWorld3" };
 	bool simpleShader = (state.shaderVariant == ShaderSimple || state.shaderVariant == ShaderCutout);
 	arx_assert(!simpleShader || state.vertexType != VertexWorld3);
-	arx_assert(state.shaderVariant != ShaderWorldRelief || state.vertexType == VertexWorld);
+	bool worldRelief = (state.shaderVariant == ShaderWorldRelief || state.shaderVariant == ShaderWorldIce);
+	arx_assert(!worldRelief || state.vertexType == VertexWorld);
 	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-	if(state.shaderVariant == ShaderWorldRelief) {
+	if(worldRelief) {
 		stages[0].module = state.multiview ? m_vertexShaderWorldReliefMultiview : m_vertexShaderWorldRelief;
 	} else if(state.multiview) {
 		stages[0].module = simpleShader ? m_vertexShadersSimpleMultiview[state.vertexType]
@@ -611,6 +620,7 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		case ShaderSimple: stages[1].module = m_pixelShaderSimple; break;
 		case ShaderCutout: stages[1].module = m_pixelShaderCutout; break;
 		case ShaderWorldRelief: stages[1].module = m_pixelShaderWorldRelief; break;
+		case ShaderWorldIce: stages[1].module = m_pixelShaderWorldIce; break;
 		default: stages[1].module = state.sampleShading ? m_pixelShaderSampleShading : m_pixelShader; break;
 	}
 	stages[1].pName = "psMain";
@@ -915,8 +925,10 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			}
 		}
 
-		// Highlights from the material of the main texture
-		if((opaqueWorld || (type == VertexTL && m_drawingScene)) && m_specularStrength > 0.f) {
+		// Highlights from the material of the main texture. Sprites, decals and other effects have no normals: they
+		// never show highlights, but would need the general pixel shader for them.
+		bool model = (type == VertexTL && m_modelBatch && m_drawingScene);
+		if((opaqueWorld || model) && m_specularStrength > 0.f) {
 			psConstants.specular[0] = material.strength * m_specularStrength * SpecularScale;
 			psConstants.specular[1] = material.exponent;
 			psConstants.specular[2] = material.metallic;
@@ -999,21 +1011,25 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		state.foveated = m_activeStereoFoveated;
 	}
 
-	bool noSpecialEffects = (type != VertexWorld3 && !state.sampleShading
-	                         && psConstants.stages[1][2] == 0 && psConstants.stages[2][2] == 0
-	                         && psConstants.material[0] == 0.f
-	                         && psConstants.effect[1] == 0.f && psConstants.effect[2] == 0.f
-	                         && psConstants.effect[3] == 0.f);
+	bool noSpecialEffectsButIce = (type != VertexWorld3 && !state.sampleShading
+	                               && psConstants.stages[1][2] == 0 && psConstants.stages[2][2] == 0
+	                               && psConstants.material[0] == 0.f
+	                               && psConstants.effect[1] == 0.f && psConstants.effect[3] == 0.f);
+	bool noSpecialEffects = (noSpecialEffectsButIce && psConstants.effect[2] == 0.f);
 	bool useSimple = (noSpecialEffects
 	                  && psConstants.stages[0][3] == 0
 	                  && psConstants.specular[0] == 0.f
 	                  && !(m_pixelLighting && opaqueWorld));
 	bool useWorldRelief = (!useSimple && noSpecialEffects
 	                       && type == VertexWorld && alphaTest == TestNone);
+	bool useWorldIce = (noSpecialEffectsButIce && psConstants.effect[2] > 0.f
+	                    && opaqueWorld && alphaTest == TestNone);
 	if(useSimple) {
 		state.shaderVariant = (alphaTest == TestNone) ? ShaderSimple : ShaderCutout;
 	} else if(useWorldRelief) {
 		state.shaderVariant = ShaderWorldRelief;
+	} else if(useWorldIce) {
+		state.shaderVariant = ShaderWorldIce;
 	} else {
 		state.shaderVariant = ShaderFull;
 	}
