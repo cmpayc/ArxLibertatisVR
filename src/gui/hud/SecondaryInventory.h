@@ -112,6 +112,9 @@ public:
 	[[nodiscard]] Entity * container() const noexcept { return m_container; }
 	[[nodiscard]] bool isOpen(const Entity * container) const noexcept;
 	
+	//! \return true if a container is close enough to the player to stay open
+	[[nodiscard]] static bool isInReach(const Entity & container);
+	
 	void clear(const Entity * container);
 	
 	void updateFader();

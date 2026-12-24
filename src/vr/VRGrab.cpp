@@ -106,7 +106,8 @@ struct GrabHand {
 	EntityHandle pressed;
 	float pressTime = 0.f;
 	float gripTime = 0.f; //!< Since the grip was pressed (to catch objects)
-	bool stackTaken = false; //!< Grip and trigger took a stack: the trigger is not used for anything else until released
+	//! Grip and trigger took a stack, or the trigger an item (pointer mode): the trigger does nothing else until released
+	bool stackTaken = false;
 
 	// Eating a held item at the mouth
 	float mouthTime = 0.f; //!< Since the held item reached the mouth
@@ -617,7 +618,9 @@ bool storeEntity(VRHand handId, Entity & entity, bool dragged) {
 	return true;
 }
 
-bool canGrab(const Entity & entity, bool secondHand = false);
+const float GrabRange = 360.f; // cm from the player, the pick range of the game
+
+bool canGrab(const Entity & entity, bool secondHand = false, float range = GrabRange);
 
 /*!
  * Put an item into the player inventory with the same items lying with it, like the game's shift click takes
@@ -631,7 +634,7 @@ void storeStack(VRHand handId, Entity & item) {
 	if(item.obj && (item.ioflags & IO_ITEM) && item._itemdata->playerstacksize > 1) {
 		const Vec3f center = item.pos + getEntityCenterOffset(item);
 		for(Entity & other : entities) {
-			if(&other != &item && canGrab(other) && canStore(other) && IsSameObject(&item, &other)
+			if(&other != &item && canVRGrab(other) && canStore(other) && IsSameObject(&item, &other)
 			   && closerThan(center, other.pos + getEntityCenterOffset(other), StackDistance)) {
 				others.push_back(other.index());
 			}
@@ -774,7 +777,10 @@ void updateGrab(VRHand handId, Entity & entity, bool release, bool store, bool d
 			// Arrive with the grasp point of the object in the hand, in an arc (up is -y)
 			Vec3f target = hand.position - getGraspOffset(hand, entity);
 			Vec3f position = glm::mix(hand.flightStart, target, t);
-			position.y -= glm::distance(hand.flightStart, target) * 0.3f * 4.f * t * (1.f - t);
+			// Not higher from further away (Telekinesis), or it flies through the ceiling
+			const float MaxArcHeight = 120.f; // cm
+			float height = std::min(glm::distance(hand.flightStart, target) * 0.3f, MaxArcHeight);
+			position.y -= height * 4.f * t * (1.f - t);
 			Vec3f previous = entity.pos;
 			ARX_INTERACTIVE_Teleport(&entity, position, true);
 			if(release) {
@@ -830,8 +836,9 @@ void updateGrab(VRHand handId, Entity & entity, bool release, bool store, bool d
  * \return true if a hand may grab an entity directly
  *
  * \param secondHand Also if the other hand holds it: touching it grabs it with both hands
+ * \param range      How far from the player it may be, in cm
  */
-bool canGrab(const Entity & entity, bool secondHand) {
+bool canGrab(const Entity & entity, bool secondHand, float range) {
 	for(const GrabHand & hand : g_hands) {
 		if(hand.state != GrabNone && hand.entity == entity.index()
 		   && !(secondHand && hand.state == GrabHeld && hand.direct && !hand.secondary)) {
@@ -840,7 +847,7 @@ bool canGrab(const Entity & entity, bool secondHand) {
 	}
 	return (entity.ioflags & IO_ITEM) && entity.show == SHOW_FLAG_IN_SCENE && entity.obj
 	       && (entity.gameFlags & GFLAG_INTERACTIVITY) && &entity != g_draggedEntity
-	       && closerThan(player.pos, entity.pos, 360.f);
+	       && closerThan(player.pos, entity.pos, range);
 }
 
 //! The grabbable object closest to the hand and the distance from the hand to the box around its model
@@ -1033,8 +1040,9 @@ bool canGrabDirectly(VRHand handId) {
 	}
 
 	// The hand holding a drawn weapon attacks with it (fists also grab, see VRCombat)
-	bool holdsWeapon = (player.Interface & INTER_COMBATMODE) && ARX_EQUIPMENT_GetPlayerWeaponType() != WEAPON_BARE
-	                   && getVRWeaponHand() == handId;
+	bool holdsWeapon = ((player.Interface & INTER_COMBATMODE) && ARX_EQUIPMENT_GetPlayerWeaponType() != WEAPON_BARE
+	                    && getVRWeaponHand() == handId)
+	                   || isVRWeaponHeldWithGrip(handId); // Also while an inventory is open
 	if(handId == grabOffHand()) {
 		return !holdsWeapon;
 	}
@@ -1047,6 +1055,9 @@ bool canGrabDirectly(VRHand handId) {
 
 //! \return true if a hand may also point at objects to grab them: the main hand points at panels instead
 bool canPointToGrab(VRHand handId) {
+	if(isVRPointerModeActive()) {
+		return isVRPointerMode(handId); // Only the hand with the beam, the other one touches
+	}
 	// At the sheath the grip draws the weapon (see VRControls)
 	return !isVRHandAtSheath(handId) && (handId == grabOffHand() || !g_vr->isPointingAtUI());
 }
@@ -1067,7 +1078,7 @@ void updateDirectGrab(VRHand handId) {
 	}
 
 	// Grip and trigger together take a whole stack. Not with a drawn weapon or fists: there they punch (see VRCombat).
-	bool takeStack = !(player.Interface & INTER_COMBATMODE) && canPointToGrab(handId)
+	bool takeStack = !(player.Interface & INTER_COMBATMODE) && canPointToGrab(handId) && !hand.stackTaken
 	                 && input.isPressed(VRButtonGrip) && input.isPressed(VRButtonTrigger)
 	                 && (input.wasPressed(VRButtonGrip) || input.wasPressed(VRButtonTrigger));
 
@@ -1116,9 +1127,15 @@ void updateDirectGrab(VRHand handId) {
 	}
 	
 	// Touch objects with the hand, or point at them, with a short vibration on a new one
-	Entity * target = findTouchedEntity(hand);
+	const bool pointerMode = isVRPointerMode(handId); // Only what its beam shows, it vibrates itself
+	Entity * target = pointerMode ? nullptr : findTouchedEntity(hand);
 	bool touching = (target != nullptr);
-	if(!target && canPointToGrab(handId)) {
+	if(pointerMode) {
+		target = getVRPointerModeTarget();
+		if(target && !canVRGrab(*target)) {
+			target = nullptr;
+		}
+	} else if(!target && canPointToGrab(handId)) {
 		target = getVRPointedEntity(input.aim, handId == grabOffHand());
 		if(target && !canGrab(*target)) {
 			target = nullptr;
@@ -1128,7 +1145,7 @@ void updateDirectGrab(VRHand handId) {
 	}
 	EntityHandle targetHandle = target ? target->index() : EntityHandle();
 	// Not for an object in the other hand: the hand collides with it, which vibrates (see getVRHeldEntityPush)
-	if(target && targetHandle != hand.target && !isHeldByOneHand(*target)) {
+	if(target && targetHandle != hand.target && !pointerMode && !isHeldByOneHand(*target)) {
 		g_vr->getInput().vibrate(handId, touching ? 0.3f : 0.15f, 0.02f);
 	}
 	hand.target = targetHandle;
@@ -1137,7 +1154,7 @@ void updateDirectGrab(VRHand handId) {
 	if(takeStack) {
 		// The grip may have been pressed just before the trigger on an item pointed at
 		Entity * item = entities.get(hand.pressed);
-		item = (item && canGrab(*item)) ? item : target;
+		item = (item && canVRGrab(*item)) ? item : target;
 		if(item && isHeldByOneHand(*item)) {
 			item = nullptr; // Not out of the other hand
 		}
@@ -1147,6 +1164,16 @@ void updateDirectGrab(VRHand handId) {
 			storeStack(handId, *item);
 			return;
 		}
+	}
+
+	// The trigger takes the item the beam of the pointer mode is on
+	if(pointerMode && target && input.wasPressed(VRButtonTrigger)) {
+		hand.pressed = hand.target = EntityHandle();
+		hand.stackTaken = true; // The grip following a moment later does not take what the beam is on then
+		if(!storeEntity(handId, *target, false)) {
+			g_vr->getInput().vibrate(handId, 0.1f, 0.03f); // No space, or too large to carry
+		}
+		return;
 	}
 
 	/*
@@ -1175,7 +1202,7 @@ void updateDirectGrab(VRHand handId) {
 		hand.pressTime = 0.f;
 	}
 	Entity * pressed = entities.get(hand.pressed);
-	if(!pressed || !canGrab(*pressed)) {
+	if(!pressed || !canVRGrab(*pressed)) { // Its distance was checked when the grip was pressed
 		hand.pressed = EntityHandle();
 		return;
 	}
@@ -1303,6 +1330,10 @@ bool isVRHeldEntity(const Entity & entity) {
 		}
 	}
 	return false;
+}
+
+bool canVRGrab(const Entity & entity) {
+	return canGrab(entity, false, getVRPointerModeReach(entity));
 }
 
 bool isVRGrabTarget(const Entity & entity) {

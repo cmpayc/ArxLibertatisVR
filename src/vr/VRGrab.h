@@ -35,6 +35,8 @@ class Entity;
  *  - pressing the trigger while holding puts the object into the inventory,
  *  - grip and trigger together put the whole stack into the inventory, like the game's shift click: also the same
  *    items lying with it. On a stack in an inventory they drag all of it.
+ * In the pointer mode (see updateVRPointerMode) a hand points with a visible beam instead, the trigger puts the object
+ * into the inventory at once.
  * Items dragged out of an inventory use the game's drag (g_draggedEntity) and are then held by the main hand
  * the same way. While pointing at an interface panel (inventory, book) the game's normal drag and drop is used.
  */
@@ -56,6 +58,12 @@ bool updateVRDraggedEntity(Entity & entity);
  * Called once per game frame.
  */
 void updateVRHandGrabs();
+
+/*!
+ * \return true if an entity is an item that a hand may grab or take, not held by a hand already and in reach of the
+ *         pointer mode (see getVRPointerModeReach)
+ */
+[[nodiscard]] bool canVRGrab(const Entity & entity);
 
 //! \return true if a hand points at an entity to grab it (to highlight it)
 bool isVRGrabTarget(const Entity & entity);

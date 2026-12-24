@@ -1857,7 +1857,8 @@ void ArxGame::updateLevel() {
 			// Highlight entity
 			#if ARX_HAVE_OPENXR
 			// The game only pulses the highlight for the cursor: VR hand targets use full intensity
-			if(isVRGrabTarget(entity) || (isVRActive() && g_vr->isUseTarget(entity))) {
+			if(isVRGrabTarget(entity) || (isVRActive() && g_vr->isUseTarget(entity))
+			   || &entity == getVRPointerModeTarget()) {
 				entity.highlightColor = Color3f::gray(100.f);
 			} else
 			#endif
@@ -2276,6 +2277,14 @@ void ArxGame::render() {
 				FlyingOverIO = nullptr;
 			}
 		}
+		
+		#if ARX_HAVE_OPENXR
+		// The beam of the VR pointer mode selects (and shows the name), not the view through the cursor. Also with a drawn
+		// weapon, which is in the other hand.
+		if(isVRPointerModeSelecting()) {
+			FlyingOverIO = getVRPointerModeTarget();
+		}
+		#endif
 		
 		if(!player.m_paralysed || ARXmenu.mode() != Mode_InGame) {
 			manageKeyMouse();

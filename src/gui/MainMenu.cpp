@@ -1928,6 +1928,28 @@ public:
 		}
 
 		{
+			std::string_view label = getLocalised("system_menus_options_vr_weapon_auto_hold", "Weapon auto-hold");
+			auto cb = std::make_unique<CheckboxWidget>(checkboxSize(), hFontMenu, label);
+			cb->setChecked(config.vr.weaponAutoHold);
+			cb->stateChanged = [](bool checked) {
+				config.vr.weaponAutoHold = checked;
+				initLocalisation(); // The tutorial tells how to hold the weapon, see getVRLocalisation
+			};
+			addCenter(std::move(cb));
+		}
+
+		{
+			std::string_view label = getLocalised("system_menus_options_vr_pointer_mode",
+			                                      "Hold the inventory button to point");
+			auto cb = std::make_unique<CheckboxWidget>(checkboxSize(), hFontMenu, label);
+			cb->setChecked(config.vr.pointerMode);
+			cb->stateChanged = [](bool checked) noexcept {
+				config.vr.pointerMode = checked;
+			};
+			addCenter(std::move(cb));
+		}
+
+		{
 			std::string_view label = getLocalised("system_menus_options_vr_movement", "Move towards");
 			auto cb = std::make_unique<CycleTextWidget>(sliderSize(), hFontMenu, label);
 			cb->addEntry(getLocalised("system_menus_options_vr_movement_head", "Head"));
