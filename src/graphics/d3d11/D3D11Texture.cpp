@@ -46,6 +46,7 @@ bool D3D11Texture::create() {
 	m_isNPOT = (getSize() != nextPowerOfTwo);
 	
 	m_specular = guessTextureMaterial(getFileName().string());
+	m_hasSurfaceEffects = (m_specular.glow > 0.f || m_specular.crystal > 0.f || m_specular.ice > 0.f);
 	
 	return true;
 }

@@ -19,6 +19,8 @@
 
 #include "graphics/vulkan/VulkanTextureStage.h"
 
+#include <cstring>
+
 #include "graphics/vulkan/VulkanRenderer.h"
 #include "graphics/vulkan/VulkanTexture.h"
 
@@ -29,6 +31,9 @@ VulkanTextureStage::VulkanTextureStage(VulkanRenderer * renderer, unsigned stage
 	, m_colorOp(stage == 0 ? OpModulate : OpDisable)
 	, m_alphaOp(stage == 0 ? OpSelectArg1 : OpDisable)
 	, m_lodBias(0.f)
+	, m_cachedSamplerKey(0)
+	, m_cachedSampler(VK_NULL_HANDLE)
+	, m_cachedSamplerGeneration(0)
 { }
 
 VulkanTextureStage::~VulkanTextureStage() {
@@ -59,7 +64,7 @@ void VulkanTextureStage::setAlphaOp(TextureOp op) {
 }
 
 void VulkanTextureStage::setMipMapLODBias(float bias) {
-	m_lodBias = bias;
+	m_lodBias = (bias == 0.f) ? 0.f : bias;
 }
 
 VulkanTexture * VulkanTextureStage::getActiveTexture() const {
@@ -78,6 +83,22 @@ VkSampler VulkanTextureStage::getSampler(const VulkanTexture * texture) const {
 
 	// TODO: Fix callers and change this into an assert/error/warning (same as in the OpenGL backend)
 	WrapMode wrapMode = texture->isNPOT() ? WrapClamp : getWrapMode();
+	FilterMode minFilter = getMinFilter();
+	FilterMode magFilter = getMagFilter();
+	bool mipmaps = texture->hasMipmaps();
 
-	return m_renderer->getSampler(wrapMode, getMinFilter(), getMagFilter(), texture->hasMipmaps(), m_lodBias);
+	uint32_t biasBits;
+	std::memcpy(&biasBits, &m_lodBias, sizeof(biasBits));
+	uint64_t key = uint64_t(wrapMode) | (uint64_t(minFilter) << 2) | (uint64_t(magFilter) << 3)
+	               | (uint64_t(mipmaps) << 4) | (uint64_t(biasBits) << 32);
+
+	uint64_t generation = m_renderer->samplerGeneration();
+	if(m_cachedSampler && m_cachedSamplerGeneration == generation && m_cachedSamplerKey == key) {
+		return m_cachedSampler;
+	}
+
+	m_cachedSampler = m_renderer->getSampler(wrapMode, minFilter, magFilter, mipmaps, m_lodBias);
+	m_cachedSamplerKey = key;
+	m_cachedSamplerGeneration = generation;
+	return m_cachedSampler;
 }

@@ -64,7 +64,7 @@ public:
 	void destroyStereoTarget() override;
 	bool beginStereo(const std::vector<StereoView> & views) override;
 	bool endStereo(bool uiActive) override;
-	void copyEyeToImage(size_t eye, u64 image) override;
+	bool copyEyeToImage(size_t eye, u64 image) override;
 	void drawEyeToWindow(const Vec2i & windowSize) override;
 	
 	bool createUITarget(const Vec2i & size) override;
@@ -313,12 +313,13 @@ void VRGraphicsOpenGL::blitToImage(GLuint image, const Vec2i & sourceOffset, con
 	
 }
 
-void VRGraphicsOpenGL::copyEyeToImage(size_t eye, u64 image) {
+bool VRGraphicsOpenGL::copyEyeToImage(size_t eye, u64 image) {
 	
 	glBindFramebuffer(GL_READ_FRAMEBUFFER, m_stereoResolveFramebuffer);
 	blitToImage(GLuint(image), Vec2i(s32(eye) * m_eyeSize.x, 0), m_eyeSize, m_eyeSize);
 	glBindFramebuffer(GL_FRAMEBUFFER, getOpenGLRenderer()->getRenderTarget());
 	
+	return true;
 }
 
 void VRGraphicsOpenGL::drawEyeToWindow(const Vec2i & windowSize) {

@@ -428,6 +428,9 @@ void levelInit() {
 	progressBarAdvance();
 	LoadLevelScreen();
 	LoadLevelScreenDestroy();
+	if(GRenderer) {
+		GRenderer->savePipelineCache();
+	}
 	
 	if(!CheckInPoly(player.pos) && LastValidPlayerPos.x != 0.f
 	   && LastValidPlayerPos.y != 0.f && LastValidPlayerPos.z != 0.f) {

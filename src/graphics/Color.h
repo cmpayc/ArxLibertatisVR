@@ -44,6 +44,10 @@ struct IntegerColorType {
 		return t == rhs.t;
 	}
 	
+	[[nodiscard]] constexpr bool operator!=(const IntegerColorType<TAG, T> & rhs) const noexcept {
+		return t != rhs.t;
+	}
+	
 };
 
 typedef IntegerColorType<struct ColorBGR_TAG,  u32> ColorBGR;

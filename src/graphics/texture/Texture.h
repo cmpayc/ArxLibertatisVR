@@ -57,6 +57,8 @@ public:
 	
 	bool hasMipmaps() const { return (m_flags & HasMipmaps) != 0; }
 	bool isIntensity() const { return (m_flags & Intensity) != 0; }
+	//! \return true if the texture uses shader surface effects (glow/lava, crystal, ice) that need model normals
+	bool hasSurfaceEffects() const { return m_hasSurfaceEffects; }
 	
 	Image & getImage() { return m_image; }
 	const res::path & getFileName() const { return m_filename; }
@@ -70,15 +72,21 @@ protected:
 		, m_flags(0)
 		, m_size(0)
 		, m_storedSize(0)
+		, m_hasSurfaceEffects(false)
 	{ }
 	
 	virtual bool create() = 0;
+	virtual bool loadCompressed(const res::path & filename) {
+		ARX_UNUSED(filename);
+		return false;
+	}
 	
 	Image::Format m_format;
 	TextureFlags m_flags;
 	
 	Vec2i m_size;
 	Vec2i m_storedSize;
+	bool m_hasSurfaceEffects;
 	
 	Image m_image;
 	res::path m_filename;

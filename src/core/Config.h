@@ -147,6 +147,7 @@ public:
 		float fsrSharpness;
 		float ambientOcclusion; //!< Strength in [0, 1], 0 = off
 		float bloom; //!< Strength in [0, 1], 0 = off
+		bool bloomIsDefault; //!< Not set in the config file, the default can still depend on the device (not saved)
 		float normalMaps; //!< Strength in [0, 1], 0 = off
 		float parallaxMapping; //!< Depth in [0, 1], 0 = off
 		float specular; //!< Strength of the highlights on shiny world surfaces in [0, 1], 0 = off
@@ -305,6 +306,27 @@ public:
 
 		//! MSAA samples of the 3D scene in VR with antialiasing on: 2 or 4 (2 is cheaper on standalone headsets)
 		int msaaSamples;
+
+		//! Headset display refresh rate in Hz (0 = system default, requires XR_FB_display_refresh_rate)
+		int refreshRate;
+
+		//! Fixed/dynamic foveated rendering level: 0 (off), 1 (low), 2 (medium), 3 (high) (requires XR_FB_foveation)
+		int foveation;
+
+		//! Dynamically adjust foveation level based on GPU load when supported by the runtime
+		bool foveationDynamic;
+
+		/*!
+		 * Sharpening of the eye images by the VR compositor: 0 (off), 1 (normal) or 2 (quality), for eye images smaller
+		 * than the display (requires XR_FB_composition_layer_settings)
+		 */
+		int sharpening;
+
+		/*!
+		 * Largest size of a sprite (flames, smoke, halos) relative to the smaller side of the view, 0 for no limit:
+		 * next to a fire many large blended sprites are on top of each other, too much for standalone headsets
+		 */
+		float spriteSizeLimit;
 
 		//! A shield raised towards a melee attacker blocks part of the hit, more with the Defense skill (VRCombat)
 		bool shieldBlock;

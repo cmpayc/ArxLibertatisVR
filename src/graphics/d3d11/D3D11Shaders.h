@@ -32,20 +32,50 @@
  */
 static const char d3d11ShaderSource[] = R"HLSL(
 
-cbuffer VSConstants : register(b0) {
+#ifdef __spirv__
+#define half_t min16float
+#define half2_t min16float2
+#define half3_t min16float3
+#define half4_t min16float4
+#else
+#define half_t float
+#define half2_t float2
+#define half3_t float3
+#define half4_t float4
+#endif
+
+#ifdef MULTIVIEW
+struct VSViewConstants {
 	float4x4 transform;
-	float4 jitter; // xy = sub-pixel offset in normalized device coordinates
 	float4 camera; // World position of the camera
 	float4x4 modelToWorld; // From pre-transformed model vertices to world space, for per-pixel highlights
+};
+
+cbuffer VSConstants : register(b0) {
+	VSViewConstants vsViews[2];
+};
+#else
+cbuffer VSConstants : register(b0) {
+	float4x4 transform;
+	#ifndef __spirv__
+	float4 jitter; // xy = sub-pixel offset in normalized device coordinates
+	#endif
+	float4 camera; // World position of the camera
+	float4x4 modelToWorld; // From pre-transformed model vertices to world space, for per-pixel highlights
+	#ifndef __spirv__
 	float4x4 worldToClip; // From world space to clip space in the 3D scene, for tessellated models
 	float4x4 prevTransform; // Like transform for the positions of the previous frame (differs for VR eyes)
+	#endif
 };
+#endif
 
 cbuffer PSConstants : register(b0) {
 	int4 stages[3]; // x = color op, y = alpha op, z = has texture
 	float4 fogColor;
 	float4 fogParams; // x = start, y = end, z = enabled, w = alpha reference (< 0: no test)
-	float4 reliefParams; // x = normal map slope scale, y = parallax depth relative to the texture size, z = cavity darkening of models
+	// x = normal map slope scale, y = parallax depth relative to the texture size, z = cavity darkening of models,
+	// w = log2 of the relief map size (only set by Vulkan)
+	float4 reliefParams;
 	float4 specularParams; // x = highlight strength, y = exponent, z = metallic, w = highlight setting
 	float4 surfaceParams; // x = reflectivity, y = 1 for blended draws, z = 1 for water surfaces, w = 1 for models
 	float4 effectParams; // x = time in seconds (repeating), y = lava glow
@@ -60,9 +90,18 @@ cbuffer ClearConstants : register(b1) {
 // Lights for per-pixel lighting of world geometry, see ApplyTileLights()
 cbuffer LightConstants : register(b6) {
 	int4 lightCount; // x = dynamic lights, y = debug view, z = all lights including the ones only for highlights
-	float4 lights[256]; // Per light: position + fall start, color * intensity + fall end
+	float4 lights[256]; // Per light: position + fall end, color * intensity + 1 / (fall end - fall start)
 };
 
+#if defined(__spirv__) && defined(SCENE_SET1)
+[[vk::binding(0, 1)]] Texture2D texture0 : register(t0);
+[[vk::binding(1, 1)]] Texture2D texture1 : register(t1);
+[[vk::binding(2, 1)]] Texture2D texture2 : register(t2);
+[[vk::binding(3, 1)]] Texture2D reliefMap : register(t3); // Slope and height of the stage 0 texture, see psNormalMap
+[[vk::binding(4, 1)]] SamplerState sampler0 : register(s0);
+[[vk::binding(5, 1)]] SamplerState sampler1 : register(s1);
+[[vk::binding(6, 1)]] SamplerState sampler2 : register(s2);
+#else
 Texture2D texture0 : register(t0);
 Texture2D texture1 : register(t1);
 Texture2D texture2 : register(t2);
@@ -70,6 +109,7 @@ Texture2D reliefMap : register(t3); // Slope and height of the stage 0 texture, 
 SamplerState sampler0 : register(s0);
 SamplerState sampler1 : register(s1);
 SamplerState sampler2 : register(s2);
+#endif
 
 #ifdef SAMPLE_SHADING
 #define INTERPOLATION sample
@@ -79,158 +119,260 @@ SamplerState sampler2 : register(s2);
 
 struct VSOutput {
 	float4 position : SV_Position;
-	float4 color : COLOR0;
+	half4_t color : COLOR0;
 	float2 uv0 : TEXCOORD0;
+	#if !defined(SIMPLE_SHADER) && !defined(WORLD_RELIEF_SHADER)
 	float2 uv1 : TEXCOORD1;
 	float2 uv2 : TEXCOORD2;
+	#endif
 	float fog : TEXCOORD3;
+	#ifndef SIMPLE_SHADER
+	#ifndef __spirv__
 	float4 clip : TEXCOORD4;     // Clip position without jitter
 	float4 prevClip : TEXCOORD5; // Clip position in the previous frame, w <= 0 if unknown
+	#endif
 	float3 world : TEXCOORD6;    // World position for per-pixel lighting
 	float3 normal : TEXCOORD7;   // World normal for per-pixel lighting, zero if not lit
 	float3 view : TEXCOORD8;     // From the world position to the camera
+	#endif
 };
 
 struct PSInput {
 	float4 position : SV_Position;
-	float4 color : COLOR0;
+	half4_t color : COLOR0;
 	INTERPOLATION float2 uv0 : TEXCOORD0;
+	#if !defined(SIMPLE_SHADER) && !defined(WORLD_RELIEF_SHADER)
 	INTERPOLATION float2 uv1 : TEXCOORD1;
 	INTERPOLATION float2 uv2 : TEXCOORD2;
+	#endif
 	float fog : TEXCOORD3;
+	#ifndef SIMPLE_SHADER
+	#ifndef __spirv__
 	float4 clip : TEXCOORD4;
 	float4 prevClip : TEXCOORD5;
+	#endif
 	INTERPOLATION float3 world : TEXCOORD6;
 	INTERPOLATION float3 normal : TEXCOORD7;
 	float3 view : TEXCOORD8;
+	#endif
 };
 
 struct PSOutput {
-	float4 color : SV_Target0;
+	half4_t color : SV_Target0;
+	#ifndef __spirv__
 	float4 motion : SV_Target1; // xy = previous - current position in NDC, w = 1 if valid
 	float4 surface : SV_Target2; // xy = encoded normal, z = reflectivity, w = 1 to replace the old value
 	float4 shading : SV_Target3; // x = brightness of the light at the surface, y = 1 if shadows can darken it, w = 1 to replace
+	#endif
 };
 
-VSOutput makeOutput(float4 clip, float4 prevClip, float4 color, float2 uv0, float2 uv1, float2 uv2) {
+#if defined(__spirv__) && defined(SCENE_SET1)
+// Opaque draws clear the bloom mask in the scene alpha, see PipelineState::clearAlpha
+[[vk::constant_id(0)]] const bool clearAlpha = false;
+#define OUTPUT_COLOR(c) half4_t((c).rgb, clearAlpha ? half_t(0) : half_t((c).a))
+#else
+#define OUTPUT_COLOR(c) half4_t(c)
+#endif
+
+#ifdef MULTIVIEW
+#define VS_VIEW_PARAM , uint viewIndex : SV_ViewID
+#define VS_TRANSFORM vsViews[viewIndex].transform
+#define VS_CAMERA vsViews[viewIndex].camera
+#define VS_MODEL_TO_WORLD vsViews[viewIndex].modelToWorld
+#else
+#define VS_VIEW_PARAM
+#define VS_TRANSFORM transform
+#define VS_CAMERA camera
+#define VS_MODEL_TO_WORLD modelToWorld
+#endif
+
+#ifdef SIMPLE_SHADER
+VSOutput makeSimpleOutput(float4 clip, half4_t color, float2 uv0) {
 	VSOutput o;
+	o.position = float4(clip.xy, (clip.z + clip.w) * 0.5, clip.w);
+	o.color = color;
+	o.uv0 = uv0;
+	// The eye-plane distance - both the TL and the projection matrices put view.z into w
+	o.fog = clip.w;
+	return o;
+}
+
+VSOutput vsTL(float4 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0 VS_VIEW_PARAM) {
+	return makeSimpleOutput(mul(VS_TRANSFORM, position), color, uv);
+}
+
+VSOutput vsWorld(float3 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0 VS_VIEW_PARAM) {
+	return makeSimpleOutput(mul(VS_TRANSFORM, float4(position, 1)), color, uv);
+}
+#elif defined(WORLD_RELIEF_SHADER)
+VSOutput vsWorld(float3 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0,
+                 float3 normal : NORMAL VS_VIEW_PARAM) {
+	float4 clip = mul(VS_TRANSFORM, float4(position, 1));
+	VSOutput o;
+	o.position = float4(clip.xy, (clip.z + clip.w) * 0.5, clip.w);
+	o.color = color;
+	o.uv0 = uv;
+	o.fog = clip.w;
+	o.world = position;
+	o.normal = normal;
+	o.view = VS_CAMERA.xyz - position;
+	return o;
+}
+#else
+VSOutput makeOutput(float4 clip, float4 prevClip, half4_t color, float2 uv0, float2 uv1, float2 uv2) {
+	VSOutput o;
+	#ifndef __spirv__
 	o.position = float4(clip.xy + jitter.xy * clip.w, (clip.z + clip.w) * 0.5, clip.w);
+	#else
+	o.position = float4(clip.xy, (clip.z + clip.w) * 0.5, clip.w);
+	#endif
 	o.color = color;
 	o.uv0 = uv0;
 	o.uv1 = uv1;
 	o.uv2 = uv2;
 	// The eye-plane distance - both the TL and the projection matrices put view.z into w
 	o.fog = clip.w;
+	#ifndef __spirv__
 	o.clip = clip;
 	o.prevClip = prevClip;
+	#endif
 	o.world = float3(0, 0, 0);
 	o.normal = float3(0, 0, 0);
 	o.view = float3(0, 0, 0);
 	return o;
 }
 
-VSOutput vsTL(float4 position : POSITION, float4 color : COLOR, float2 uv : TEXCOORD0,
-              float4 prevPosition : PREVPOSITION, float3 normal : NORMAL) {
+VSOutput vsTL(float4 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0,
+              #ifndef __spirv__
+              float4 prevPosition : PREVPOSITION,
+              #endif
+              float3 normal : NORMAL VS_VIEW_PARAM) {
+	#ifndef __spirv__
 	float4 prevClip = prevPosition.w > 0 ? mul(prevTransform, prevPosition) : float4(0, 0, 0, 0);
-	VSOutput o = makeOutput(mul(transform, position), prevClip, color, uv, float2(0, 0), float2(0, 0));
+	#else
+	float4 prevClip = float4(0, 0, 0, 0);
+	#endif
+	VSOutput o = makeOutput(mul(VS_TRANSFORM, position), prevClip, color, uv, float2(0, 0), float2(0, 0));
 	// Models provide a world space normal for per-pixel highlights
 	if(dot(normal, normal) > 0) {
-		float4 world = mul(modelToWorld, position);
+		float4 world = mul(VS_MODEL_TO_WORLD, position);
 		o.world = world.xyz / world.w;
 		o.normal = normal;
-		o.view = camera.xyz - o.world;
+		o.view = VS_CAMERA.xyz - o.world;
 	}
 	return o;
 }
 
-VSOutput vsWorld(float3 position : POSITION, float4 color : COLOR, float2 uv : TEXCOORD0,
-                 float3 normal : NORMAL) {
-	VSOutput o = makeOutput(mul(transform, float4(position, 1)), float4(0, 0, 0, 0), color, uv, float2(0, 0),
+VSOutput vsWorld(float3 position : POSITION, half4_t color : COLOR, float2 uv : TEXCOORD0,
+                 float3 normal : NORMAL VS_VIEW_PARAM) {
+	VSOutput o = makeOutput(mul(VS_TRANSFORM, float4(position, 1)), float4(0, 0, 0, 0), color, uv, float2(0, 0),
 	                        float2(0, 0));
 	o.world = position;
 	o.normal = normal;
-	o.view = camera.xyz - position;
+	o.view = VS_CAMERA.xyz - position;
 	return o;
 }
 
-// Distance range where the parallax mapping fades out
+VSOutput vsWorld3(float3 position : POSITION, half4_t color : COLOR, float2 uv0 : TEXCOORD0,
+                  float2 uv1 : TEXCOORD1, float2 uv2 : TEXCOORD2 VS_VIEW_PARAM) {
+	VSOutput o = makeOutput(mul(VS_TRANSFORM, float4(position, 1)), float4(0, 0, 0, 0), color, uv0, uv1, uv2);
+	o.world = position;
+	o.view = VS_CAMERA.xyz - position;
+	return o;
+}
+#endif
+
+// Distance range where the parallax mapping fades out, and raymarch iteration counts
+#ifdef MOBILE_RELIEF
+static const float ParallaxFadeStart = 450;
+static const float ParallaxFadeEnd = 900;
+static const float PomMaxSteps = 6;
+#else
 static const float ParallaxFadeStart = 1200;
 static const float ParallaxFadeEnd = 2000;
+static const float PomLinearMax = 16;
+static const float PomLinearMin = 6;
+static const int PomBinarySteps = 4;
+#endif
 
 // Broad, weak highlights of leather, relative to the highlight setting
 static const float LeatherExponent = 12;
 static const float LeatherHighlight = 0.3;
 
 // Diffuse light of the first diffuseCount lights and Blinn-Phong highlights of all lights if the exponent is not
-// zero, with the same falloff as ApplyTileLights()
+// zero, with the same falloff as ApplyTileLights(). The normal and the view direction must be normalized.
 void pixelLighting(float3 position, float3 normal, float3 view, int diffuseCount, int count, float exponent,
-                   out float3 diffuse, out float3 specular) {
-	diffuse = float3(0, 0, 0);
-	specular = float3(0, 0, 0);
+                   out half3_t diffuse, out half3_t specular) {
+	diffuse = half3_t(0, 0, 0);
+	specular = half3_t(0, 0, 0);
+	float normalView = 0;
+	// Highlights are below 1/4096 past this squared cosine, which is the case for most lights
+	float minCosHalf2 = 0;
+	[branch] if(exponent > 0) {
+		normalView = dot(normal, view);
+		minCosHalf2 = exp2(-24 / max(exponent, 1));
+	}
 	[loop] for(int i = 0; i < count; i++) {
 		float4 a = lights[i * 2];
-		float4 b = lights[i * 2 + 1];
 		float3 toLight = a.xyz - position;
 		float distance2 = dot(toLight, toLight);
-		if(distance2 >= b.w * b.w) {
+		float normalLight = dot(normal, toLight);
+		if(distance2 >= a.w * a.w || normalLight <= 0) {
 			continue;
 		}
-		float distance = sqrt(distance2);
-		float3 direction = toLight / max(distance, 0.0001);
-		float cosAngle = dot(normal, direction);
-		if(cosAngle <= 0) {
-			continue;
-		}
-		float falloff = (distance <= a.w) ? 1 : saturate((b.w - distance) / max(b.w - a.w, 0.0001));
+		float4 b = lights[i * 2 + 1];
+		float invDist = rsqrt(max(distance2, 1e-8));
+		float cosAngle = normalLight * invDist;
+		half3_t lightColor = half3_t(b.rgb) * half_t(saturate((a.w - distance2 * invDist) * b.w));
 		if(i < diffuseCount) {
-			diffuse += b.rgb * (cosAngle * falloff);
+			diffuse += lightColor * half_t(cosAngle);
 		}
 		if(exponent > 0) {
-			float cosHalf = saturate(dot(normal, normalize(direction + view)));
-			specular += b.rgb * (pow(cosHalf, exponent) * falloff);
+			// The half vector is the sum of two unit vectors, so its products follow from those of the vectors.
+			// Full precision for the highlight shape: in FP16 the steps of the cosine near 1 raised to exponents up
+			// to 128 (glass, water, crystal) show up as bands
+			float normalHalf = cosAngle + normalView;
+			float halfLength2 = 2 + 2 * dot(toLight, view) * invDist;
+			// There is no half vector if the light is opposite to the viewer, only rounding errors
+			if(normalHalf > 0 && halfLength2 > 1e-6 && normalHalf * normalHalf > minCosHalf2 * halfLength2) {
+				float cosHalf2 = saturate(normalHalf * normalHalf / halfLength2);
+				specular += lightColor * half_t(pow(cosHalf2, exponent * 0.5));
+			}
 		}
 	}
 	// Sharper highlights are brighter so that they keep about the same energy
-	specular *= (exponent + 8) / 32;
+	specular *= half_t((exponent + 8) / 32);
 }
 
-VSOutput vsWorld3(float3 position : POSITION, float4 color : COLOR, float2 uv0 : TEXCOORD0,
-                  float2 uv1 : TEXCOORD1, float2 uv2 : TEXCOORD2) {
-	VSOutput o = makeOutput(mul(transform, float4(position, 1)), float4(0, 0, 0, 0), color, uv0, uv1, uv2);
-	o.world = position;
-	o.view = camera.xyz - position;
-	return o;
-}
-
-float3 combineColor(int op, float3 previous, float3 texel) {
+half3_t combineColor(int op, half3_t previous, half3_t texel) {
 	if(op == 1) {
 		return texel;
 	} else if(op == 2) {
 		return texel * previous;
 	} else if(op == 3) {
-		return texel * previous * 2;
+		return texel * previous * half_t(2);
 	} else if(op == 4) {
-		return texel * previous * 4;
+		return texel * previous * half_t(4);
 	}
 	return previous;
 }
 
-float combineAlpha(int op, float previous, float texel) {
+half_t combineAlpha(int op, half_t previous, half_t texel) {
 	if(op == 1) {
 		return texel;
 	} else if(op == 2) {
 		return texel * previous;
 	} else if(op == 3) {
-		return texel * previous * 2;
+		return texel * previous * half_t(2);
 	} else if(op == 4) {
-		return texel * previous * 4;
+		return texel * previous * half_t(4);
 	}
 	return previous;
 }
 
-float4 combine(int4 stage, float4 previous, float4 texel) {
-	return saturate(float4(combineColor(stage.x, previous.rgb, texel.rgb),
-	                       combineAlpha(stage.y, previous.a, texel.a)));
+half4_t combine(int4 stage, half4_t previous, half4_t texel) {
+	return saturate(half4_t(combineColor(stage.x, previous.rgb, texel.rgb),
+	                        combineAlpha(stage.y, previous.a, texel.a)));
 }
 
 )HLSL"
@@ -242,20 +384,23 @@ void modelReliefLighting(float3 position, float3 normal, float3 bumped, int coun
 	bumpedLight = 0;
 	[loop] for(int i = 0; i < count; i++) {
 		float4 a = lights[i * 2];
-		float4 b = lights[i * 2 + 1];
 		float3 toLight = a.xyz - position;
 		float distance2 = dot(toLight, toLight);
-		if(distance2 >= b.w * b.w) {
+		if(distance2 >= a.w * a.w) {
 			continue;
 		}
+		float4 b = lights[i * 2 + 1];
 		float distance = sqrt(distance2);
 		float3 direction = toLight / max(distance, 0.0001);
-		float falloff = (distance <= a.w) ? 1 : saturate((b.w - distance) / max(b.w - a.w, 0.0001));
-		float intensity = dot(b.rgb, float3(0.333, 0.333, 0.333)) * falloff;
+		float intensity = dot(b.rgb, float3(0.333, 0.333, 0.333)) * saturate((a.w - distance) * b.w);
 		flatLight += intensity * saturate(dot(normal, direction));
 		bumpedLight += intensity * saturate(dot(bumped, direction));
 	}
 }
+
+#ifdef MOBILE_RELIEF
+float2 parallaxMobile(float2 uv0, float2 offset, float2 dx0, float2 dy0); // In vulkanShaderSource
+#endif
 
 // Lava churns: its texture is slowly pushed around by overlapping waves over the surface (frequencies of the time are
 // multiples of 0.1, see LavaTimePeriod)
@@ -273,6 +418,7 @@ float lavaPulse(float3 world, float time) {
 	return 0.65 + 0.35 * sin(p.x * 1.7 + p.y * 1.3 + time * 1.2) * sin(p.y * 2.3 - p.x * 0.9 - time * 0.8);
 }
 
+#ifndef __spirv__
 // Octahedral encoding of a unit vector into [0, 1]^2
 float2 encodeNormal(float3 n) {
 	n /= abs(n.x) + abs(n.y) + abs(n.z);
@@ -282,6 +428,7 @@ float2 encodeNormal(float3 n) {
 	}
 	return e * 0.5 + 0.5;
 }
+#endif
 
 float3 decodeNormal(float2 e) {
 	e = e * 2 - 1;
@@ -293,6 +440,7 @@ float3 decodeNormal(float2 e) {
 
 )HLSL"
 R"HLSL(
+#if !defined(SIMPLE_SHADER) && !defined(WORLD_RELIEF_SHADER)
 PSOutput psMain(PSInput input
 #ifdef SAMPLE_SHADING
                 , uint sampleIndex : SV_SampleIndex
@@ -335,6 +483,8 @@ PSOutput psMain(PSInput input
 
 	// Parallax occlusion mapping: march the view ray through the height field below the surface, with the
 	// average height at the surface
+	bool hasReliefSample = false;
+	float4 cachedRelief = float4(0.5, 0.5, 0.5, 1);
 	[branch] if(relief && reliefParams.y > 0) {
 		float det = dot(worldDx, dp2perp);
 		float viewDistance = length(input.view);
@@ -346,28 +496,34 @@ PSOutput psMain(PSInput input
 			// Texture coordinate change from the surface to the full depth along the view ray
 			float depth = reliefParams.y * fade / uvPerWorld;
 			float2 offset = -float2(dot(gradU, view), dot(gradV, view)) / det * (depth / max(cosView, 0.2));
-			int steps = int(lerp(16, 6, cosView));
+			#ifdef MOBILE_RELIEF
+			uv0 = parallaxMobile(uv0, offset, dx0, dy0);
+			#else
+			int steps = int(lerp(PomLinearMax, PomLinearMin, saturate(cosView)));
 			float stepSize = 1.0 / steps;
 			float2 uv = uv0 - offset * 0.5;
 			float2 delta = offset * stepSize;
 			float layer = 0;
-			float surface = 1 - reliefMap.SampleGrad(sampler0, uv, dx0, dy0).b;
+			float4 reliefSample = reliefMap.SampleGrad(sampler0, uv, dx0, dy0);
+			float surface = 1 - reliefSample.b;
 			float2 previousUV = uv;
 			[loop] for(int i = 0; i < steps && layer < surface; i++) {
 				previousUV = uv;
 				uv += delta;
 				layer += stepSize;
-				surface = 1 - reliefMap.SampleGrad(sampler0, uv, dx0, dy0).b;
+				reliefSample = reliefMap.SampleGrad(sampler0, uv, dx0, dy0);
+				surface = 1 - reliefSample.b;
 			}
 			// Refine the intersection between the last two steps with a binary search
 			float2 startUV = previousUV;
 			float startLayer = layer - stepSize;
 			float2 endUV = uv;
 			float endLayer = layer;
-			[unroll] for(int j = 0; j < 4; j++) {
+			[unroll] for(int j = 0; j < PomBinarySteps; j++) {
 				float2 middleUV = (startUV + endUV) * 0.5;
 				float middleLayer = (startLayer + endLayer) * 0.5;
-				if(middleLayer < 1 - reliefMap.SampleGrad(sampler0, middleUV, dx0, dy0).b) {
+				reliefSample = reliefMap.SampleGrad(sampler0, middleUV, dx0, dy0);
+				if(middleLayer < 1 - reliefSample.b) {
 					startUV = middleUV;
 					startLayer = middleLayer;
 				} else {
@@ -376,6 +532,9 @@ PSOutput psMain(PSInput input
 				}
 			}
 			uv0 = (startUV + endUV) * 0.5;
+			cachedRelief = reliefSample;
+			hasReliefSample = true;
+			#endif
 		}
 	}
 	
@@ -384,7 +543,10 @@ PSOutput psMain(PSInput input
 	[branch] if(relief && reliefParams.x > 0) {
 		float scale = rsqrt(max(max(dot(gradU, gradU), dot(gradV, gradV)), 1e-20));
 		// Height grows with the brightness, the surface normal leans against the slope
-		float2 slope = (reliefMap.SampleGrad(sampler0, uv0, dx0, dy0).rg * 2 - 1) * reliefParams.x;
+		[branch] if(!hasReliefSample) {
+			cachedRelief = reliefMap.SampleGrad(sampler0, uv0, dx0, dy0);
+		}
+		float2 slope = (cachedRelief.rg * 2 - 1) * reliefParams.x;
 		float3 bumped = normalize(normal - (gradU * slope.x + gradV * slope.y) * scale);
 		if(all(isfinite(bumped))) {
 			normal = bumped;
@@ -412,16 +574,16 @@ PSOutput psMain(PSInput input
 	}
 
 	// Add the dynamic lights
-	float3 dynamicLight = float3(0, 0, 0);
-	float3 specular = float3(0, 0, 0);
+	half3_t dynamicLight = half3_t(0, 0, 0);
+	half3_t specular = half3_t(0, 0, 0);
 	bool shiny = specularParams.x > 0 && lightCount.z > 0;
 	[branch] if((lightCount.x > 0 || shiny) && normalLength > 0.01) {
 		// Water is drawn on top of the lit ground and models are already lit, they only get the highlights
 		int diffuseCount = (water || surfaceParams.w != 0) ? 0 : lightCount.x;
 		pixelLighting(input.world, normal, normalize(input.view), diffuseCount, shiny ? lightCount.z : diffuseCount,
 		              shiny ? exponent : 0, dynamicLight, specular);
-		specular *= armor ? specularParams.x * metal + specularParams.w * LeatherHighlight * sheen : specularParams.x;
-		color.rgb = saturate(color.rgb + dynamicLight);
+		specular *= half_t(armor ? specularParams.x * metal + specularParams.w * LeatherHighlight * sheen : specularParams.x);
+		color.rgb = saturate(color.rgb + float3(dynamicLight));
 	}
 	
 	// Models are lit per vertex: the relief changes that lighting by how much more or less light the bumped
@@ -432,22 +594,24 @@ PSOutput psMain(PSInput input
 		modelReliefLighting(input.world, flatNormal, normal, lightCount.z, flatLight, bumpedLight);
 		const float ambient = 0.15;
 		color.rgb *= clamp((bumpedLight + ambient) / (flatLight + ambient), 0.6, 1.6);
-		float height = reliefMap.SampleGrad(sampler0, uv0, dx0, dy0).b;
+		float height = cachedRelief.b;
 		color.rgb *= 1 - saturate((0.5 - height) * 2) * 0.5 * reliefParams.z;
 	}
 	// The light that reaches the surface, which the dynamic shadows take away from
 	float3 surfaceLight = saturate(color.rgb);
+	#ifndef __spirv__
 	float incidentLight = dot(surfaceLight, float3(0.299, 0.587, 0.114));
+	#endif
 	float4 texel0 = float4(1, 1, 1, 1);
 	[branch] if(stages[0].z != 0) {
 		texel0 = texture0.SampleGrad(sampler0, uv0, dx0, dy0);
-		color = combine(stages[0], color, texel0);
+		color = combine(stages[0], half4_t(color), half4_t(texel0));
 	}
 	[branch] if(stages[1].z != 0) {
-		color = combine(stages[1], color, texture1.SampleGrad(sampler1, input.uv1, dx1, dy1));
+		color = combine(stages[1], half4_t(color), half4_t(texture1.SampleGrad(sampler1, input.uv1, dx1, dy1)));
 	}
 	[branch] if(stages[2].z != 0) {
-		color = combine(stages[2], color, texture2.SampleGrad(sampler2, input.uv2, dx2, dy2));
+		color = combine(stages[2], half4_t(color), half4_t(texture2.SampleGrad(sampler2, input.uv2, dx2, dy2)));
 	}
 
 	// Polished metal of armor reflects its surroundings. Without environment maps they are a room lit from above with
@@ -505,7 +669,7 @@ PSOutput psMain(PSInput input
 		color.rgb += step(0.997, hash) * (0.25 * iceMask * fade * saturate(lighting * 2));
 		color.rgb = saturate(color.rgb);
 		// The earth between the ice is not shiny
-		specular *= lerp(0.3, 1, iceMask);
+		specular *= half_t(lerp(0.3, 1, iceMask));
 	}
 
 	// Metals tint the highlights with their color, darker parts of other surfaces are less shiny
@@ -547,7 +711,8 @@ PSOutput psMain(PSInput input
 	}
 	
 	PSOutput o;
-	o.color = color;
+	o.color = OUTPUT_COLOR(color);
+	#ifndef __spirv__
 	// Per-object motion, only written for opaque geometry while the motion target is bound
 	o.motion = float4(0, 0, 0, 0);
 	if(input.prevClip.w > 0 && input.clip.w > 0) {
@@ -565,8 +730,10 @@ PSOutput psMain(PSInput input
 	// Models do not: their shadow map depth is too coarse for their curved surfaces, which flickered.
 	bool receiver = normalLength > 0.01 && !water && !lava && surfaceParams.w == 0;
 	o.shading = float4(incidentLight, receiver ? 1 : 0, 0, (surfaceParams.y == 0) ? 1 : 0);
+	#endif
 	return o;
 }
+#endif
 
 float4 vsClear(uint id : SV_VertexID) : SV_Position {
 	float2 p = float2((id << 1) & 2, id & 2);
@@ -602,8 +769,8 @@ BlitOutput vsOverlay(float4 position : POSITION, float2 uv : TEXCOORD0) {
 	return o;
 }
 
-float4 psBlit(BlitOutput input) : SV_Target {
-	return texture0.Sample(sampler0, input.uv);
+half4_t psBlit(BlitOutput input) : SV_Target {
+	return half4_t(texture0.Sample(sampler0, input.uv));
 }
 
 cbuffer MotionConstants : register(b2) {
@@ -1034,69 +1201,69 @@ float bloomDistanceFade(float2 uv) {
 	return result;
 }
 
-float3 bloomSample(float2 uv) {
-	return texture0.Sample(sampler0, clamp(uv, bloomClamp.xy, bloomClamp.zw)).rgb;
+half3_t bloomSample(float2 uv) {
+	return half3_t(texture0.Sample(sampler0, clamp(uv, bloomClamp.xy, bloomClamp.zw)).rgb);
 }
 
 // A sample of the scene, none if any of the four pixels it filters gives off no bloom
-float3 bloomSampleScene(float2 uv) {
+half3_t bloomSampleScene(float2 uv) {
 	int2 pixel = int2(floor(clamp(uv, bloomClamp.xy, bloomClamp.zw) * bloomSource.zw - 0.5));
 	uint masked = sceneMasked(pixel) | sceneMasked(pixel + int2(1, 0)) | sceneMasked(pixel + int2(0, 1))
 	              | sceneMasked(pixel + int2(1, 1));
-	return masked ? float3(0, 0, 0) : bloomSample(uv) * bloomDistanceFade(uv);
+	return masked ? half3_t(0, 0, 0) : bloomSample(uv) * half_t(bloomDistanceFade(uv));
 }
 
-float3 bloomThreshold(float3 color) {
-	float brightness = max(color.r, max(color.g, color.b));
-	float knee = bloomParams.y;
-	float soft = clamp(brightness - bloomParams.x + knee, 0, 2 * knee);
-	soft = soft * soft / (4 * knee + 0.00001);
-	float contribution = max(soft, brightness - bloomParams.x) / max(brightness, 0.00001);
+half3_t bloomThreshold(half3_t color) {
+	half_t brightness = max(color.r, max(color.g, color.b));
+	half_t knee = half_t(bloomParams.y);
+	half_t soft = clamp(brightness - half_t(bloomParams.x) + knee, half_t(0), half_t(2) * knee);
+	soft = soft * soft / (half_t(4) * knee + half_t(0.0001));
+	half_t contribution = max(soft, brightness - half_t(bloomParams.x)) / max(brightness, half_t(0.0001));
 	return color * contribution;
 }
 
-float bloomKarisWeight(float3 color) {
+half_t bloomKarisWeight(half3_t color) {
 	// Averaging by luma weight avoids flickering from single bright pixels
-	return 1 / (1 + dot(color, float3(0.2126, 0.7152, 0.0722)));
+	return half_t(1) / (half_t(1) + dot(color, half3_t(0.2126, 0.7152, 0.0722)));
 }
 
 // First downsample from the scene with the threshold
-float4 psBloomPrefilter(BlitOutput input) : SV_Target {
+half4_t psBloomPrefilter(BlitOutput input) : SV_Target {
 	float2 t = bloomSource.xy;
-	float3 a = bloomThreshold(bloomSampleScene(input.uv + t * float2(-1, -1)));
-	float3 b = bloomThreshold(bloomSampleScene(input.uv + t * float2(1, -1)));
-	float3 c = bloomThreshold(bloomSampleScene(input.uv + t * float2(-1, 1)));
-	float3 d = bloomThreshold(bloomSampleScene(input.uv + t * float2(1, 1)));
-	float wa = bloomKarisWeight(a), wb = bloomKarisWeight(b), wc = bloomKarisWeight(c), wd = bloomKarisWeight(d);
-	return float4((a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd), 1);
+	half3_t a = bloomThreshold(bloomSampleScene(input.uv + t * float2(-1, -1)));
+	half3_t b = bloomThreshold(bloomSampleScene(input.uv + t * float2(1, -1)));
+	half3_t c = bloomThreshold(bloomSampleScene(input.uv + t * float2(-1, 1)));
+	half3_t d = bloomThreshold(bloomSampleScene(input.uv + t * float2(1, 1)));
+	half_t wa = bloomKarisWeight(a), wb = bloomKarisWeight(b), wc = bloomKarisWeight(c), wd = bloomKarisWeight(d);
+	return half4_t((a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd), half_t(1));
 }
 
-float4 psBloomDownsample(BlitOutput input) : SV_Target {
+half4_t psBloomDownsample(BlitOutput input) : SV_Target {
 	float2 t = bloomSource.xy;
-	float3 sum = bloomSample(input.uv + t * float2(-1, -1)) + bloomSample(input.uv + t * float2(1, -1))
-	           + bloomSample(input.uv + t * float2(-1, 1)) + bloomSample(input.uv + t * float2(1, 1));
-	return float4(sum * 0.25, 1);
+	half3_t sum = bloomSample(input.uv + t * float2(-1, -1)) + bloomSample(input.uv + t * float2(1, -1))
+	            + bloomSample(input.uv + t * float2(-1, 1)) + bloomSample(input.uv + t * float2(1, 1));
+	return half4_t(sum * half_t(0.25), half_t(1));
 }
 
 // 3x3 tent filter, added to the next larger level by the blend state
-float4 psBloomUpsample(BlitOutput input) : SV_Target {
+half4_t psBloomUpsample(BlitOutput input) : SV_Target {
 	float2 t = bloomSource.xy;
-	float3 sum = bloomSample(input.uv) * 4;
+	half3_t sum = bloomSample(input.uv) * half_t(4);
 	sum += (bloomSample(input.uv + t * float2(-1, 0)) + bloomSample(input.uv + t * float2(1, 0))
-	        + bloomSample(input.uv + t * float2(0, -1)) + bloomSample(input.uv + t * float2(0, 1))) * 2;
+	        + bloomSample(input.uv + t * float2(0, -1)) + bloomSample(input.uv + t * float2(0, 1))) * half_t(2);
 	sum += bloomSample(input.uv + t * float2(-1, -1)) + bloomSample(input.uv + t * float2(1, -1))
 	       + bloomSample(input.uv + t * float2(-1, 1)) + bloomSample(input.uv + t * float2(1, 1));
-	return float4(sum / 16, 1);
+	return half4_t(sum / half_t(16), half_t(1));
 }
 
 /*
  * Added to the scene by the blend state. The glows of lights close to each other overlapped and added up to twice as
  * bright (user: a mess): the bloom saturates softly towards a limit instead, a weak glow stays about the same.
  */
-float4 psBloomComposite(BlitOutput input) : SV_Target {
-	const float limit = 0.5;
-	float3 bloom = psBloomUpsample(input).rgb * bloomParams.z;
-	return float4(limit * (1 - exp(-bloom / limit)), 1);
+half4_t psBloomComposite(BlitOutput input) : SV_Target {
+	const half_t limit = half_t(0.5);
+	half3_t bloom = psBloomUpsample(input).rgb * half_t(bloomParams.z);
+	return half4_t(limit * (half_t(1) - exp(-bloom / limit)), half_t(1));
 }
 
 /*
@@ -1111,29 +1278,33 @@ cbuffer GradingConstants : register(b5) {
 	float4 gradeTone;      // x = exposure, y = gamma (< 1 brightens dark areas), z = contrast pivot
 };
 
-float4 psColorGrading(BlitOutput input) : SV_Target {
+half4_t applyColorGrading(half3_t color, float2 uv) {
 
-	float3 color = texture0.Sample(sampler0, input.uv).rgb * gradeTint.rgb * gradeTone.x;
+	color *= half3_t(gradeTint.rgb) * half_t(gradeTone.x);
 
 	// Arx scenes are dark, lift the shadows and mid tones without changing white
-	color = pow(max(color, 0), gradeTone.y);
+	color = pow(max(color, half_t(0)), half_t(gradeTone.y));
 
 	// Contrast around a dark pivot so that most of the image does not get darker
-	color = (color - gradeTone.z) * gradeParams.x + gradeTone.z;
+	color = (color - half_t(gradeTone.z)) * half_t(gradeParams.x) + half_t(gradeTone.z);
 	
-	float luma = dot(saturate(color), float3(0.2126, 0.7152, 0.0722));
-	color = lerp(luma.xxx, color, gradeParams.y);
+	half_t luma = dot(saturate(color), half3_t(0.2126, 0.7152, 0.0722));
+	color = lerp(luma.xxx, color, half_t(gradeParams.y));
 	
 	// Split toning: separate tints for shadows and highlights
-	color += gradeShadows.rgb * (1 - smoothstep(0, 0.5, luma));
-	color += gradeHighlights.rgb * smoothstep(0.4, 1, luma);
+	color += half3_t(gradeShadows.rgb) * (half_t(1) - smoothstep(half_t(0), half_t(0.5), luma));
+	color += half3_t(gradeHighlights.rgb) * smoothstep(half_t(0.4), half_t(1), luma);
 	
 	// Darken towards the corners
-	float2 offset = (input.uv - 0.5) * float2(gradeParams.w, 1);
-	float vignette = smoothstep(0.35, 1.1, length(offset) * 1.4);
-	color *= 1 - gradeParams.z * vignette;
+	float2 offset = (uv - 0.5) * float2(gradeParams.w, 1);
+	half_t vignette = half_t(smoothstep(0.35, 1.1, length(offset) * 1.4));
+	color *= half_t(1) - half_t(gradeParams.z) * vignette;
 	
-	return float4(saturate(color), 1);
+	return half4_t(saturate(color), half_t(1));
+}
+
+half4_t psColorGrading(BlitOutput input) : SV_Target {
+	return applyColorGrading(half3_t(texture0.Sample(sampler0, input.uv).rgb), input.uv);
 }
 
 // Brightness of a texture mip level with bilinear filtering and clamping at the edges
@@ -1352,6 +1523,377 @@ float4 psShadow(float4 position : SV_Position) : SV_Target {
 
 	return float4(factor.xxx, 1);
 }
+
+)HLSL";
+
+/*
+ * Shaders that only the Vulkan renderer uses (multiview and subpass inputs), compiled after d3d11ShaderSource, see
+ * spirv_hlsl_source() in CMakeLists.txt. Not part of it as MSVC also limits the length of the concatenated literals.
+ */
+[[maybe_unused]] static const char vulkanShaderSource[] = R"HLSL(
+
+Texture2DArray texture0Array : register(t0);
+Texture2DArray texture1Array : register(t1);
+[[vk::input_attachment_index(0)]]
+SubpassInput<float4> subpassColor : register(t0);
+
+#ifdef MOBILE_RELIEF
+/*
+ * Parallax occlusion mapping for standalone headsets: the texture coordinates where the view ray hits the height field.
+ * The offset is their change along the ray from the top to the bottom of the height field, whose middle is at uv0.
+ *
+ * The height comes from a mip level of about 64 texels (see psNormalMap). More than two steps per such texel and
+ * anisotropic filtering cost a lot of texture bandwidth without showing more, so the steps depend on the length of the
+ * offset (few when looking straight at a surface or from far away) and sample an explicit mip level.
+ */
+float2 parallaxMobile(float2 uv0, float2 offset, float2 dx0, float2 dy0) {
+	float offset2 = dot(offset, offset);
+	float footprint2 = max(max(dot(dx0, dx0), dot(dy0, dy0)), 1e-20);
+	// The surface moves by a fraction of the offset, nothing to see if that is less than a pixel
+	[branch] if(offset2 <= footprint2) {
+		return uv0;
+	}
+	float steps = clamp(ceil(sqrt(offset2) * 128), 1, PomMaxSteps);
+	float mip = 0.5 * log2(footprint2) + reliefParams.w - 1;
+	float stepSize = 1 / steps;
+	float2 delta = offset * stepSize;
+	float2 uv = uv0 - offset * 0.5;
+	float layer = 0;
+	// How far the ray is above the surface
+	float above = 1 - reliefMap.SampleLevel(sampler0, uv, mip).b;
+	float previous = above;
+	[loop] for(int i = 0; i < int(steps) && above > 0; i++) {
+		previous = above;
+		uv += delta;
+		layer += stepSize;
+		above = 1 - reliefMap.SampleLevel(sampler0, uv, mip).b - layer;
+	}
+	// The surface is about flat between the last two steps
+	return uv - delta * saturate(above / min(above - previous, -1e-4));
+}
+#endif
+
+struct BlitMultiviewOutput {
+	float4 position : SV_Position;
+	float2 uv : TEXCOORD0;
+	nointerpolation uint viewIndex : TEXCOORD1;
+};
+
+#ifdef MULTIVIEW
+BlitMultiviewOutput vsBlitMultiview(uint id : SV_VertexID, uint viewIndex : SV_ViewID) {
+	BlitMultiviewOutput o;
+	float2 p = float2((id << 1) & 2, id & 2);
+	o.position = float4(p * float2(2, -2) + float2(-1, 1), 0, 1);
+	o.uv = blitRect.xy + p * blitRect.zw;
+	o.viewIndex = viewIndex;
+	return o;
+}
+#endif
+
+half4_t psBlitArray(BlitMultiviewOutput input) : SV_Target {
+	return half4_t(texture0Array.Sample(sampler0, float3(input.uv, float(input.viewIndex))));
+}
+
+half3_t bloomSampleArray(float2 uv, uint viewIndex) {
+	return half3_t(texture0Array.Sample(sampler0, float3(clamp(uv, bloomClamp.xy, bloomClamp.zw),
+	                                                     float(viewIndex))).rgb);
+}
+
+// Mobile multiview bloom: alpha channel of the scene marks pixels excluded from bloom (held book/note = 1)
+half3_t bloomSampleSceneAlphaArray(float2 uv, uint viewIndex) {
+	half4_t s = half4_t(texture0Array.Sample(sampler0, float3(clamp(uv, bloomClamp.xy, bloomClamp.zw),
+	                                                          float(viewIndex))));
+	return s.rgb * (half_t(1) - saturate(s.a * half_t(4)));
+}
+
+half4_t psBloomPrefilterArray(BlitMultiviewOutput input) : SV_Target {
+	float2 t = bloomSource.xy;
+	half3_t a = bloomThreshold(bloomSampleSceneAlphaArray(input.uv + t * float2(-1, -1), input.viewIndex));
+	half3_t b = bloomThreshold(bloomSampleSceneAlphaArray(input.uv + t * float2(1, -1), input.viewIndex));
+	half3_t c = bloomThreshold(bloomSampleSceneAlphaArray(input.uv + t * float2(-1, 1), input.viewIndex));
+	half3_t d = bloomThreshold(bloomSampleSceneAlphaArray(input.uv + t * float2(1, 1), input.viewIndex));
+	half_t wa = bloomKarisWeight(a), wb = bloomKarisWeight(b), wc = bloomKarisWeight(c), wd = bloomKarisWeight(d);
+	return half4_t((a * wa + b * wb + c * wc + d * wd) / (wa + wb + wc + wd), half_t(1));
+}
+
+half4_t psBloomDownsampleArray(BlitMultiviewOutput input) : SV_Target {
+	float2 t = bloomSource.xy;
+	half3_t sum = bloomSampleArray(input.uv + t * float2(-1, -1), input.viewIndex)
+	            + bloomSampleArray(input.uv + t * float2(1, -1), input.viewIndex)
+	            + bloomSampleArray(input.uv + t * float2(-1, 1), input.viewIndex)
+	            + bloomSampleArray(input.uv + t * float2(1, 1), input.viewIndex);
+	return half4_t(sum * half_t(0.25), half_t(1));
+}
+
+half4_t psBloomUpsampleArray(BlitMultiviewOutput input) : SV_Target {
+	float2 t = bloomSource.xy;
+	half3_t sum = bloomSampleArray(input.uv, input.viewIndex) * half_t(4);
+	sum += (bloomSampleArray(input.uv + t * float2(-1, 0), input.viewIndex)
+	        + bloomSampleArray(input.uv + t * float2(1, 0), input.viewIndex)
+	        + bloomSampleArray(input.uv + t * float2(0, -1), input.viewIndex)
+	        + bloomSampleArray(input.uv + t * float2(0, 1), input.viewIndex)) * half_t(2);
+	sum += bloomSampleArray(input.uv + t * float2(-1, -1), input.viewIndex)
+	       + bloomSampleArray(input.uv + t * float2(1, -1), input.viewIndex)
+	       + bloomSampleArray(input.uv + t * float2(-1, 1), input.viewIndex)
+	       + bloomSampleArray(input.uv + t * float2(1, 1), input.viewIndex);
+	return half4_t(sum / half_t(16), half_t(1));
+}
+
+// 4-tap bilinear tent filter on quarter-res bloom level 0 fused into the final multiview compose pass
+half3_t sampleFusedBloomArray(float2 uv, uint viewIndex) {
+	float2 t = bloomSource.xy * 0.5;
+	float layer = float(viewIndex);
+	half3_t b = half3_t(texture1Array.Sample(sampler0, float3(clamp(uv + float2(-t.x, -t.y), bloomClamp.xy, bloomClamp.zw), layer)).rgb)
+	          + half3_t(texture1Array.Sample(sampler0, float3(clamp(uv + float2( t.x, -t.y), bloomClamp.xy, bloomClamp.zw), layer)).rgb)
+	          + half3_t(texture1Array.Sample(sampler0, float3(clamp(uv + float2(-t.x,  t.y), bloomClamp.xy, bloomClamp.zw), layer)).rgb)
+	          + half3_t(texture1Array.Sample(sampler0, float3(clamp(uv + float2( t.x,  t.y), bloomClamp.xy, bloomClamp.zw), layer)).rgb);
+	const half_t limit = half_t(0.5);
+	half3_t bloom = b * (half_t(0.25) * half_t(bloomParams.z));
+	return limit * (half_t(1) - exp(-bloom / limit));
+}
+
+half4_t psBlitBloomArray(BlitMultiviewOutput input) : SV_Target {
+	half3_t color = half3_t(texture0Array.Sample(sampler0, float3(input.uv, float(input.viewIndex))).rgb);
+	color = saturate(color + sampleFusedBloomArray(input.uv, input.viewIndex));
+	return half4_t(color, half_t(1));
+}
+
+half4_t psColorGradingArray(BlitMultiviewOutput input) : SV_Target {
+	return applyColorGrading(half3_t(texture0Array.Sample(sampler0, float3(input.uv, float(input.viewIndex))).rgb),
+	                         input.uv);
+}
+
+half4_t psColorGradingBloomArray(BlitMultiviewOutput input) : SV_Target {
+	half3_t color = half3_t(texture0Array.Sample(sampler0, float3(input.uv, float(input.viewIndex))).rgb);
+	color = saturate(color + sampleFusedBloomArray(input.uv, input.viewIndex));
+	return applyColorGrading(color, input.uv);
+}
+
+half4_t psColorGradingSubpass(BlitOutput input) : SV_Target {
+	return applyColorGrading(half3_t(subpassColor.SubpassLoad().rgb), input.uv);
+}
+
+)HLSL" // MSVC limits the length of a single string literal
+R"HLSL(
+#ifdef SIMPLE_SHADER
+#ifdef NO_ALPHA_TEST
+[earlydepthstencil]
+#endif
+PSOutput psMain(PSInput input) {
+	half4_t color = input.color;
+	[branch] if(stages[0].z != 0) {
+		half4_t texel0 = half4_t(texture0.Sample(sampler0, input.uv0));
+		color = combine(stages[0], color, texel0);
+	}
+	#ifndef NO_ALPHA_TEST
+	if(color.a <= half_t(fogParams.w)) {
+		discard;
+	}
+	#endif
+	if(fogParams.z != 0) {
+		half_t f = half_t(saturate((fogParams.y - input.fog) / max(fogParams.y - fogParams.x, 0.0001)));
+		half3_t fogRgb = half3_t(fogColor.rgb);
+		color.rgb = fogRgb + (color.rgb - fogRgb) * f;
+	}
+	PSOutput o;
+	o.color = OUTPUT_COLOR(color);
+	return o;
+}
+#elif defined(WORLD_RELIEF_SHADER)
+/*
+ * Opaque world geometry, with WORLD_ICE also the look of ice (see psMain of the general shader in d3d11ShaderSource)
+ */
+[earlydepthstencil]
+PSOutput psMain(PSInput input) {
+
+	half4_t color = input.color;
+
+	// Gradients must be computed outside of flow control
+	float2 dx0 = ddx(input.uv0), dy0 = ddy(input.uv0);
+	float3 worldDx = ddx(input.world), worldDy = ddy(input.world);
+
+	// The vertex color holds the static lighting
+	float normalLength = dot(input.normal, input.normal);
+	float3 normal = input.normal * rsqrt(max(normalLength, 1e-20));
+	#ifdef WORLD_ICE
+	float3 flatNormal = normal;
+	#else
+	bool relief = normalLength > 0.01 && stages[0].w != 0;
+	#endif
+
+	float viewDist2 = dot(input.view, input.view);
+	float invViewDist = rsqrt(max(viewDist2, 1e-8));
+	float viewDistance = viewDist2 * invViewDist;
+	float3 viewDir = input.view * invViewDist;
+
+	float2 uv0 = input.uv0;
+
+	#ifdef WORLD_ICE
+	// Ice also needs the tangent frame without a relief map, which leaves the relief parameters at zero
+	float2 innerOffset = float2(0, 0);
+	half_t innerStrength = half_t(0); // No deeper layer without a usable tangent frame, for example on glowing polygons
+	bool tangentFrame = normalLength > 0.01;
+	#else
+	bool tangentFrame = relief && (reliefParams.y > 0 || reliefParams.x > 0);
+	#endif
+	[branch] if(tangentFrame) {
+		// Tangent frame from screen-space derivatives
+		float3 dp2perp = cross(worldDy, normal);
+		float3 dp1perp = cross(normal, worldDx);
+		float3 gradU = dp2perp * dx0.x + dp1perp * dy0.x;
+		float3 gradV = dp2perp * dx0.y + dp1perp * dy0.y;
+
+		#ifdef WORLD_ICE
+		{
+			// Texture coordinate change to a deeper layer of the ice along the view ray
+			float det = dot(worldDx, dp2perp);
+			float uvPerWorld = sqrt(length(gradU) * length(gradV)) / max(abs(det), 1e-20);
+			[branch] if(abs(det) > 1e-20 && uvPerWorld > 0) {
+				innerOffset = -float2(dot(gradU, viewDir), dot(gradV, viewDir)) / det
+				              * (0.08 / uvPerWorld / max(dot(viewDir, normal), 0.25));
+				innerStrength = half_t(0.4);
+			}
+		}
+		#endif
+
+		bool hasReliefSample = false;
+		half4_t cachedRelief = half4_t(0.5, 0.5, 0.5, 1);
+
+		// Parallax occlusion mapping: march the view ray through the height field below the surface
+		[branch] if(reliefParams.y > 0) {
+			float det = dot(worldDx, dp2perp);
+			float cosView = dot(viewDir, normal);
+			float fade = saturate((ParallaxFadeEnd - viewDistance) / (ParallaxFadeEnd - ParallaxFadeStart));
+			float uvPerWorld = sqrt(length(gradU) * length(gradV)) / max(abs(det), 1e-20);
+			[branch] if(cosView > 0.05 && fade > 0 && abs(det) > 1e-20 && uvPerWorld > 0) {
+				float depth = reliefParams.y * fade / uvPerWorld;
+				float2 offset = -float2(dot(gradU, viewDir), dot(gradV, viewDir)) / det * (depth / max(cosView, 0.2));
+				#ifdef MOBILE_RELIEF
+				uv0 = parallaxMobile(uv0, offset, dx0, dy0);
+				#else
+				int steps = int(lerp(PomLinearMax, PomLinearMin, saturate(cosView)));
+				float stepSize = 1.0 / steps;
+				float2 uv = uv0 - offset * 0.5;
+				float2 delta = offset * stepSize;
+				float layer = 0;
+				half4_t reliefSample = half4_t(reliefMap.SampleGrad(sampler0, uv, dx0, dy0));
+				float surface = 1 - float(reliefSample.b);
+				float2 previousUV = uv;
+				[loop] for(int i = 0; i < steps && layer < surface; i++) {
+					previousUV = uv;
+					uv += delta;
+					layer += stepSize;
+					reliefSample = half4_t(reliefMap.SampleGrad(sampler0, uv, dx0, dy0));
+					surface = 1 - float(reliefSample.b);
+				}
+				float2 startUV = previousUV;
+				float startLayer = layer - stepSize;
+				float2 endUV = uv;
+				float endLayer = layer;
+				[unroll] for(int j = 0; j < PomBinarySteps; j++) {
+					float2 middleUV = (startUV + endUV) * 0.5;
+					float middleLayer = (startLayer + endLayer) * 0.5;
+					reliefSample = half4_t(reliefMap.SampleGrad(sampler0, middleUV, dx0, dy0));
+					if(middleLayer < 1 - float(reliefSample.b)) {
+						startUV = middleUV;
+						startLayer = middleLayer;
+					} else {
+						endUV = middleUV;
+						endLayer = middleLayer;
+					}
+				}
+				uv0 = (startUV + endUV) * 0.5;
+				cachedRelief = reliefSample;
+				hasReliefSample = true;
+				#endif
+			}
+		}
+
+		// Bumped normal for the lighting and highlights, reusing the final POM tap when available
+		[branch] if(reliefParams.x > 0) {
+			float scale = rsqrt(max(max(dot(gradU, gradU), dot(gradV, gradV)), 1e-20));
+			half4_t reliefData = cachedRelief;
+			[branch] if(!hasReliefSample) {
+				reliefData = half4_t(reliefMap.SampleGrad(sampler0, uv0, dx0, dy0));
+			}
+			float2 slope = (float2(reliefData.rg) * 2 - 1) * reliefParams.x;
+			float3 bumped = normalize(normal - (gradU * slope.x + gradV * slope.y) * scale);
+			if(all(isfinite(bumped))) {
+				normal = bumped;
+			}
+		}
+	}
+
+	// Dynamic lights and Blinn-Phong highlights
+	half3_t dynamicLight = half3_t(0, 0, 0);
+	half3_t specular = half3_t(0, 0, 0);
+	bool shiny = specularParams.x > 0 && lightCount.z > 0;
+	[branch] if((lightCount.x > 0 || shiny) && normalLength > 0.01) {
+		int diffuseCount = lightCount.x;
+		pixelLighting(input.world, normal, viewDir, diffuseCount, shiny ? lightCount.z : diffuseCount,
+		              shiny ? specularParams.y : 0, dynamicLight, specular);
+		specular *= half_t(specularParams.x);
+		color.rgb = saturate(color.rgb + dynamicLight);
+	}
+
+	half4_t texel0 = half4_t(1, 1, 1, 1);
+	[branch] if(stages[0].z != 0) {
+		texel0 = half4_t(texture0.SampleGrad(sampler0, uv0, dx0, dy0));
+		color = combine(stages[0], color, texel0);
+	}
+
+	#ifdef WORLD_ICE
+	{
+		// Only the icy (bluish, not brown earth) parts
+		half_t iceMask = smoothstep(half_t(-0.08), half_t(0.02), texel0.b - texel0.r) * half_t(effectParams.z);
+		// How much light the surface gets, from its color and its texture
+		half3_t luma = half3_t(0.299, 0.587, 0.114);
+		half_t lighting = clamp(dot(color.rgb, luma) / max(dot(texel0.rgb, luma), half_t(0.05)), half_t(0), half_t(2));
+		// A deeper layer of the ice seen through the surface
+		half_t innerBlend = innerStrength * iceMask;
+		[branch] if(innerBlend > half_t(0)) {
+			half3_t inner = half3_t(texture0.SampleGrad(sampler0, uv0 + innerOffset, dx0, dy0).rgb);
+			half3_t deep = inner * half3_t(0.35, 0.52, 0.7) * min(lighting, half_t(1));
+			color.rgb = lerp(color.rgb, deep, innerBlend);
+		}
+		// Cold tint
+		color.rgb *= lerp(half3_t(1, 1, 1), half3_t(0.75, 0.88, 1), half_t(0.6) * iceMask);
+		// Cold light at grazing angles, where ice reflects most
+		half_t fresnel = half_t(1) - half_t(saturate(dot(viewDir, flatNormal)));
+		fresnel *= fresnel;
+		fresnel *= fresnel;
+		color.rgb += half3_t(0.35, 0.5, 0.65) * (fresnel * half_t(0.08) * iceMask * saturate(lighting));
+		// Frost twinkles as the view moves, close by only. The hash needs full precision.
+		[branch] if(viewDistance < 800) {
+			float3 cell = floor(input.world * 0.5 + viewDir * 6);
+			float hash = frac(sin(dot(cell, float3(12.9898, 78.233, 37.719))) * 43758.5453);
+			color.rgb += half_t(step(0.997, hash)) * (half_t(0.25) * iceMask * half_t(1 - viewDistance / 800)
+			                                           * saturate(lighting * half_t(2)));
+		}
+		color.rgb = saturate(color.rgb);
+		// The earth between the ice is not shiny
+		specular *= lerp(half_t(0.3), half_t(1), iceMask);
+	}
+	#endif
+
+	// Metals tint the highlights with their color, darker parts of other surfaces are less shiny
+	[branch] if(any(specular > half_t(0))) {
+		half_t luminance = dot(texel0.rgb, half3_t(0.299, 0.587, 0.114));
+		half3_t tint = lerp(saturate(luminance * half_t(2)).xxx, texel0.rgb * half_t(1.5), half_t(specularParams.z));
+		color.rgb = saturate(color.rgb + specular * tint);
+	}
+
+	if(fogParams.z != 0) {
+		half_t f = half_t(saturate((fogParams.y - input.fog) / max(fogParams.y - fogParams.x, 0.0001)));
+		half3_t fogRgb = half3_t(fogColor.rgb);
+		color.rgb = fogRgb + (color.rgb - fogRgb) * f;
+	}
+
+	PSOutput o;
+	o.color = OUTPUT_COLOR(color);
+	return o;
+}
+#endif
 
 )HLSL";
 

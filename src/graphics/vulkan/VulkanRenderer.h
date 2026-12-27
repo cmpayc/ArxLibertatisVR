@@ -28,6 +28,7 @@
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <volk.h>
@@ -113,6 +114,7 @@ public:
 	void setMaxAnisotropy(float value) override;
 
 	AlphaCutoutAntialising getMaxSupportedAlphaCutoutAntialiasing() const override;
+	bool supportsASTC() const override { return m_features.textureCompressionASTC_LDR == VK_TRUE; }
 
 	std::unique_ptr<VertexBuffer<TexturedVertex>> createVertexBufferTL(size_t capacity, BufferUsage usage) override;
 	std::unique_ptr<VertexBuffer<SMY_VERTEX>> createVertexBuffer(size_t capacity, BufferUsage usage) override;
@@ -140,11 +142,16 @@ public:
 	bool supportsSpecular() const override { return true; }
 	void setSpecular(float strength) override;
 	void setWaterSurface(bool water) override { m_waterSurface = water; }
+	void setModelTessellation(bool enabled) override { m_modelBatch = enabled; }
 	bool supportsBloom() const override { return true; }
 	void setBloom(float strength) override;
 	bool supportsColorGrading() const override { return true; }
 	void setColorGrading(std::string_view preset) override;
 	void setSceneEffectsExcluded(bool excluded) override { m_sceneEffectsExcluded = excluded; }
+	bool needsModelNormals() const override {
+		return m_specularStrength > 0.f || m_pixelLighting || reliefMapsEnabled();
+	}
+	void savePipelineCache() override;
 
 	bool reliefMapsEnabled() const {
 		return (m_normalMapStrength > 0.f || m_parallaxStrength > 0.f) && m_reliefPixelShader;
@@ -155,8 +162,9 @@ public:
 	 *
 	 * Recorded with the uploads, after the uploads of the texture.
 	 */
-	void createReliefMap(VkImageView color, const Vec2i & size, VkImage & image, VmaAllocation & allocation,
-	                     VkImageView & view);
+	void createReliefMap(VkImage sourceImage, VkImageView sourceView, VkFormat sourceFormat,
+	                     const VkComponentMapping & sourceComponents, uint32_t sourceLevels, const Vec2i & size,
+	                     VkImage & image, VmaAllocation & allocation, VkImageView & view, Vec2i & reliefSize);
 
 	VulkanTextureStage * GetTextureStage(size_t textureStage) {
 		return reinterpret_cast<VulkanTextureStage *>(Renderer::GetTextureStage(textureStage));
@@ -167,13 +175,29 @@ public:
 
 	int msaaSamples() const { return int(m_msaaSamples); }
 
-	//! The copy of a vertex buffer in the memory of the current frame
+	//! The copy of a vertex buffer in the memory of the current frame, or promoted to a persistent device-local buffer
 	struct FrameCopy {
 		uint64_t frame = 0; //!< 0 if the buffer changed since the copy
 		VkBuffer buffer = VK_NULL_HANDLE;
 		VkDeviceSize offset = 0;
 		size_t count = 0; //!< Copied vertices
+		VkBuffer persistentBuffer = VK_NULL_HANDLE;
+		VmaAllocation persistentAllocation = VK_NULL_HANDLE;
+		size_t persistentCount = 0; //!< Vertices uploaded to persistentBuffer
+		uint64_t lastCleanFrame = 0; //!< Last frameSerial where the buffer was drawn unchanged
+		uint32_t cleanFrames = 0; //!< Consecutive frames drawn without modification
 	};
+
+	//! Compact 28-byte VertexTL layout packed into the ring buffer when vsTLSimple is bound (drops prevP/normal/tess)
+	struct SlimVertexTL {
+		float p[3];
+		float w;
+		ColorRGBA color;
+		float uv[2];
+	};
+
+	//! Release the persistent device-local vertex buffer of a FrameCopy once in-flight frames finish
+	void releasePersistentVertexBuffer(FrameCopy & copy);
 
 	/*!
 	 * Draw vertices of a vertex buffer
@@ -186,12 +210,15 @@ public:
 	void drawBuffer(VertexType type, Primitive primitive, const void * vertices, size_t count, size_t first,
 	                size_t drawCount, FrameCopy * copy);
 	void drawBufferIndexed(VertexType type, Primitive primitive, const void * vertices, size_t count,
-	                       size_t baseVertex, const unsigned short * indices, size_t nindices, FrameCopy * copy);
+	                       size_t baseVertex, size_t drawVertexCount, const unsigned short * indices, size_t nindices,
+	                       FrameCopy * copy);
 
 	void onTextureDestroyed(VulkanTexture * texture);
+	void invalidateMaterialDescriptors(VkImageView view);
 
 	VkDevice device() const { return m_device; }
 	VmaAllocator allocator() const { return m_allocator; }
+	uint32_t maxImageDimension2D() const { return m_properties.limits.maxImageDimension2D; }
 
 	/*!
 	 * Command buffer for copies into textures, submitted before the commands of the current frame
@@ -213,6 +240,7 @@ public:
 	//! \return a sampler for the texture stage settings, cached
 	VkSampler getSampler(TextureStage::WrapMode wrapMode, TextureStage::FilterMode minFilter,
 	                     TextureStage::FilterMode magFilter, bool mipmaps, float lodBias);
+	uint64_t samplerGeneration() const { return m_samplerGeneration; }
 
 	/*!
 	 * Release a resource once the GPU no longer uses it
@@ -221,6 +249,7 @@ public:
 	 * submitted frame finished.
 	 */
 	void deferRelease(std::function<void()> release);
+	void flushDeferredReleases();
 
 	// VR, see VRGraphicsVulkan.cpp
 
@@ -231,21 +260,38 @@ public:
 	vulkan::Stats takeStats();
 	//! The instance and device were created by the VR runtime, see vulkan::setExternalDevice()
 	bool hasExternalDevice() const { return m_hasExternalDevice; }
+	//! Whether VK_KHR_multiview (Vulkan 1.1 core) is enabled with >= 2 views
+	bool supportsMultiview() const { return m_multiview; }
+	//! Whether VkRenderPass2 (core Vulkan 1.2 or VK_KHR_create_renderpass2) is available
+	bool supportsRenderPass2() const { return m_createRenderPass2 != nullptr; }
+	//! Whether VK_EXT_fragment_density_map is enabled on the device
+	bool supportsFragmentDensityMap() const { return m_fragmentDensityMap; }
+	//! Whether VK_EXT_fragment_density_map dynamic density maps are supported
+	bool supportsDynamicFragmentDensityMap() const { return m_fragmentDensityMapDynamic; }
+	bool bloomDisablesFoveation() const override;
+	/*!
+	 * Associate an XR_FB_foveation_vulkan density map VkImage with its OpenXR swapchain VkImage
+	 * \return false if the 2-layer color view or the density map view of the image cannot be created
+	 */
+	bool registerRuntimeFoveationImage(VkImage swapchainImage, VkImage fdmImage, bool dynamic);
+	//! Set the OpenXR eye swapchain image(s) for direct rendering / composition (VK_NULL_HANDLE to use m_stereoOutput)
+	void setStereoDirectImages(VkImage eye0, VkImage eye1, bool foveated);
 
 	/*!
-	 * Replicate every draw call of the 3D scene into the views of a stereo target, like the Direct3D 11 backend.
-	 * The scene is rendered with the eyes side by side, it stays bound after \ref endScene() for the overlays drawn
-	 * in the world (pointer, hand menus) until \ref finishStereoScene().
+	 * Render the 3D scene into the views of a stereo target, using VK_KHR_multiview (2-layer array targets) when
+	 * supported or replicating draw calls side by side otherwise. The scene stays bound after \ref endScene() for the
+	 * overlays drawn in the world (pointer, hand menus) until \ref finishStereoScene().
 	 *
 	 * \param views The views to draw into, or an empty list to disable
-	 * \param size  The size of the stereo output with both eyes side by side
+	 * \param size  Single-eye size when multiview is supported, or combined side-by-side size otherwise
 	 */
 	void setStereoViews(std::vector<StereoView> views, const Vec2i & size);
 
 	//! Apply the effects to the stereo scene and draw it into the stereo output, false if no scene was rendered
 	bool finishStereoScene();
-	//! Copy one eye of the stereo output into an image of the VR runtime (in the color attachment layout)
-	void copyStereoEyeToImage(size_t eye, VkImage image);
+	//! Copy one eye of the stereo output into an image of the VR runtime (in the color attachment layout), false if
+	//! the image was not written
+	bool copyStereoEyeToImage(size_t eye, VkImage image, uint32_t targetLayer = 0);
 
 	/*!
 	 * The interface layer: everything except the 3D scene is rendered into this target of the window size instead
@@ -259,6 +305,8 @@ public:
 	bool copyOutputToTexture(Texture * texture, const Rect & area);
 	//! Copy the window into an image of the VR runtime, for frames drawn directly to the window
 	void copyWindowToImage(VkImage image);
+	//! Destroy cached VkImageViews for OpenXR swapchain images before xrDestroySwapchain()
+	void releaseRuntimeImageViews(const std::vector<VkImage> & images);
 
 	//! Write premultiplied alpha coverage to the alpha channel, like the Direct3D 11 backend
 	void setPremultipliedAlphaOutput(bool enable);
@@ -269,7 +317,7 @@ public:
 	};
 
 	enum OverlaySource {
-		StereoOutput, //!< Both eyes side by side, see finishStereoScene()
+		StereoOutput, //!< 2-layer stereo output with multiview, or both eyes side by side, see finishStereoScene()
 		OutputTarget  //!< The interface layer, see createOutputTarget()
 	};
 
@@ -292,7 +340,49 @@ private:
 		VkImage image = VK_NULL_HANDLE;
 		VmaAllocation allocation = VK_NULL_HANDLE;
 		VkImageView view = VK_NULL_HANDLE;
+		VkImageView layerViews[2] = {}; //!< Single-layer 2D views when layers == 2
+		uint32_t layers = 1;
 		VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	};
+
+	struct RuntimeImageViews {
+		VkImageView layerViews[2] = {};
+		bool failed[2] = {}; //!< Creating the view failed, not retried (and logged) every frame
+		VkImageView arrayView = VK_NULL_HANDLE; //!< 2-layer 2D_ARRAY view for multiview direct/compose rendering
+		bool arrayFailed = false;
+		VkImage fdmImage = VK_NULL_HANDLE; //!< Associated XR_FB_foveation_vulkan density map image
+		VkImageView fdmView = VK_NULL_HANDLE; //!< 2-layer 2D_ARRAY R8G8_UNORM view of fdmImage
+		bool fdmDynamic = false;
+		bool fdmFailed = false;
+	};
+
+	enum StereoPassMode : uint8_t {
+		StereoPassDynamic = 0,       //!< VK_KHR_dynamic_rendering (mono or side-by-side stereo fallback)
+		StereoPassOffscreen = 1,     //!< 1-subpass multiview VkRenderPass2 with correlatedViewMasks into offscreen targets
+		StereoPassDirectResolve = 2, //!< 1-subpass multiview VkRenderPass2 resolving directly into the OpenXR swapchain
+		StereoPassDirectGrading = 3, //!< 2-subpass multiview VkRenderPass2: scene -> transient GMEM -> graded swapchain
+	};
+
+	//! mode, samples, hasFdm, storeStencil
+	typedef std::tuple<uint8_t, uint32_t, bool, bool> StereoRenderPassKey;
+	//! renderPass, attachment views [0..4], width, height
+	typedef std::tuple<VkRenderPass, VkImageView, VkImageView, VkImageView, VkImageView, VkImageView, s32, s32>
+		StereoFramebufferKey;
+
+	enum RenderTargetSlot {
+		TargetWindow,
+		TargetScene,
+		TargetOutput,
+		TargetCount
+	};
+
+	struct PendingClear {
+		bool color = false;
+		bool depth = false;
+		bool stencil = false;
+		VkClearColorValue colorValue = {};
+		float depthValue = 1.f;
+		uint32_t stencilValue = 0;
 	};
 
 	//! Host-visible memory for data used by one frame, grows by adding chunks
@@ -325,6 +415,40 @@ private:
 		std::vector<std::function<void()>> releases; //!< Run after the uploads were executed
 	};
 
+	//! Set 0: dynamic constant buffers bound for a draw
+	struct ConstantsDescriptorKey {
+		VkBuffer vsConstants = VK_NULL_HANDLE;
+		VkBuffer psConstants = VK_NULL_HANDLE;
+		VkBuffer lightConstants = VK_NULL_HANDLE;
+		bool operator==(const ConstantsDescriptorKey & o) const;
+	};
+
+	static constexpr size_t TextureStageCount = 3;
+	static constexpr size_t TextureSlotCount = 4; // texture0-2 and reliefMap
+	static constexpr uint32_t MaterialTextureBinding = 0; // Set 1: texture0-2 and reliefMap (SCENE_SET1)
+	static constexpr uint32_t MaterialSamplerBinding = 4; // Set 1: sampler0-2 (SCENE_SET1)
+
+	//! Set 1: sampled images and samplers bound for a draw, cached persistently across frames
+	struct MaterialDescriptorKey {
+		VkImageView views[TextureSlotCount] = {};
+		VkSampler samplers[TextureStageCount] = {};
+		bool operator==(const MaterialDescriptorKey & o) const;
+	};
+
+	struct MaterialDescriptorKeyHash {
+		size_t operator()(const MaterialDescriptorKey & key) const;
+	};
+
+	struct MaterialDescriptorEntry {
+		VkDescriptorSet set = VK_NULL_HANDLE;
+		VkDescriptorPool pool = VK_NULL_HANDLE;
+	};
+
+	struct FrameConstantsSet {
+		ConstantsDescriptorKey key;
+		VkDescriptorSet set = VK_NULL_HANDLE;
+	};
+
 	struct Frame {
 		VkCommandPool commandPool = VK_NULL_HANDLE;
 		VkCommandBuffer commands = VK_NULL_HANDLE;
@@ -336,19 +460,35 @@ private:
 		RingBuffer constants;
 		std::vector<VkDescriptorPool> descriptorPools;
 		size_t descriptorPool = 0;
+		std::vector<FrameConstantsSet> constantsSets;
 		VkQueryPool timestamps = VK_NULL_HANDLE; //!< Start and end of the command buffer
 		bool timed = false; //!< The submitted command buffer wrote both timestamps
 		std::vector<UploadBatch> uploads; //!< Submitted before the command buffer, recycled after its fence
 	};
 
-	//! The resources bound to the descriptor set of a draw
-	struct DescriptorKey {
-		VkBuffer vsConstants = VK_NULL_HANDLE;
-		VkBuffer psConstants = VK_NULL_HANDLE;
-		VkBuffer lightConstants = VK_NULL_HANDLE;
-		VkImageView views[4] = {};
-		VkSampler samplers[3] = {};
-		bool operator==(const DescriptorKey & o) const;
+	// Same layout as the constant buffers in D3D11Shaders.h (-fvk-use-dx-layout keeps the Direct3D packing rules)
+	struct VSConstants {
+		float transform[16];
+		float camera[4]; // World position of the camera
+		float modelToWorld[16]; // From pre-transformed model vertices to world space, for per-pixel highlights
+	};
+
+	struct PSConstants {
+		s32 stages[3][4];
+		float fogColor[4];
+		float fogParams[4];
+		float relief[4];
+		float specular[4];
+		float surface[4];
+		float effect[4];
+		float material[4];
+	};
+
+	struct StereoVSCache {
+		uint64_t frame = 0;
+		VkBuffer buffer = VK_NULL_HANDLE;
+		uint32_t offsets[2] = {};
+		bool drawingScene = false;
 	};
 
 	//! The batch being recorded
@@ -365,10 +505,10 @@ private:
 	void destroyUploadBatch(UploadBatch & batch);
 
 	/*
-	 * Command buffers in flight. In VR a frame is submitted in parts (each copy into an OpenXR image is submitted
-	 * before the image is released, about 4 per frame): with only 2 the CPU waited for the GPU within every frame.
+	 * Command buffers in flight. VR consolidates stereo and UI copies into one submit per frame (plus occasional
+	 * desktop present or snapshot submits), so 4 slots avoid mid-frame waits while halving ring buffer memory.
 	 */
-	static constexpr size_t FramesInFlight = 8;
+	static constexpr size_t FramesInFlight = 4;
 	//! Staging memory after which the uploads are submitted early (while loading levels)
 	static constexpr VkDeviceSize MaxPendingUploadSize = VkDeviceSize(64) * 1024 * 1024;
 
@@ -379,6 +519,9 @@ private:
 	void releaseRing(RingBuffer & ring);
 	void flushRing(RingBuffer & ring);
 	VkDescriptorSet allocateDescriptorSet(VkDescriptorSetLayout layout);
+	VkDescriptorSet allocateMaterialDescriptorSet(VkDescriptorPool & outPool);
+	VkDescriptorSet getMaterialDescriptorSet(const MaterialDescriptorKey & key);
+	void clearMaterialDescriptors();
 
 	// Shaders and pipelines, see VulkanPipelines.cpp
 	bool createPipelineResources();
@@ -396,6 +539,7 @@ private:
 	bool bindVertices(VertexType type, const void * vertices, size_t count);
 	//! Bind the copy of a vertex buffer in the current frame, copying it first if needed
 	bool bindFrameCopy(VertexType type, const void * vertices, size_t count, FrameCopy & copy);
+	bool promotePersistentVertexBuffer(VertexType type, const void * vertices, size_t count, FrameCopy & copy);
 	void bindVertexBuffer(VkBuffer buffer, VkDeviceSize offset);
 	bool bindIndices(const unsigned short * indices, size_t count);
 	//! Forget the state bound in the command buffer of the frame
@@ -410,9 +554,13 @@ private:
 	bool createSizeDependentResources();
 	void releaseSizeDependentResources();
 	bool createImageTarget(ImageTarget & target, VkFormat format, VkImageUsageFlags usage,
-	                       VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples);
+	                       VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples,
+	                       uint32_t layers = 1, VkImageCreateFlags flags = 0);
 	void releaseImageTarget(ImageTarget & target);
-	bool createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples);
+	bool canUseMobileBloom(bool multiview);
+	bool createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview = false,
+	                        StereoPassMode passMode = StereoPassDynamic, bool foveated = false,
+	                        bool subsampled = false);
 	void releaseSceneTargets();
 	//! Size of the current target relative to the window, the game uses window pixels
 	Vec2f targetScale() const;
@@ -420,15 +568,18 @@ private:
 	//! Draw the scene into the window target
 	// Post-processing of the scene, see VulkanPostProcess.cpp
 
-	//! Descriptor set layout of a full-screen pass: vsBlit with a pixel shader reading one source texture
+	//! Descriptor set layout of a full-screen pass: vsBlit with a pixel shader reading one or two source textures
 	struct PostLayout {
 		VkDescriptorSetLayout set = VK_NULL_HANDLE;
 		VkPipelineLayout pipeline = VK_NULL_HANDLE;
-		uint32_t constantsBinding = 0; //!< The constant buffer of the pixel shader, 0 if none
+		uint32_t constantsBinding = 0; //!< First constant buffer of the pixel shader, 0 if none
+		uint32_t secondConstantsBinding = 0; //!< Second constant buffer of the pixel shader (> constantsBinding), 0 if none
 		bool sceneMask = false; //!< The pixel shader reads the scene stencil (t4)
+		bool inputAttachment = false; //!< Source binding is VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT (no sampler)
+		bool secondSource = false; //!< The pixel shader reads a second sampled image (t1)
 	};
-	//! Pixel shader, target format, additive blending, overlay (vsOverlay triangle strip instead of vsBlit)
-	typedef std::tuple<VkShaderModule, VkFormat, bool, bool> PostPipelineKey;
+	//! Vertex shader, pixel shader, target format, render pass (VK_NULL_HANDLE for dynamic), subpass, additive, overlay
+	typedef std::tuple<VkShaderModule, VkShaderModule, VkFormat, VkRenderPass, uint32_t, bool, bool> PostPipelineKey;
 
 	//! A part of a full-screen pass: one eye of the stereo scene, or everything
 	struct PostRegion {
@@ -438,31 +589,64 @@ private:
 
 	bool createPostProcessResources();
 	void releasePostProcessResources();
-	bool createPostLayout(PostLayout & layout, uint32_t constantsBinding, bool sceneMask);
+	bool createPostLayout(PostLayout & layout, uint32_t constantsBinding, bool sceneMask,
+	                      bool inputAttachment = false, uint32_t secondConstantsBinding = 0,
+	                      bool secondSource = false);
 	void releasePostLayout(PostLayout & layout);
 	//! \param format VK_FORMAT_UNDEFINED for the window target
 	VkPipeline getPostPipeline(VkShaderModule pixelShader, const char * entry, const PostLayout & layout,
-	                           VkFormat format, bool additive, bool overlay = false);
+	                           VkFormat format, bool additive, bool overlay = false,
+	                           VkShaderModule vertexShader = VK_NULL_HANDLE, const char * vertexEntry = nullptr,
+	                           VkRenderPass renderPass = VK_NULL_HANDLE, uint32_t subpass = 0);
 	/*!
 	 * Bind the pipeline and descriptors of a full-screen pass in the current rendering and draw it into a part of
 	 * the target
 	 */
 	bool drawPostPass(VkPipeline pipeline, const PostLayout & layout, VkImageView source, const Vec4f & sourceRect,
 	                  const void * constants, size_t constantsSize, const Vec2i & targetSize,
-	                  const Vec4f & targetRect);
+	                  const Vec4f & targetRect, const void * secondConstants = nullptr,
+	                  size_t secondConstantsSize = 0, VkImageView secondSource = VK_NULL_HANDLE);
 	//! A full-screen pass from one image into another, for each region
 	void postPass(ImageTarget & target, VkFormat format, const Vec2i & targetSize, ImageTarget & source,
 	              VkShaderModule shader, const char * entry, const PostLayout & layout,
-	              const std::vector<PostRegion> & regions, size_t constantsSize, bool additive);
+	              const PostRegion * regions, size_t regionCount, size_t constantsSize, bool additive,
+	              VkImageView targetView = VK_NULL_HANDLE, VkImageView sourceView = VK_NULL_HANDLE);
 	//! The views of the scene target: both eyes of the stereo scene, or the whole target
 	std::vector<Vec4f> sceneRegions() const;
 	void renderBloom(ImageTarget & scene);
+	//! Pipeline of a mobile bloom pass, VK_NULL_HANDLE if it or its render pass cannot be created
+	VkPipeline getMobileBloomPipeline(VkShaderModule shader, const char * entry, bool additive);
+	//! Whether all passes of renderBloomMobile() can be drawn
+	bool hasMobileBloomPipelines();
+	//! Lightweight quarter-res multiview bloom chain (Android); returns true if m_bloomTargets[0] is ready for compose
+	bool renderBloomMobile(ImageTarget & scene);
+	//! Composite mobile bloom onto scene per eye when fused direct-multiview compose is not used
+	void compositeMobileBloomFallback(ImageTarget & scene);
 	//! Draw the scene into a target with the color grading, the window target for VK_FORMAT_UNDEFINED
 	void composeScene(ImageTarget & scene, ImageTarget * target, VkFormat format, const Vec2i & size,
 	                  bool vignette);
+	//! Compose a 2-layer multiview scene directly into an OpenXR 2-layer eye swapchain image in one pass
+	bool composeSceneToDirectMultiview(ImageTarget & scene, VkImage targetImage, bool hasFdm,
+	                                   bool withBloom = false);
+	//! Compose a stereo scene directly into two per-eye OpenXR swapchain images (or layers of a 2-layer image)
+	bool composeSceneToDirectEyes(ImageTarget & scene, VkImage eye0, VkImage eye1, bool multiviewTarget = false);
+	//! Execute Subpass 1 (in-pass color grading from transient GMEM input attachment) of StereoPassDirectGrading
+	bool runDirectGradingSubpass();
+
+	VkRenderPass getStereoRenderPass(StereoPassMode mode, VkSampleCountFlagBits samples, bool hasFdm,
+	                                 bool storeStencil);
+	VkRenderPass getStereoComposeRenderPass(bool hasFdm);
+	VkRenderPass getBloomRenderPass(bool additive);
+	VkFramebuffer getStereoFramebuffer(VkRenderPass renderPass, const VkImageView * attachments, uint32_t count,
+	                                   const Vec2i & size);
+	void releaseStereoFramebuffers(bool defer);
+	void releaseStereoRenderPasses();
 
 	//! \return true while the 3D scene is drawn into the stereo target
 	bool stereoActive() const { return m_inScene && !m_stereoViews.empty(); }
+	RenderTargetSlot currentTargetSlot() const {
+		return m_inScene ? TargetScene : m_outputActive ? TargetOutput : TargetWindow;
+	}
 	//! The size of the target that is rendered into
 	Vec2i targetSize() const { return m_inScene ? m_sceneSize : m_outputActive ? m_outputSize : m_size; }
 	//! Record a draw once, or once for each eye of the stereo scene with its constants and viewport
@@ -474,8 +658,18 @@ private:
 	 * Draw a part of a sampled image into an image of the VR runtime (in the color attachment layout), see
 	 * VulkanPostProcess.cpp: on Quest (Adreno) recording vkCmdCopyImage into these images blocks the CPU until the GPU
 	 * has finished all earlier work
+	 *
+	 * \return false if the image was not written (no view of it and no copy fallback allowed)
 	 */
-	void drawToRuntimeImage(ImageTarget & source, const Vec2i & sourceSize, const Rect & area, VkImage image);
+	bool drawToRuntimeImage(ImageTarget & source, VkImageView sourceView, const Vec2i & sourceSize,
+	                        const Rect & area, VkImage image, uint32_t targetLayer = 0,
+	                        bool allowCopyFallback = true);
+	VkImageView getRuntimeImageView(VkImage image, uint32_t layer = 0);
+	VkImageView getRuntimeArrayImageView(VkImage image);
+	VkImageView getRuntimeFdmImageView(VkImage image);
+	void releaseRuntimeColorImageViews();
+	void clearRuntimeImageViews();
+	bool hasSceneStencilView() const { return m_sceneStencilViews[0] != VK_NULL_HANDLE; }
 	VkPipeline getReliefPipeline();
 	VkDescriptorSet allocateUploadDescriptorSet(VkDescriptorSetLayout layout);
 	//! Generate or release the relief maps of all textures after the setting changed
@@ -490,7 +684,10 @@ private:
 	void endFrame(VkSemaphore wait, VkPipelineStageFlags waitStage, VkSemaphore signal);
 	void beginRendering();
 	void endRendering();
-	void transition(ImageTarget & target, VkImageLayout layout, VkImageAspectFlags aspect);
+	void flushPendingClear(RenderTargetSlot slot);
+	//! \param waitStage for an image guarded by a semaphore: the stage at which the submit waits for it
+	void transition(ImageTarget & target, VkImageLayout layout, VkImageAspectFlags aspect,
+	                VkPipelineStageFlags waitStage = 0);
 
 	SDL_Window * m_window;
 
@@ -506,6 +703,10 @@ private:
 	VkPhysicalDeviceProperties m_properties;
 	uint32_t m_apiVersion; //!< The Vulkan version used by both the instance and the device
 	bool m_dynamicRenderingExtension; //!< VK_KHR_dynamic_rendering instead of Vulkan 1.3
+	bool m_multiview; //!< Multiview (Vulkan 1.1 core) enabled with >= 2 views
+	bool m_fragmentDensityMap; //!< VK_EXT_fragment_density_map enabled on the device
+	bool m_fragmentDensityMapDynamic; //!< VK_EXT_fragment_density_map dynamic density maps enabled
+	bool m_fragmentDensityMapNonSubsampled; //!< VK_EXT_fragment_density_map non-subsampled images enabled
 	VkPhysicalDeviceFeatures m_features; //!< Features enabled on the device
 	uint32_t m_queueFamily;
 	VkDevice m_device;
@@ -513,6 +714,10 @@ private:
 	VmaAllocator m_allocator;
 	PFN_vkCmdBeginRenderingKHR m_cmdBeginRendering;
 	PFN_vkCmdEndRenderingKHR m_cmdEndRendering;
+	PFN_vkCreateRenderPass2 m_createRenderPass2;
+	PFN_vkCmdBeginRenderPass2 m_cmdBeginRenderPass2;
+	PFN_vkCmdNextSubpass2 m_cmdNextSubpass2;
+	PFN_vkCmdEndRenderPass2 m_cmdEndRenderPass2;
 
 	VkSwapchainKHR m_swapchain;
 	VkExtent2D m_swapchainExtent;
@@ -531,14 +736,29 @@ private:
 	// The 3D scene, rendered at a lower resolution, see beginScene()
 	float m_sceneScale;
 	bool m_inScene;
+	bool m_scenePassStarted = false; //!< Since beginScene(), the scene pass is never resumed (see beginRendering)
+	bool m_sceneMultiview = false; //!< Current scene targets are 2-layer multiview arrays
+	StereoPassMode m_scenePassMode = StereoPassDynamic;
+	bool m_sceneFoveated = false; //!< Stereo VkRenderPass2 attaches the OpenXR fragment density map
+	bool m_sceneSubsampled = false; //!< Scene targets created with VK_IMAGE_CREATE_SUBSAMPLED_BIT_EXT for FDM
+	VkRenderPass m_activeStereoRenderPass = VK_NULL_HANDLE;
+	bool m_activeStereoFoveated = false; //!< Active stereo VkRenderPass2 has an FDM attachment
+	uint32_t m_activeStereoSubpass = 0;
+	uint32_t m_activeStereoSubpassCount = 0;
+	std::map<StereoRenderPassKey, VkRenderPass> m_stereoRenderPasses;
+	VkRenderPass m_stereoComposeRenderPasses[2] = {}; //!< 0 = no FDM, 1 = with FDM
+	bool m_stereoComposeRenderPassFailed[2] = {};
+	VkRenderPass m_bloomRenderPasses[2] = {}; //!< 0 = replace (DONT_CARE), 1 = additive (LOAD)
+	bool m_bloomRenderPassFailed[2] = {};
+	std::map<StereoFramebufferKey, VkFramebuffer> m_stereoFramebuffers;
 	Vec2i m_sceneSize;
 	ImageTarget m_sceneColor;
 	ImageTarget m_sceneDepth;
 	ImageTarget m_sceneResolved; //!< Only with MSAA, resolved at the end of rendering
 	//! The stencil of m_sceneDepth, sampled by the effects: 1 where they are left out (see setSceneEffectsExcluded)
-	VkImageView m_sceneStencilView = VK_NULL_HANDLE;
+	VkImageView m_sceneStencilViews[2] = {};
 	bool m_sceneEffectsExcluded = false; //!< The draws mark their pixels in the scene stencil
-	bool m_clearSceneStencil = false; //!< The next rendering of the scene clears its stencil, see beginScene()
+	PendingClear m_pendingClear[TargetCount]; //!< Deferred full-target clears folded into VK_ATTACHMENT_LOAD_OP_CLEAR
 	VkSampleCountFlagBits m_sceneSamples;
 	VkSampleCountFlagBits m_stereoSamples; //!< For the VR stereo scene, independent of the window
 	VkSampleCountFlags m_stereoSampleCounts = 0; //!< Supported by the stereo scene targets
@@ -550,6 +770,8 @@ private:
 	vulkan::Stats m_stats;
 	UploadContext m_upload;
 	std::unordered_map<uint64_t, VkSampler> m_samplers;
+	uint64_t m_samplerGeneration;
+	VkSampler m_defaultSampler;
 	size_t m_frameIndex;
 	bool m_frameActive;
 	bool m_renderingActive;
@@ -565,63 +787,102 @@ private:
 	Rect m_scissor;
 	glm::mat4x4 m_view;
 	glm::mat4x4 m_projection;
+	glm::mat4x4 m_modelToWorld;
+	bool m_modelToWorldDirty;
 	Color4f m_fogColor;
 	float m_fogStart;
 	float m_fogEnd;
 
 	typedef boost::intrusive::list<VulkanTexture, boost::intrusive::constant_time_size<false>> TextureList;
 	TextureList m_textures;
+	std::unordered_set<FrameCopy *> m_persistentVertexBuffers;
 
 	// Shaders and pipelines
 	VkShaderModule m_vertexShaders[VertexTypeCount];
+	VkShaderModule m_vertexShadersSimple[VertexTypeCount];
+	VkShaderModule m_vertexShadersMultiview[VertexTypeCount];
+	VkShaderModule m_vertexShadersSimpleMultiview[VertexTypeCount];
+	VkShaderModule m_vertexShaderWorldRelief;
+	VkShaderModule m_vertexShaderWorldReliefMultiview;
 	VkShaderModule m_pixelShader;
+	VkShaderModule m_pixelShaderSimple;
+	VkShaderModule m_pixelShaderCutout;
+	VkShaderModule m_pixelShaderWorldRelief;
+	VkShaderModule m_pixelShaderWorldIce; //!< Opaque ice
 	VkShaderModule m_pixelShaderSampleShading;
-	VkDescriptorSetLayout m_descriptorSetLayout;
+	VkDescriptorSetLayout m_constantsSetLayout;
+	VkDescriptorSetLayout m_materialSetLayout;
 	VkPipelineLayout m_pipelineLayout;
+	std::vector<VkDescriptorPool> m_materialDescriptorPools;
+	std::unordered_map<MaterialDescriptorKey, MaterialDescriptorEntry, MaterialDescriptorKeyHash> m_materialDescriptors;
+	std::unordered_map<VkImageView, std::vector<MaterialDescriptorKey>> m_materialDescriptorsByView;
 	VkPipelineCache m_pipelineCache;
+	bool m_pipelineCacheDirty;
 	std::unordered_map<uint64_t, VkPipeline> m_pipelines;
 	VkShaderModule m_blitVertexShader;
 	VkShaderModule m_blitPixelShader;
+	VkShaderModule m_blitMultiviewVertexShader = VK_NULL_HANDLE;
+	VkShaderModule m_blitArrayPixelShader = VK_NULL_HANDLE;
+	VkShaderModule m_blitBloomArrayShader = VK_NULL_HANDLE;
 	PostLayout m_blitLayout;
+	PostLayout m_blitBloomLayout;
 	PostLayout m_bloomPrefilterLayout;
 	PostLayout m_bloomLayout;
 	PostLayout m_gradingLayout;
+	PostLayout m_gradingBloomLayout;
+	PostLayout m_gradingSubpassLayout;
 	std::map<PostPipelineKey, VkPipeline> m_postPipelines;
 	VkShaderModule m_bloomPrefilterShader;
 	VkShaderModule m_bloomPrefilterShaderMS = VK_NULL_HANDLE; //!< Reads the stencil of a multisampled scene
+	VkShaderModule m_bloomPrefilterArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_bloomDownsampleShader;
+	VkShaderModule m_bloomDownsampleArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_bloomUpsampleShader;
+	VkShaderModule m_bloomUpsampleArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_bloomCompositeShader;
 	VkShaderModule m_gradingShader;
+	VkShaderModule m_gradingArrayShader = VK_NULL_HANDLE;
+	VkShaderModule m_gradingBloomArrayShader = VK_NULL_HANDLE;
+	VkShaderModule m_gradingSubpassShader = VK_NULL_HANDLE;
 	ImageTarget m_noSceneMask; //!< Bound as the scene stencil: no pixel is excluded from the effects
 	VkImageView m_postSceneMask = VK_NULL_HANDLE; //!< The scene stencil for the next passes instead, see renderBloom()
 	VkShaderModule m_overlayVertexShader;
 
 	// VR
 	std::vector<StereoView> m_stereoViews;
-	Vec2i m_stereoSize; //!< Both eyes side by side
+	Vec2i m_stereoSize; //!< Single-eye size with multiview, or both eyes side by side
 	Vec2i m_stereoEyeSize; //!< One eye in the scene target, with the render scale
 	ImageTarget m_stereoOutput;
+	VkImage m_stereoDirectEyes[2] = {}; //!< Acquired OpenXR eye image(s) for direct rendering / compose
+	bool m_stereoDirectMultiview = false; //!< m_stereoDirectEyes[0] is a 2-layer multiview OpenXR swapchain image
+	bool m_stereoDirectFoveated = false; //!< Direct multiview eye swapchain has XR_FB_foveation FDM attached
 	uint32_t m_stereoVSOffsets[2]; //!< The VS constants of each eye, see drawViews()
+	StereoVSCache m_stereoVSCache[2]; //!< 0 = VertexTL, 1 = VertexWorld / VertexWorld3
 	Vec2i m_outputSize;
 	ImageTarget m_outputColor;
 	ImageTarget m_outputDepth;
 	ImageTarget m_outputResolved; //!< Only with MSAA, resolved at the end of rendering
+	std::unordered_map<VkImage, RuntimeImageViews> m_runtimeImageViews; //!< Cached views for OpenXR swapchain images
 	bool m_outputActive;
 	bool m_premultipliedAlpha;
 
 	// Bloom and color grading of the 3D scene
 	static constexpr size_t BloomLevels = 6;
+	static constexpr size_t MobileBloomLevels = 4;
 	float m_bloomStrength;
 	bool m_bloom;
+	bool m_sceneMobileBloom = false; //!< Android quarter-res multiview bloom with transient depth & alpha book mask
+	size_t m_sceneBloomLevels = 0;
 	VkFormat m_bloomFormat;
-	ImageTarget m_bloomTargets[BloomLevels]; //!< From half the scene size down
+	ImageTarget m_bloomTargets[BloomLevels]; //!< From half (or quarter on mobile) the scene size down
 	Vec2i m_bloomSizes[BloomLevels];
 	size_t m_colorGrading; //!< Preset index, 0 = off
 	VkShaderModule m_reliefPixelShader;
 	VkPipeline m_reliefPipeline;
 	VkBuffer m_fullRectConstants; //!< BlitConstants for vsBlit covering the whole source
 	VmaAllocation m_fullRectAllocation;
+	VkBuffer m_emptyLightConstants; //!< Zeroed LightConstants used when no per-pixel lights are active
+	VmaAllocation m_emptyLightAllocation;
 
 	// Effects of the 3D scene, like the Direct3D 11 backend
 	bool m_pixelLighting;
@@ -629,6 +890,7 @@ private:
 	float m_parallaxStrength;
 	float m_specularStrength;
 	bool m_waterSurface;
+	bool m_modelBatch; //!< Drawing the triangle lists of models, see setModelTessellation()
 	bool m_drawingScene; //!< Between beginScene() and endScene(), also without the scene targets
 	float m_effectTime; //!< Seconds, repeating, for the lava
 	std::vector<u8> m_lightData; //!< LightConstants, see setPixelLights()
@@ -638,19 +900,26 @@ private:
 
 	// State bound in the command buffer of the current frame
 	VkPipeline m_boundPipeline;
+	uint64_t m_boundPipelineKey;
+	bool m_boundTLSimple;
 	VkBuffer m_boundVertexBuffer;
 	VkDeviceSize m_boundVertexOffset;
 	VkBuffer m_boundIndexBuffer;
 	VkDeviceSize m_boundIndexOffset;
-	bool m_dynamicStateValid;
+	bool m_viewportValid;
+	bool m_scissorValid;
 	float m_boundDepthBias;
-	DescriptorKey m_boundDescriptors;
-	VkDescriptorSet m_boundDescriptorSet;
+	ConstantsDescriptorKey m_boundConstantsKey;
+	VkDescriptorSet m_boundConstantsSet;
+	MaterialDescriptorKey m_boundMaterialKey;
+	VkDescriptorSet m_boundMaterialSet;
 	uint32_t m_boundConstantOffsets[3]; //!< VS, PS and light constants
 	RingAllocation m_vsConstants;
 	RingAllocation m_psConstants;
-	std::vector<u8> m_vsConstantsData;
-	std::vector<u8> m_psConstantsData;
+	VSConstants m_vsConstantsData;
+	bool m_vsConstantsValid;
+	PSConstants m_psConstantsData;
+	bool m_psConstantsValid;
 
 };
 

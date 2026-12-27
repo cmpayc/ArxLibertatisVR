@@ -52,8 +52,9 @@
 namespace {
 
 /*
- * Standalone headsets (Android: Quest, Steam Frame) start with cheaper graphics: 2x MSAA, no bloom, per-pixel lighting
- * and surface effects or model smoothing, the natural color grading instead, and a medium comfort vignette
+ * Standalone headsets (Android: Quest, Steam Frame) start with tuned mobile defaults: 2x MSAA, medium foveation,
+ * 8x anisotropic filtering, no alpha-to-coverage, low model smoothing, mobile bloom, per-pixel lighting, relief/specular
+ * surface effects and natural color grading enabled, sharpening by the compositor, and a medium comfort vignette
  */
 #ifdef __ANDROID__
 constexpr bool Standalone = true;
@@ -100,14 +101,14 @@ constexpr const std::string_view
 
 constexpr const int
 	refreshRate = 0,
-	levelOfDetail = Standalone ? 0 : 2, // Low on standalone headsets: fewer lights per object, splats and decals
+	levelOfDetail = 2,
 	vsync = -1,
 	fpsLimit = -1,
-	maxAnisotropicFiltering = 9001,
-	characterSmoothing = Standalone ? 0 : 2,
-	objectSmoothing = Standalone ? 0 : 2,
+	maxAnisotropicFiltering = Standalone ? 8 : 9001,
+	characterSmoothing = Standalone ? 1 : 2,
+	objectSmoothing = Standalone ? 1 : 2,
 	shadows = Standalone ? 2 : 3,
-	alphaCutoutAntialiasing = 2,
+	alphaCutoutAntialiasing = Standalone ? 0 : 2,
 	cinematicWidescreenMode = CinematicFadeEdges,
 	hudScaleFilter = UIFilterBilinear,
 	fontWeight = 2,
@@ -121,7 +122,10 @@ constexpr const int
 	quickLevelTransition = JumpToChangeLevel,
 	vrSnapTurnAngle = 30,
 	vrVignette = Standalone ? 2 : 0,
-	vrMSAASamples = Standalone ? 2 : 4;
+	vrMSAASamples = Standalone ? 2 : 4,
+	vrRefreshRate = 0,
+	vrFoveation = Standalone ? 2 : 0,
+	vrSharpening = Standalone ? 1 : 0;
 
 constexpr const bool
 	fullscreen = true,
@@ -130,7 +134,7 @@ constexpr const bool
 	showCrosshair = true,
 	antialiasing = true,
 	colorkeyAntialiasing = true,
-	pixelLighting = !Standalone,
+	pixelLighting = true,
 	limitSpeechWidth = true,
 	hudScaleInteger = true,
 	bookScaleInteger = false,
@@ -164,7 +168,8 @@ constexpr const bool
 	vrFullMouse = false,
 	vrShieldBlock = true,
 	vrNpcContact = true,
-	vrImprovedRuneDrawing = false;
+	vrImprovedRuneDrawing = false,
+	vrFoveationDynamic = true;
 
 #ifdef ARX_DEBUG
 const bool allowConsole = true;
@@ -180,10 +185,10 @@ constexpr const float
 	fsrSharpness = 0.f,
 	// Menu strengths: low = 0.3, medium = 0.5, high = 0.75
 	ambientOcclusion = Standalone ? 0.5f : 0.3f,
-	bloom = Standalone ? 0.f : 0.3f,
-	normalMaps = Standalone ? 0.f : 0.3f,
-	parallaxMapping = Standalone ? 0.f : 0.5f,
-	specular = Standalone ? 0.f : 0.5f,
+	bloom = 0.3f,
+	normalMaps = 0.3f,
+	parallaxMapping = 0.5f,
+	specular = 0.5f,
 	reflections = Standalone ? 0.5f : 0.75f,
 	hudScale = 0.5f,
 	bookScale = 1.f,
@@ -203,7 +208,8 @@ constexpr const float
 	vrHandOffsetZ = 0.07f,
 	vrBodyOffset = 0.22f,
 	vrBodyRadius = 0.3f,
-	vrThrowStrength = 1.f;
+	vrThrowStrength = 1.f,
+	vrSpriteSizeLimit = Standalone ? 0.16f : 0.f;
 
 constexpr const ActionKey actions[NUM_ACTION_KEY] = {
 	ActionKey(Keyboard::Key_Spacebar), // JUMP
@@ -393,7 +399,12 @@ constexpr const std::string_view
 	vrDesktopView = "desktop_view",
 	vrWindowResolution = "window_resolution",
 	vrVignette = "vignette",
-	vrMSAASamples = "msaa_samples";
+	vrMSAASamples = "msaa_samples",
+	vrRefreshRate = "refresh_rate",
+	vrFoveation = "foveation",
+	vrFoveationDynamic = "foveation_dynamic",
+	vrSharpening = "sharpening",
+	vrSpriteSizeLimit = "sprite_size_limit";
 
 // Input key options
 constexpr const std::string_view actions[NUM_ACTION_KEY] = {
@@ -719,6 +730,11 @@ bool Config::save() {
 	}
 	writer.writeKey(Key::vrVignette, vr.vignette);
 	writer.writeKey(Key::vrMSAASamples, vr.msaaSamples);
+	writer.writeKey(Key::vrRefreshRate, vr.refreshRate);
+	writer.writeKey(Key::vrFoveation, vr.foveation);
+	writer.writeKey(Key::vrFoveationDynamic, vr.foveationDynamic);
+	writer.writeKey(Key::vrSharpening, vr.sharpening);
+	writer.writeKey(Key::vrSpriteSizeLimit, vr.spriteSizeLimit);
 
 	// key
 	writer.beginSection(Section::Key);
@@ -809,6 +825,7 @@ bool Config::init(const fs::path & file) {
 	video.ambientOcclusion = glm::clamp(ambientOcclusion, 0.f, 1.f);
 	float bloom = reader.getKey(Section::Video, Key::bloom, Default::bloom);
 	video.bloom = glm::clamp(bloom, 0.f, 1.f);
+	video.bloomIsDefault = (reader.getKey(Section::Video, Key::bloom) == nullptr);
 	float normalMaps = reader.getKey(Section::Video, Key::normalMaps, Default::normalMaps);
 	video.normalMaps = glm::clamp(normalMaps, 0.f, 1.f);
 	float parallaxMapping = reader.getKey(Section::Video, Key::parallaxMapping, Default::parallaxMapping);
@@ -928,6 +945,12 @@ bool Config::init(const fs::path & file) {
 	vr.windowResolution = parseResolution(vrWindowResolution, Vec2i(1280, 720));
 	vr.vignette = glm::clamp(reader.getKey(Section::VR, Key::vrVignette, Default::vrVignette), 0, 3);
 	vr.msaaSamples = (reader.getKey(Section::VR, Key::vrMSAASamples, Default::vrMSAASamples) <= 2) ? 2 : 4;
+	vr.refreshRate = std::max(reader.getKey(Section::VR, Key::vrRefreshRate, Default::vrRefreshRate), 0);
+	vr.foveation = glm::clamp(reader.getKey(Section::VR, Key::vrFoveation, Default::vrFoveation), 0, 3);
+	vr.foveationDynamic = reader.getKey(Section::VR, Key::vrFoveationDynamic, Default::vrFoveationDynamic);
+	vr.sharpening = glm::clamp(reader.getKey(Section::VR, Key::vrSharpening, Default::vrSharpening), 0, 2);
+	float vrSpriteSizeLimit = reader.getKey(Section::VR, Key::vrSpriteSizeLimit, Default::vrSpriteSizeLimit);
+	vr.spriteSizeLimit = glm::clamp(vrSpriteSizeLimit, 0.f, 1.f);
 
 	// Get action key settings
 	for(size_t i = 0; i < NUM_ACTION_KEY; i++) {

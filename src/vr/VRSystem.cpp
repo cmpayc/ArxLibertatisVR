@@ -37,6 +37,7 @@
 #include <iterator>
 #include <limits>
 #include <sstream>
+#include <string>
 
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/quaternion.hpp>
@@ -176,6 +177,16 @@ std::chrono::steady_clock::time_point g_stereoStart;
 
 //! XR_EXT_performance_settings: standalone headsets run apps at low clocks unless they ask for more
 PFN_xrPerfSettingsSetPerformanceLevelEXT g_setPerformanceLevel = nullptr;
+
+//! XR_FB_display_refresh_rate: query and request the headset display refresh rate
+PFN_xrEnumerateDisplayRefreshRatesFB g_enumerateDisplayRefreshRates = nullptr;
+PFN_xrGetDisplayRefreshRateFB g_getDisplayRefreshRate = nullptr;
+PFN_xrRequestDisplayRefreshRateFB g_requestDisplayRefreshRate = nullptr;
+
+//! XR_FB_foveation + XR_FB_swapchain_update_state: fixed/dynamic foveated rendering via fragment density maps
+PFN_xrCreateFoveationProfileFB g_createFoveationProfile = nullptr;
+PFN_xrDestroyFoveationProfileFB g_destroyFoveationProfile = nullptr;
+PFN_xrUpdateSwapchainFB g_updateSwapchain = nullptr;
 
 //! The frame statistics in the interface layer with the "show_perf" option, empty otherwise
 Rect g_perfArea;
@@ -584,6 +595,7 @@ VRSystem::VRSystem()
 	, m_frameActive(false)
 	, m_shouldRender(false)
 	, m_rendered(false)
+	, m_eyeCopyFailed(false)
 {
 	for(XrView & view : m_views) {
 		view = { XR_TYPE_VIEW };
@@ -675,6 +687,14 @@ bool VRSystem::initInstance() {
 
 	bool hasTimeConversion = hasExtension(extensions, TimeConversionExtension);
 	bool hasPerformanceSettings = hasExtension(extensions, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+	bool hasDisplayRefreshRate = hasExtension(extensions, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+	const char * foveationApiExtension = m_graphics->getFoveationExtension();
+	bool hasFoveation = foveationApiExtension
+	                    && hasExtension(extensions, XR_FB_FOVEATION_EXTENSION_NAME)
+	                    && hasExtension(extensions, XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME)
+	                    && hasExtension(extensions, foveationApiExtension)
+	                    && hasExtension(extensions, XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
+	m_layerSettingsSupported = hasExtension(extensions, XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
 
 	std::vector<const char *> enabledExtensions = { m_graphics->getExtension() };
 	if(hasTimeConversion) {
@@ -682,6 +702,18 @@ bool VRSystem::initInstance() {
 	}
 	if(hasPerformanceSettings) {
 		enabledExtensions.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+	}
+	if(hasDisplayRefreshRate) {
+		enabledExtensions.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+	}
+	if(hasFoveation) {
+		enabledExtensions.push_back(XR_FB_FOVEATION_EXTENSION_NAME);
+		enabledExtensions.push_back(XR_FB_FOVEATION_CONFIGURATION_EXTENSION_NAME);
+		enabledExtensions.push_back(foveationApiExtension);
+		enabledExtensions.push_back(XR_FB_SWAPCHAIN_UPDATE_STATE_EXTENSION_NAME);
+	}
+	if(m_layerSettingsSupported) {
+		enabledExtensions.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
 	}
 
 	XrInstanceCreateInfo createInfo = { XR_TYPE_INSTANCE_CREATE_INFO };
@@ -721,6 +753,29 @@ bool VRSystem::initInstance() {
 		xrGetInstanceProcAddr(m_instance, "xrPerfSettingsSetPerformanceLevelEXT",
 		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_setPerformanceLevel));
 	}
+	g_enumerateDisplayRefreshRates = nullptr;
+	g_getDisplayRefreshRate = nullptr;
+	g_requestDisplayRefreshRate = nullptr;
+	if(hasDisplayRefreshRate) {
+		xrGetInstanceProcAddr(m_instance, "xrEnumerateDisplayRefreshRatesFB",
+		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_enumerateDisplayRefreshRates));
+		xrGetInstanceProcAddr(m_instance, "xrGetDisplayRefreshRateFB",
+		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_getDisplayRefreshRate));
+		xrGetInstanceProcAddr(m_instance, "xrRequestDisplayRefreshRateFB",
+		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_requestDisplayRefreshRate));
+	}
+	g_createFoveationProfile = nullptr;
+	g_destroyFoveationProfile = nullptr;
+	g_updateSwapchain = nullptr;
+	if(hasFoveation) {
+		xrGetInstanceProcAddr(m_instance, "xrCreateFoveationProfileFB",
+		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_createFoveationProfile));
+		xrGetInstanceProcAddr(m_instance, "xrDestroyFoveationProfileFB",
+		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_destroyFoveationProfile));
+		xrGetInstanceProcAddr(m_instance, "xrUpdateSwapchainFB",
+		                      reinterpret_cast<PFN_xrVoidFunction *>(&g_updateSwapchain));
+	}
+	m_foveationSupported = (g_createFoveationProfile && g_destroyFoveationProfile && g_updateSwapchain);
 
 	if(!m_input.init(m_instance)) {
 		LogWarning << "OpenXR: controller input is not available";
@@ -820,6 +875,15 @@ void VRSystem::shutdown() {
 		xrDestroyInstance(m_instance);
 		m_instance = XR_NULL_HANDLE;
 	}
+	g_convertTime = nullptr;
+	g_setPerformanceLevel = nullptr;
+	g_enumerateDisplayRefreshRates = nullptr;
+	g_getDisplayRefreshRate = nullptr;
+	g_requestDisplayRefreshRate = nullptr;
+	g_createFoveationProfile = nullptr;
+	g_destroyFoveationProfile = nullptr;
+	g_updateSwapchain = nullptr;
+	m_foveationSupported = false;
 	m_systemId = XR_NULL_SYSTEM_ID;
 	m_graphics.reset();
 
@@ -887,7 +951,71 @@ bool VRSystem::createSession() {
 		}
 	}
 
+	if(g_enumerateDisplayRefreshRates || g_getDisplayRefreshRate || g_requestDisplayRefreshRate) {
+		std::vector<float> rates;
+		if(g_enumerateDisplayRefreshRates) {
+			uint32_t rateCount = 0;
+			if(XR_SUCCEEDED(g_enumerateDisplayRefreshRates(m_session, 0, &rateCount, nullptr)) && rateCount > 0) {
+				rates.resize(rateCount);
+				if(XR_FAILED(g_enumerateDisplayRefreshRates(m_session, rateCount, &rateCount, rates.data()))) {
+					rates.clear();
+				} else {
+					rates.resize(rateCount);
+				}
+			}
+		}
+		float currentRate = 0.f;
+		bool hasCurrentRate = false;
+		if(g_getDisplayRefreshRate) {
+			hasCurrentRate = XR_SUCCEEDED(g_getDisplayRefreshRate(m_session, &currentRate));
+		}
+		if(hasCurrentRate || !rates.empty()) {
+			std::ostringstream oss;
+			oss << "OpenXR: display refresh rate";
+			if(hasCurrentRate) {
+				oss << ' ' << currentRate << " Hz";
+			}
+			if(!rates.empty()) {
+				oss << (hasCurrentRate ? " (supported: " : " supported: ");
+				for(size_t i = 0; i < rates.size(); i++) {
+					if(i > 0) {
+						oss << ", ";
+					}
+					oss << rates[i];
+				}
+				oss << (hasCurrentRate ? " Hz)" : " Hz");
+			}
+			LogInfo << oss.str();
+		}
+
+		if(config.vr.refreshRate > 0 && g_requestDisplayRefreshRate) {
+			float target = float(config.vr.refreshRate);
+			float selected = target;
+			if(!rates.empty()) {
+				selected = rates[0];
+				float bestDiff = std::fabs(selected - target);
+				for(float rate : rates) {
+					float diff = std::fabs(rate - target);
+					if(diff < bestDiff) {
+						bestDiff = diff;
+						selected = rate;
+					}
+				}
+			}
+			if(check(g_requestDisplayRefreshRate(m_session, selected), "xrRequestDisplayRefreshRateFB")) {
+				if(selected != target) {
+					LogInfo << "OpenXR: requested display refresh rate " << selected
+					        << " Hz (closest to configured " << config.vr.refreshRate << " Hz)";
+				} else {
+					LogInfo << "OpenXR: requested display refresh rate " << selected << " Hz";
+				}
+			}
+		}
+	}
+
 	LogInfo << "OpenXR session created";
+	LogInfo << "OpenXR: sharpening of the eye images by the compositor "
+	        << (m_layerSettingsSupported ? "supported" : "not supported") << " (setting: " << config.vr.sharpening << ")";
 
 	return true;
 }
@@ -908,18 +1036,106 @@ bool VRSystem::createSwapchains() {
 		return false;
 	}
 
-	for(EyeSwapchain & swapchain : m_swapchains) {
+	m_multiviewSwapchain = m_graphics->usesMultiviewSwapchain();
+	m_foveatedSwapchain = false;
 
+	auto makeInfo = [&](uint32_t arraySize) {
 		XrSwapchainCreateInfo info = { XR_TYPE_SWAPCHAIN_CREATE_INFO };
-		info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT
-		                  | m_graphics->getExtraSwapchainUsage();
+		info.usageFlags = m_graphics->getEyeSwapchainUsage();
 		info.format = m_colorFormat;
 		info.sampleCount = 1;
 		info.width = uint32_t(m_eyeSize.x);
 		info.height = uint32_t(m_eyeSize.y);
 		info.faceCount = 1;
-		info.arraySize = 1;
+		info.arraySize = arraySize;
 		info.mipCount = 1;
+		return info;
+	};
+
+	if(m_multiviewSwapchain) {
+		bool wantFoveation = m_foveationSupported && m_graphics->supportsFoveation()
+		                     && config.vr.foveation > 0 && !isDesktopViewShown();
+		if(wantFoveation) {
+			XrSwapchainCreateInfoFoveationFB foveationInfo = { XR_TYPE_SWAPCHAIN_CREATE_INFO_FOVEATION_FB };
+			foveationInfo.flags = XR_SWAPCHAIN_CREATE_FOVEATION_FRAGMENT_DENSITY_MAP_BIT_FB;
+			XrSwapchainCreateInfo info = makeInfo(uint32_t(EyeCount));
+			info.next = &foveationInfo;
+			XrResult result = xrCreateSwapchain(m_session, &info, &m_swapchains[0].handle);
+			if(XR_SUCCEEDED(result)) {
+				static const XrFoveationLevelFB levels[] = {
+					XR_FOVEATION_LEVEL_NONE_FB,
+					XR_FOVEATION_LEVEL_LOW_FB,
+					XR_FOVEATION_LEVEL_MEDIUM_FB,
+					XR_FOVEATION_LEVEL_HIGH_FB,
+				};
+				static const char * const levelNames[] = { "none", "low", "medium", "high" };
+				int levelIndex = std::clamp(config.vr.foveation, 1, 3);
+				bool dynamic = config.vr.foveationDynamic && m_graphics->supportsDynamicFoveation();
+
+				XrFoveationLevelProfileCreateInfoFB levelProfile
+					= { XR_TYPE_FOVEATION_LEVEL_PROFILE_CREATE_INFO_FB };
+				levelProfile.level = levels[levelIndex];
+				levelProfile.verticalOffset = 0.f;
+				levelProfile.dynamic = dynamic ? XR_FOVEATION_DYNAMIC_LEVEL_ENABLED_FB
+				                               : XR_FOVEATION_DYNAMIC_DISABLED_FB;
+				XrFoveationProfileCreateInfoFB profileInfo = { XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB };
+				profileInfo.next = &levelProfile;
+
+				XrFoveationProfileFB profile = XR_NULL_HANDLE;
+				bool configured = false;
+				if(check(g_createFoveationProfile(m_session, &profileInfo, &profile), "xrCreateFoveationProfileFB")) {
+					XrSwapchainStateFoveationFB state = { XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB };
+					state.flags = 0;
+					state.profile = profile;
+					configured = check(g_updateSwapchain(
+						m_swapchains[0].handle, reinterpret_cast<const XrSwapchainStateBaseHeaderFB *>(&state)),
+						"xrUpdateSwapchainFB");
+					g_destroyFoveationProfile(profile);
+				}
+
+				Vec2i fdmSize(0);
+				if(configured
+				   && m_graphics->enumerateFoveatedImages(m_swapchains[0].handle, m_swapchains[0].images, dynamic,
+				                                          fdmSize)) {
+					m_foveatedSwapchain = true;
+					m_graphics->setMultiviewSwapchain(true);
+					LogInfo << "OpenXR: eye swapchain foveation enabled (level: " << levelNames[levelIndex]
+					        << ", dynamic: " << (dynamic ? "on" : "off") << ", density map: "
+					        << fdmSize.x << 'x' << fdmSize.y << ')';
+					return true;
+				}
+
+				LogWarning << "OpenXR: foveated swapchain setup failed, falling back to non-foveated swapchain";
+				m_graphics->releaseSwapchainImages(m_swapchains[0].images);
+				xrDestroySwapchain(m_swapchains[0].handle);
+				m_swapchains[0] = EyeSwapchain();
+			} else {
+				m_swapchains[0].handle = XR_NULL_HANDLE;
+				LogWarning << "OpenXR: foveated eye swapchain creation failed (" << resultString(m_instance, result)
+				           << "), falling back to non-foveated swapchain";
+			}
+		}
+
+		XrSwapchainCreateInfo info = makeInfo(uint32_t(EyeCount));
+		XrResult result = xrCreateSwapchain(m_session, &info, &m_swapchains[0].handle);
+		if(XR_SUCCEEDED(result)) {
+			if(!m_graphics->enumerateImages(m_swapchains[0].handle, m_swapchains[0].images)) {
+				return false;
+			}
+			m_graphics->setMultiviewSwapchain(true);
+			return true;
+		}
+		m_swapchains[0].handle = XR_NULL_HANDLE;
+		LogWarning << "OpenXR: 2-layer eye swapchain failed (" << resultString(m_instance, result)
+		           << "), falling back to per-eye swapchains";
+		m_multiviewSwapchain = false;
+	}
+
+	m_graphics->setMultiviewSwapchain(false);
+	for(size_t i = 0; i < EyeCount; i++) {
+
+		EyeSwapchain & swapchain = m_swapchains[i];
+		XrSwapchainCreateInfo info = makeInfo(1);
 		if(!check(xrCreateSwapchain(m_session, &info, &swapchain.handle), "xrCreateSwapchain")) {
 			swapchain.handle = XR_NULL_HANDLE;
 			return false;
@@ -938,9 +1154,25 @@ void VRSystem::destroySwapchains() {
 
 	for(EyeSwapchain & swapchain : m_swapchains) {
 		if(swapchain.handle != XR_NULL_HANDLE) {
+			if(swapchain.acquired) {
+				if(m_graphics && m_graphics->defersSwapchainRelease()) {
+					m_graphics->submitFrame();
+				}
+				releaseSwapchainImage(swapchain);
+			}
+			if(m_graphics) {
+				m_graphics->releaseSwapchainImages(swapchain.images);
+			}
 			xrDestroySwapchain(swapchain.handle);
 		}
 		swapchain = EyeSwapchain();
+	}
+	m_multiviewSwapchain = false;
+	m_foveatedSwapchain = false;
+	m_directStereoActive = false;
+	if(m_graphics) {
+		m_graphics->setDirectStereoImages(0, 0, false);
+		m_graphics->setMultiviewSwapchain(false);
 	}
 
 }
@@ -1016,6 +1248,13 @@ void VRSystem::pollEvents() {
 			case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING: {
 				LogWarning << "OpenXR: instance loss pending";
 				m_instanceLost = true;
+				break;
+			}
+
+			case XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB: {
+				const auto & rateEvent = reinterpret_cast<const XrEventDataDisplayRefreshRateChangedFB &>(event);
+				LogInfo << "OpenXR: display refresh rate changed from " << rateEvent.fromDisplayRefreshRate
+				        << " Hz to " << rateEvent.toDisplayRefreshRate << " Hz";
 				break;
 			}
 
@@ -1111,6 +1350,9 @@ void VRSystem::handleSessionStateChange(XrSessionState state) {
 	if(m_sessionState == XR_SESSION_STATE_FOCUSED && state != XR_SESSION_STATE_FOCUSED) {
 		// The headset was taken off or the runtime shows its own menu: the game no longer gets input
 		m_pauseRequested = true;
+		if(GRenderer) {
+			GRenderer->savePipelineCache();
+		}
 	}
 	m_sessionState = state;
 
@@ -1128,6 +1370,9 @@ void VRSystem::handleSessionStateChange(XrSessionState state) {
 
 		case XR_SESSION_STATE_STOPPING: {
 			m_sessionRunning = false;
+			if(GRenderer) {
+				GRenderer->savePipelineCache();
+			}
 			check(xrEndSession(m_session), "xrEndSession");
 			break;
 		}
@@ -1153,6 +1398,7 @@ bool VRSystem::beginFrame() {
 
 	m_shouldRender = false;
 	m_rendered = false;
+	m_eyeCopyFailed = false;
 	m_stereoRendered = false;
 	m_stereoViews.clear();
 	m_uiSubmitted = false;
@@ -1336,10 +1582,36 @@ void VRSystem::releaseSwapchainImage(EyeSwapchain & swapchain) {
 }
 
 u64 VRSystem::acquireEyeImage(size_t eye) {
-	return acquireSwapchainImage(m_swapchains[eye]);
+	arx_assert(!m_multiviewSwapchain || eye == 0);
+	return acquireSwapchainImage(m_swapchains[m_multiviewSwapchain ? 0 : eye]);
 }
 
 void VRSystem::releaseEyeImage(size_t eye) {
+
+	if(m_multiviewSwapchain) {
+		EyeSwapchain & swapchain = m_swapchains[0];
+		if(eye != 0 || !swapchain.acquired) {
+			return;
+		}
+
+		releaseSwapchainImage(swapchain);
+
+		for(size_t e = 0; e < EyeCount; e++) {
+			XrCompositionLayerProjectionView & layerView = m_layerViews[e];
+			layerView = { XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW };
+			layerView.pose = m_views[e].pose;
+			layerView.fov = m_views[e].fov;
+			layerView.subImage.swapchain = swapchain.handle;
+			layerView.subImage.imageRect.offset = { 0, 0 };
+			layerView.subImage.imageRect.extent = { m_eyeSize.x, m_eyeSize.y };
+			layerView.subImage.imageArrayIndex = uint32_t(e);
+		}
+
+		if(!m_eyeCopyFailed) {
+			m_rendered = true;
+		}
+		return;
+	}
 
 	EyeSwapchain & swapchain = m_swapchains[eye];
 	if(!swapchain.acquired) {
@@ -1357,7 +1629,9 @@ void VRSystem::releaseEyeImage(size_t eye) {
 	layerView.subImage.imageRect.extent = { m_eyeSize.x, m_eyeSize.y };
 	layerView.subImage.imageArrayIndex = 0;
 
-	m_rendered = true;
+	if(!m_eyeCopyFailed) {
+		m_rendered = true;
+	}
 }
 
 void VRSystem::endFrame() {
@@ -1370,6 +1644,14 @@ void VRSystem::endFrame() {
 	arx_assert(!m_uiActive);
 	m_stereoViews.clear();
 
+	bool hasAcquiredSwapchain = m_uiSwapchain.acquired;
+	for(size_t eye = 0; eye < EyeCount; eye++) {
+		hasAcquiredSwapchain = hasAcquiredSwapchain || m_swapchains[eye].acquired;
+	}
+	if(m_graphics->defersSwapchainRelease() && hasAcquiredSwapchain) {
+		m_graphics->submitFrame();
+	}
+
 	for(size_t eye = 0; eye < EyeCount; eye++) {
 		releaseEyeImage(eye);
 	}
@@ -1379,11 +1661,20 @@ void VRSystem::endFrame() {
 
 	std::vector<const XrCompositionLayerBaseHeader *> layers;
 
+	// An unwritten eye image is released (it was acquired) but must not be shown
 	XrCompositionLayerProjection projection = { XR_TYPE_COMPOSITION_LAYER_PROJECTION };
-	if(m_shouldRender && m_rendered) {
+	XrCompositionLayerSettingsFB layerSettings = { XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB };
+	if(m_shouldRender && m_rendered && !m_eyeCopyFailed) {
 		projection.space = m_stageSpace;
 		projection.viewCount = uint32_t(m_layerViews.size());
 		projection.views = m_layerViews.data();
+		// Runs in the compositor, which samples the eye images anyway: works for images smaller than the display
+		if(m_layerSettingsSupported && config.vr.sharpening > 0) {
+			layerSettings.layerFlags = (config.vr.sharpening == 1)
+			                           ? XR_COMPOSITION_LAYER_SETTINGS_NORMAL_SHARPENING_BIT_FB
+			                           : XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+			projection.next = &layerSettings;
+		}
 		layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader *>(&projection));
 	}
 
@@ -1428,6 +1719,7 @@ void VRSystem::endFrame() {
 	m_frameActive = false;
 	m_shouldRender = false;
 	m_rendered = false;
+	m_eyeCopyFailed = false;
 	m_uiSubmitted = false;
 	m_uiPanels.clear();
 
@@ -1441,12 +1733,30 @@ bool VRSystem::beginStereoRender() {
 
 	arx_assert(!m_stereoActive);
 
+	m_directStereoActive = false;
+
 	if(!isRenderingFrame() || m_stereoViews.size() != EyeCount || !m_stereoTarget) {
 		return false;
 	}
 
-	if(!m_graphics->beginStereo(m_stereoViews)) {
-		return false;
+	if(m_multiviewSwapchain && !isDesktopViewShown() && m_graphics->supportsDirectStereo()) {
+		u64 image = acquireEyeImage(0);
+		if(!image) {
+			m_eyeCopyFailed = true;
+			return false;
+		}
+		m_graphics->setDirectStereoImages(image, image, m_foveatedSwapchain);
+		if(!m_graphics->beginStereo(m_stereoViews)) {
+			m_graphics->setDirectStereoImages(0, 0, false);
+			m_eyeCopyFailed = true;
+			return false;
+		}
+		m_directStereoActive = true;
+	} else {
+		m_graphics->setDirectStereoImages(0, 0, false);
+		if(!m_graphics->beginStereo(m_stereoViews)) {
+			return false;
+		}
 	}
 
 	m_stereoActive = true;
@@ -1463,20 +1773,96 @@ void VRSystem::endStereoRender(const Vec2i & windowSize) {
 
 	m_stereoActive = false;
 	VRPerfTimer timer(VRPerfEyes);
+
+	if(m_directStereoActive) {
+		m_directStereoActive = false;
+		bool rendered = m_graphics->endStereo(m_uiActive);
+		if(!rendered) {
+			m_eyeCopyFailed = true;
+			return;
+		}
+		if(!m_graphics->defersSwapchainRelease()) {
+			releaseEyeImage(0);
+		}
+		m_stereoRendered = true;
+		addVRPerfTime(VRPerfScene, std::chrono::steady_clock::now() - g_stereoStart);
+		return;
+	}
+
+	if(!m_multiviewSwapchain && !isDesktopViewShown() && m_graphics->supportsDirectStereo()) {
+		u64 eyeImages[EyeCount] = {};
+		bool acquiredAll = true;
+		for(size_t eye = 0; eye < EyeCount; eye++) {
+			eyeImages[eye] = acquireEyeImage(eye);
+			if(!eyeImages[eye]) {
+				acquiredAll = false;
+				break;
+			}
+		}
+		if(!acquiredAll) {
+			m_eyeCopyFailed = true;
+			m_graphics->setDirectStereoImages(0, 0, false);
+			m_graphics->abortStereo();
+			return;
+		}
+		m_graphics->setDirectStereoImages(eyeImages[0], eyeImages[1], false);
+		bool rendered = m_graphics->endStereo(m_uiActive);
+		if(!rendered) {
+			m_eyeCopyFailed = true;
+			return;
+		}
+		if(!m_graphics->defersSwapchainRelease()) {
+			for(size_t eye = 0; eye < EyeCount; eye++) {
+				releaseEyeImage(eye);
+			}
+		}
+		m_stereoRendered = true;
+		addVRPerfTime(VRPerfScene, std::chrono::steady_clock::now() - g_stereoStart);
+		return;
+	}
+
 	if(!m_graphics->endStereo(m_uiActive)) {
 		return;
 	}
 
-	for(size_t eye = 0; eye < EyeCount; eye++) {
-		u64 image = acquireEyeImage(eye);
-		if(!image) {
-			continue;
+	if(m_multiviewSwapchain) {
+		u64 image = acquireEyeImage(0);
+		if(image) {
+			{
+				VRPerfTimer copyTimer(VRPerfImageCopy);
+				for(size_t eye = 0; eye < EyeCount; eye++) {
+					if(!m_graphics->copyEyeToImage(eye, image)) {
+						m_eyeCopyFailed = true;
+						break;
+					}
+				}
+			}
+			if(!m_graphics->defersSwapchainRelease()) {
+				releaseEyeImage(0);
+			}
+		} else {
+			m_eyeCopyFailed = true;
 		}
-		{
-			VRPerfTimer copyTimer(VRPerfImageCopy);
-			m_graphics->copyEyeToImage(eye, image);
+	} else {
+		for(size_t eye = 0; eye < EyeCount; eye++) {
+			u64 image = acquireEyeImage(eye);
+			if(!image) {
+				m_eyeCopyFailed = true;
+				break;
+			}
+			{
+				VRPerfTimer copyTimer(VRPerfImageCopy);
+				if(!m_graphics->copyEyeToImage(eye, image)) {
+					m_eyeCopyFailed = true;
+				}
+			}
+			if(!m_graphics->defersSwapchainRelease()) {
+				releaseEyeImage(eye);
+			}
+			if(m_eyeCopyFailed) {
+				break;
+			}
 		}
-		releaseEyeImage(eye);
 	}
 
 	// Show the center of the left eye in the window, cropped to the window aspect ratio
@@ -1531,7 +1917,13 @@ void VRSystem::destroyUITarget() {
 
 	if(m_uiSwapchain.handle != XR_NULL_HANDLE) {
 		if(m_uiSwapchain.acquired) {
+			if(m_graphics && m_graphics->defersSwapchainRelease()) {
+				m_graphics->submitFrame();
+			}
 			releaseSwapchainImage(m_uiSwapchain);
+		}
+		if(m_graphics) {
+			m_graphics->releaseSwapchainImages(m_uiSwapchain.images);
 		}
 		xrDestroySwapchain(m_uiSwapchain.handle);
 	}
@@ -1637,38 +2029,58 @@ void VRSystem::endUIRender(const Vec2i & windowSize, bool overScene) {
 	m_uiActive = false;
 	m_uiRendered = true;
 
-	u64 image = acquireSwapchainImage(m_uiSwapchain);
-	if(image) {
+	auto copyUIToSwapchain = [&]() -> bool {
+		u64 image = acquireSwapchainImage(m_uiSwapchain);
+		if(!image) {
+			return false;
+		}
 		{
 			VRPerfTimer copyTimer(VRPerfImageCopy);
 			m_graphics->copyUIToImage(image);
 		}
-		releaseSwapchainImage(m_uiSwapchain);
-	}
+		if(!m_graphics->defersSwapchainRelease()) {
+			releaseSwapchainImage(m_uiSwapchain);
+		}
+		return true;
+	};
 
 	if(!overScene) {
 		// Desktop view: the interface on its own for menus
+		bool copied = copyUIToSwapchain();
 		drawUIToWindow(windowSize, true);
-		if(image) {
+		if(copied) {
 			updateUIPlacement(true); // Following the head (user request), like the panels in the game
 			addScreenPanel(Rect(m_uiSize.x, m_uiSize.y), true);
 		}
 		return;
 	}
-	if(!image) {
-		drawUIToWindow(windowSize, false);
-		return;
-	}
 
 	if(keyboardMouse) {
 		// Keyboard and mouse: the whole interface like without VR, in front of the eyes
+		bool copied = copyUIToSwapchain();
 		drawUIToWindow(windowSize, false);
-		addHeadLockedScreenPanel();
+		if(copied) {
+			addHeadLockedScreenPanel();
+		}
 		return;
 	}
 
-	// In-game the desktop view shows the panels over the left eye image, like the headset
+	// Determine visible panels before acquiring/copying the UI swapchain (world-copied panels read m_outputColor)
 	updateGamePanels();
+	bool hasVisibleQuadPanel = std::any_of(m_uiPanels.begin(), m_uiPanels.end(), [](const UIPanel & panel) {
+		return !panel.hidden;
+	});
+	if(hasVisibleQuadPanel && !copyUIToSwapchain()) {
+		// Avoid submitting quad layers referencing an unwritten swapchain image
+		m_uiPanels.erase(std::remove_if(m_uiPanels.begin(), m_uiPanels.end(), [](const UIPanel & panel) {
+			return !panel.hidden;
+		}), m_uiPanels.end());
+		if(m_uiPanels.empty()) {
+			m_uiSubmitted = false;
+		}
+	}
+
+	// In-game the desktop view shows the panels over the left eye image, like the headset
 	if(config.vr.showHud) {
 		drawUIToWindow(windowSize, false);
 	} else {
@@ -2455,7 +2867,9 @@ void VRSystem::submitWindowAsUI(const Vec2i & windowSize) {
 
 	m_graphics->copyWindowToImage(image, windowSize);
 
-	releaseSwapchainImage(m_uiSwapchain);
+	if(!m_graphics->defersSwapchainRelease()) {
+		releaseSwapchainImage(m_uiSwapchain);
+	}
 
 	updateUIPlacement(true); // Following the head like the menus
 	addScreenPanel(Rect(m_uiSize.x, m_uiSize.y), true);

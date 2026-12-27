@@ -86,6 +86,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 #include "graphics/GlobalFog.h"
 #include "graphics/Math.h"
+#include "graphics/Renderer.h"
 
 #include "io/resource/ResourcePath.h"
 #include "io/resource/PakReader.h"
@@ -2519,6 +2520,9 @@ static bool ARX_CHANGELEVEL_PopLevel(AreaId area, bool reloadflag, std::string_v
 	
 	progressBarAdvance();
 	LoadLevelScreen();
+	if(GRenderer) {
+		GRenderer->savePipelineCache();
+	}
 	
 	return true;
 }

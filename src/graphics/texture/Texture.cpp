@@ -56,6 +56,11 @@ bool Texture::restore() {
 	
 	if(!getFileName().empty()) {
 		
+		if(getFileName().ext() == ".ktx") {
+			destroy();
+			return loadCompressed(getFileName());
+		}
+		
 		m_image.load(getFileName());
 		
 		if(m_image.isValid() && (m_flags & ApplyColorKey) && !m_image.hasAlpha()) {

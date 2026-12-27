@@ -972,6 +972,7 @@ void EERIE_PORTAL_ReleaseOnlyVertexBuffer() {
 		room.pVertexBuffer.reset();
 		room.indexBuffer.clear();
 		room.ppTextureContainer.clear();
+		room.hasBounds = false;
 	}
 
 	if(GRenderer) {
@@ -1073,6 +1074,9 @@ void ComputePortalVertexBuffer() {
 		
 		// Count vertices / indices for each texture and blend types
 		int vertexCount = 0, indexCount = 0, ignored = 0, hidden = 0, notex = 0;
+		Vec3f boundsMin(std::numeric_limits<float>::max());
+		Vec3f boundsMax(std::numeric_limits<float>::lowest());
+		bool hasBounds = false;
 		for(const EP_DATA & epd : room->epdata) {
 			EERIEPOLY & poly = g_tiles->get(epd.tile).polygons()[epd.idx];
 			
@@ -1097,6 +1101,11 @@ void ComputePortalVertexBuffer() {
 			
 			int nvertices = (poly.type & POLY_QUAD) ? 4 : 3;
 			int nindices  = (poly.type & POLY_QUAD) ? 6 : 3;
+			for(int k = 0; k < nvertices; k++) {
+				boundsMin = glm::min(boundsMin, poly.v[k].p);
+				boundsMax = glm::max(boundsMax, poly.v[k].p);
+			}
+			hasBounds = true;
 			
 			if(poly.type & POLY_TRANS) {
 				
@@ -1133,6 +1142,10 @@ void ComputePortalVertexBuffer() {
 			           << notex << " untextured";
 			continue;
 		}
+		
+		room->boundsMin = boundsMin;
+		room->boundsMax = boundsMax;
+		room->hasBounds = hasBounds;
 		
 		
 		// Allocate the index buffer for this room

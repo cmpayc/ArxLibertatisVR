@@ -72,7 +72,7 @@ public:
 	void destroyStereoTarget() override;
 	bool beginStereo(const std::vector<StereoView> & views) override;
 	bool endStereo(bool uiActive) override;
-	void copyEyeToImage(size_t eye, u64 image) override;
+	bool copyEyeToImage(size_t eye, u64 image) override;
 	void drawEyeToWindow(const Vec2i & windowSize) override;
 	
 	bool createUITarget(const Vec2i & size) override;
@@ -238,16 +238,17 @@ bool VRGraphicsD3D11::endStereo(bool uiActive) {
 	return output != nullptr;
 }
 
-void VRGraphicsD3D11::copyEyeToImage(size_t eye, u64 image) {
+bool VRGraphicsD3D11::copyEyeToImage(size_t eye, u64 image) {
 	
 	if(!m_output || !image) {
-		return;
+		return false;
 	}
 	
 	UINT left = UINT(eye) * UINT(m_eyeSize.x);
 	D3D11_BOX box = { left, 0, 0, left + UINT(m_eyeSize.x), UINT(m_eyeSize.y), 1 };
 	getD3D11Renderer()->context()->CopySubresourceRegion(toTexture(image), 0, 0, 0, 0, m_output.Get(), 0, &box);
 	
+	return true;
 }
 
 void VRGraphicsD3D11::drawEyeToWindow(const Vec2i & windowSize) {

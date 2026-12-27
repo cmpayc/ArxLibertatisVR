@@ -312,7 +312,7 @@ void Image::applyColorKeyToAlpha(Color key, bool antialias) {
 	// Check if we've got pixels matching the color key
 	const u8 * img = getData();
 	bool needsAlphaChannel = false;
-	for(size_t i = 0; i < (getHeight() * getHeight()); i++, img += 3) {
+	for(size_t i = 0; i < (getWidth() * getHeight()); i++, img += 3) {
 		if(img[0] == key.r && img[1] == key.g && img[2] == key.b) {
 			needsAlphaChannel = true;
 			break;

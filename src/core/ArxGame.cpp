@@ -939,7 +939,8 @@ bool ArxGame::initGame()
 	LogInfo << "Graphics: antialiasing " << config.video.antialiasing << " (VR MSAA " << config.vr.msaaSamples
 	        << "x, colorkey " << config.video.colorkeyAntialiasing << ", alpha cutout "
 	        << config.video.alphaCutoutAntialiasing << "), render scale " << config.video.renderScale
-	        << ", VR resolution scale " << config.vr.resolutionScale << ", upscaler " << config.video.upscaler
+	        << ", VR resolution scale " << config.vr.resolutionScale << ", sharpening " << config.vr.sharpening
+	        << ", sprite size limit " << config.vr.spriteSizeLimit << ", upscaler " << config.video.upscaler
 	        << ", pixel lighting " << config.video.pixelLighting << ", shadows " << config.video.shadows
 	        << ", ambient occlusion " << config.video.ambientOcclusion << ", bloom " << config.video.bloom
 	        << ", normal maps " << config.video.normalMaps << ", parallax " << config.video.parallaxMapping
@@ -2397,6 +2398,15 @@ void ArxGame::onRendererInit(Renderer & renderer) {
 	renderer.setUpscaler(config.video.upscaler, config.video.dlssPreset);
 	renderer.setUpscalerSharpness(config.video.fsrSharpness);
 	renderer.setAmbientOcclusion(config.video.ambientOcclusion);
+	if(config.video.bloomIsDefault) {
+		config.video.bloomIsDefault = false;
+		if(config.video.bloom > 0.f && config.vr.foveation > 0 && renderer.bloomDisablesFoveation()) {
+			LogInfo << "Bloom is off by default: this device does not support it together with foveated rendering";
+			config.video.bloom = 0.f;
+			// The defaults may already be saved, see initConfig()
+			config.save();
+		}
+	}
 	renderer.setBloom(config.video.bloom);
 	renderer.setNormalMaps(config.video.normalMaps);
 	renderer.setParallaxMapping(config.video.parallaxMapping);

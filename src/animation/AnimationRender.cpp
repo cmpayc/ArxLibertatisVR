@@ -202,11 +202,18 @@ void PopAllTriangleListOpaque(RenderState baseState, bool clear) {
 	
 	GRenderer->setModelTessellation(true);
 	
-	// TODO sort texture list according to material properties to reduce state changes
-	TextureContainer * pTex = GetTextureList();
-	while(pTex) {
-		PopOneTriangleList(baseState, pTex, clear);
-		pTex = pTex->m_pNext;
+	// Draw solid materials before alpha cutouts so opaque geometry populates depth/LRZ first
+	for(bool alphaCutout : { false, true }) {
+		TextureContainer * pTex = GetTextureList();
+		while(pTex) {
+			if(!pTex->m_modelBatch[BatchBucket_Opaque].empty()) {
+				bool cutout = pTex->m_pTexture && pTex->m_pTexture->hasAlpha();
+				if(cutout == alphaCutout) {
+					PopOneTriangleList(baseState, pTex, clear);
+				}
+			}
+			pTex = pTex->m_pNext;
+		}
 	}
 	
 	GRenderer->setModelTessellation(false);
@@ -562,7 +569,7 @@ void DrawEERIEInter_ViewProjectTransform(EERIE_3DOBJ * eobj) {
 	}
 	
 	// Remember the clip positions of the 3D scene for motion vectors in the next frame
-	if(g_renderingScene) {
+	if(g_renderingScene && GRenderer->needsMotionVectors()) {
 		if(eobj->sceneClipFrame != g_sceneFrameIndex) {
 			eobj->hasPreviousClipPositions = (eobj->sceneClipFrame + 1 == g_sceneFrameIndex
 			                                  && eobj->vertexSceneClipPositions.size() == eobj->vertexClipPositions.size());
@@ -767,6 +774,9 @@ void DrawEERIEInter_Render(EERIE_3DOBJ * eobj, const TransformInfo & t, Entity *
 
 	addShadowCasters(eobj, io, invisibility);
 
+	const bool needMotion = g_renderingScene && GRenderer->needsMotionVectors();
+	const bool rendererNeedsNormals = GRenderer->needsModelNormals() || segments > 1;
+
 	for(size_t i = 0; i < eobj->facelist.size(); i++) {
 		const EERIE_FACE & face = eobj->facelist[i];
 		
@@ -778,6 +788,8 @@ void DrawEERIEInter_Render(EERIE_3DOBJ * eobj, const TransformInfo & t, Entity *
 		if(!pTex) {
 			continue;
 		}
+
+		const bool needNormals = rendererNeedsNormals || (pTex->m_pTexture && pTex->m_pTexture->hasSurfaceEffects());
 		
 		float fTransp = 0.f;
 		TexturedVertex * output = GetNewVertexList(pTex->m_modelBatch, face, invisibility, fTransp);
@@ -796,11 +808,15 @@ void DrawEERIEInter_Render(EERIE_3DOBJ * eobj, const TransformInfo & t, Entity *
 			
 			tvList[n].p = Vec3f(eobj->vertexClipPositions[face.vid[n]]);
 			tvList[n].w = eobj->vertexClipPositions[face.vid[n]].w;
-			tvList[n].prevP = previousClipPosition(eobj, face.vid[n]);
+			if(needMotion) {
+				tvList[n].prevP = previousClipPosition(eobj, face.vid[n]);
+			}
 			tvList[n].uv.x = face.u[n];
 			tvList[n].uv.y = face.v[n];
-			float normalLength = glm::length(normal);
-			tvList[n].normal = (normalLength > 0.f) ? normal / normalLength : Vec3f(0.f);
+			if(needNormals) {
+				float normalLength = glm::length(normal);
+				tvList[n].normal = (normalLength > 0.f) ? normal / normalLength : Vec3f(0.f);
+			}
 			
 			// Treat WATER Polys (modify UVs)
 			if(face.facetype & POLY_WATER) {
@@ -1151,6 +1167,9 @@ static void Cedric_RenderObject(EERIE_3DOBJ * eobj, Skeleton * obj, Entity * io,
 		}
 	}
 	
+	const bool needMotion = g_renderingScene && GRenderer->needsMotionVectors();
+	const bool rendererNeedsNormals = GRenderer->needsModelNormals() || segments > 1;
+
 	for(size_t i = 0; i < eobj->facelist.size(); i++) {
 		const EERIE_FACE & face = eobj->facelist[i];
 		
@@ -1166,6 +1185,8 @@ static void Cedric_RenderObject(EERIE_3DOBJ * eobj, Skeleton * obj, Entity * io,
 		if(!pTex) {
 			continue;
 		}
+
+		const bool needNormals = rendererNeedsNormals || (pTex->m_pTexture && pTex->m_pTexture->hasSurfaceEffects());
 		
 		float fTransp = 0.f;
 		
@@ -1175,14 +1196,16 @@ static void Cedric_RenderObject(EERIE_3DOBJ * eobj, Skeleton * obj, Entity * io,
 		for(size_t n = 0; n < 3; n++) {
 			corners[n].p = Vec3f(eobj->vertexClipPositions[face.vid[n]]);
 			corners[n].w = eobj->vertexClipPositions[face.vid[n]].w;
-			corners[n].prevP = previousClipPosition(eobj, face.vid[n]);
+			if(needMotion) {
+				corners[n].prevP = previousClipPosition(eobj, face.vid[n]);
+			}
 			corners[n].uv = Vec2f(face.u[n], face.v[n]);
 			corners[n].color = eobj->vertexColors[face.vid[n]];
-			if(smoothNormals) {
+			if(smoothNormals && needNormals) {
 				corners[n].normal = meshSmoothingNormal(*eobj, face.vid[n].handleData());
 			}
 		}
-		if(!smoothNormals) {
+		if(!smoothNormals && needNormals) {
 			// Flat normal for the highlights
 			Vec3f normal = glm::cross(eobj->vertexWorldPositions[face.vid[1]].v - eobj->vertexWorldPositions[face.vid[0]].v,
 			                           eobj->vertexWorldPositions[face.vid[2]].v - eobj->vertexWorldPositions[face.vid[0]].v);

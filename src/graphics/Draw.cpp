@@ -45,6 +45,7 @@ ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
 #include "core/Core.h"
 #include "core/Application.h"
+#include "core/Config.h"
 #include "core/GameTime.h"
 
 #include "game/Camera.h"
@@ -95,12 +96,11 @@ static bool EERIECreateSprite(TexturedQuad & sprite, const Vec3f & in, float siz
 	 * Standalone headsets (Quest): the flames, smoke and halos are large blended sprites, many of them over the same
 	 * pixels next to a fire. Their fill rate made the GPU three times slower at a torch (logged: 33 ms instead of 10, in
 	 * proportion to the render scale, user). Sprites close to the eyes fade out and none covers more than a part of the
-	 * view: the cost of a sprite grows with its area on the screen.
+	 * view (config.vr.spriteSizeLimit): the cost of a sprite grows with its area on the screen.
 	 */
 	{
 		const float FadeStart = 60.f;     // cm in front of the eyes: fading below...
 		const float FadeEnd = 20.f;       // ...gone at
-		const float MaxHalfSize = 0.08f;  // Of the smaller side of the view: at most 16% across
 		if(out.w <= FadeEnd) {
 			return false;
 		}
@@ -114,9 +114,11 @@ static bool EERIECreateSprite(TexturedQuad & sprite, const Vec3f & in, float siz
 			faded.a *= fade;
 			color = Color(faded);
 		}
-		t = std::min(t, MaxHalfSize * float(std::min(g_size.width(), g_size.height())));
 	}
 	#endif
+	if(config.vr.spriteSizeLimit > 0.f) {
+		t = std::min(t, config.vr.spriteSizeLimit * 0.5f * float(std::min(g_size.width(), g_size.height())));
+	}
 
 	Vec3f p = Vec3f(out) / out.w;
 	if(p.x + t < g_size.left || p.x - t > g_size.right || p.y + t < g_size.top || p.y - t > g_size.bottom) {

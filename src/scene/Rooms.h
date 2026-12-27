@@ -89,6 +89,9 @@ struct Room {
 	std::vector<unsigned short> indexBuffer;
 	std::unique_ptr<VertexBuffer<SMY_VERTEX>> pVertexBuffer;
 	std::vector<TextureContainer *> ppTextureContainer;
+	Vec3f boundsMin = Vec3f(0.f);
+	Vec3f boundsMax = Vec3f(0.f);
+	bool hasBounds = false;
 	
 };
 

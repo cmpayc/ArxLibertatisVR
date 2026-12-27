@@ -149,6 +149,13 @@ public:
 	void setSceneEffectsExcluded(bool excluded) override { m_sceneEffectsExcluded = excluded; m_stateValid = false; }
 	bool supportsModelTessellation() const override;
 	void setModelTessellation(bool enabled) override { m_modelTessellation = enabled; }
+	bool needsMotionVectors() const override {
+		return m_upscaler != nullptr || m_jitterEnabled || m_sceneDebugView == 2 || m_sceneDebugView == 3;
+	}
+	bool needsModelNormals() const override {
+		return m_specularStrength > 0.f || m_pixelLighting || reliefMapsEnabled() || m_reflectionStrength > 0.f
+		       || shadowsEnabled() || supportsModelTessellation() || m_sceneDebugView != 0;
+	}
 	bool supportsShadows() const override { return true; }
 	void setShadows(int quality) override;
 	size_t getShadowLightLimit() const override;
