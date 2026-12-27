@@ -49,12 +49,18 @@ struct VSViewConstants {
 	float4x4 transform;
 	float4 camera; // World position of the camera
 	float4x4 modelToWorld; // From pre-transformed model vertices to world space, for per-pixel highlights
+	#ifdef MODEL_TESSELLATION
+	float4x4 worldToClip; // From world space to clip space in the 3D scene, for tessellated models
+	#endif
 };
 
-cbuffer VSConstants : register(b0) {
+[[vk::binding(0, 0)]] cbuffer VSConstants : register(b0) {
 	VSViewConstants vsViews[2];
 };
 #else
+#ifdef __spirv__
+[[vk::binding(0, 0)]] // Also for the domain shader
+#endif
 cbuffer VSConstants : register(b0) {
 	float4x4 transform;
 	#ifndef __spirv__
@@ -62,8 +68,10 @@ cbuffer VSConstants : register(b0) {
 	#endif
 	float4 camera; // World position of the camera
 	float4x4 modelToWorld; // From pre-transformed model vertices to world space, for per-pixel highlights
-	#ifndef __spirv__
+	#if !defined(__spirv__) || defined(MODEL_TESSELLATION)
 	float4x4 worldToClip; // From world space to clip space in the 3D scene, for tessellated models
+	#endif
+	#ifndef __spirv__
 	float4x4 prevTransform; // Like transform for the positions of the previous frame (differs for VR eyes)
 	#endif
 };
@@ -163,6 +171,10 @@ struct PSOutput {
 	float4 motion : SV_Target1; // xy = previous - current position in NDC, w = 1 if valid
 	float4 surface : SV_Target2; // xy = encoded normal, z = reflectivity, w = 1 to replace the old value
 	float4 shading : SV_Target3; // x = brightness of the light at the surface, y = 1 if shadows can darken it, w = 1 to replace
+	#elif defined(SURFACE_OUTPUT)
+	// Like SV_Target2 and SV_Target3 of Direct3D 11, only while the reflections or the shadows are enabled
+	float4 surface : SV_Target1;
+	float4 shading : SV_Target2;
 	#endif
 };
 
@@ -179,11 +191,13 @@ struct PSOutput {
 #define VS_TRANSFORM vsViews[viewIndex].transform
 #define VS_CAMERA vsViews[viewIndex].camera
 #define VS_MODEL_TO_WORLD vsViews[viewIndex].modelToWorld
+#define VS_WORLD_TO_CLIP vsViews[viewIndex].worldToClip
 #else
 #define VS_VIEW_PARAM
 #define VS_TRANSFORM transform
 #define VS_CAMERA camera
 #define VS_MODEL_TO_WORLD modelToWorld
+#define VS_WORLD_TO_CLIP worldToClip
 #endif
 
 #ifdef SIMPLE_SHADER
@@ -418,7 +432,7 @@ float lavaPulse(float3 world, float time) {
 	return 0.65 + 0.35 * sin(p.x * 1.7 + p.y * 1.3 + time * 1.2) * sin(p.y * 2.3 - p.x * 0.9 - time * 0.8);
 }
 
-#ifndef __spirv__
+#if !defined(__spirv__) || defined(SURFACE_OUTPUT)
 // Octahedral encoding of a unit vector into [0, 1]^2
 float2 encodeNormal(float3 n) {
 	n /= abs(n.x) + abs(n.y) + abs(n.z);
@@ -599,7 +613,7 @@ PSOutput psMain(PSInput input
 	}
 	// The light that reaches the surface, which the dynamic shadows take away from
 	float3 surfaceLight = saturate(color.rgb);
-	#ifndef __spirv__
+	#if !defined(__spirv__) || defined(SURFACE_OUTPUT)
 	float incidentLight = dot(surfaceLight, float3(0.299, 0.587, 0.114));
 	#endif
 	float4 texel0 = float4(1, 1, 1, 1);
@@ -718,6 +732,8 @@ PSOutput psMain(PSInput input
 	if(input.prevClip.w > 0 && input.clip.w > 0) {
 		o.motion = float4(input.prevClip.xy / input.prevClip.w - input.clip.xy / input.clip.w, 0, 1);
 	}
+	#endif
+	#if !defined(__spirv__) || defined(SURFACE_OUTPUT)
 	// Normal and reflectivity for the screen-space reflections: opaque draws always replace them, blended draws
 	// only for reflective surfaces like water
 	float reflectivity = (normalLength > 0.01) ? surfaceParams.x : 0;
@@ -725,7 +741,9 @@ PSOutput psMain(PSInput input
 	if(effectParams.z > 0 || effectParams.w > 0) {
 		reflectivity *= iceMask;
 	}
-	o.surface = float4(encodeNormal(normal), reflectivity, (surfaceParams.y == 0 || reflectivity > 0) ? 1 : 0);
+	// (surfaces without a normal get any valid one)
+	float3 surfaceNormal = (normalLength > 0.01) ? normal : float3(0, -1, 0);
+	o.surface = float4(encodeNormal(surfaceNormal), reflectivity, (surfaceParams.y == 0 || reflectivity > 0) ? 1 : 0);
 	// Lit opaque world surfaces receive shadows, but not water, which has no normal of its own, or glowing lava.
 	// Models do not: their shadow map depth is too coarse for their curved surfaces, which flickered.
 	bool receiver = normalLength > 0.01 && !water && !lava && surfaceParams.w == 0;
@@ -890,6 +908,16 @@ R"HLSL(
  * Positions and normals are reconstructed from the scene depth written by psMotion.
  */
 
+/*
+ * Direct3D 11 effects read the linear depth target written by psMotion. Vulkan binds the scene depth itself, which is
+ * in the OpenGL window range: the [0, 1] depth of the projection is mapped to [0.5, 1].
+ */
+#ifdef __spirv__
+#define PROJECTION_DEPTH(depth) saturate((depth) * 2 - 1)
+#else
+#define PROJECTION_DEPTH(depth) (depth)
+#endif
+
 cbuffer AmbientOcclusionConstants : register(b3) {
 	float4 aoTarget;     // xy = size, zw = 1 / size
 	float4 aoProjection; // x = 1 / projection[0][0], y = 1 / projection[1][1], z = near, w = far
@@ -919,7 +947,7 @@ float aoViewDistance(float depth) {
 
 float3 aoViewPosition(int2 pixel) {
 	pixel = clamp(pixel, int2(aoRegion.xy), int2(aoRegion.xy + aoRegion.zw) - 1);
-	float distance = aoViewDistance(aoDepth.Load(int3(pixel, 0)));
+	float distance = aoViewDistance(PROJECTION_DEPTH(aoDepth.Load(int3(pixel, 0))));
 	float2 ndc = (float2(pixel) - aoRegion.xy + 0.5) / aoRegion.zw * float2(2, -2) + float2(-1, 1);
 	return float3((ndc - aoCenter.xy) * aoProjection.xy * distance, distance);
 }
@@ -927,7 +955,7 @@ float3 aoViewPosition(int2 pixel) {
 float psAmbientOcclusion(float4 position : SV_Position) : SV_Target {
 	
 	int2 pixel = int2(position.xy) * AoScale;
-	float depth = aoDepth.Load(int3(pixel, 0));
+	float depth = PROJECTION_DEPTH(aoDepth.Load(int3(pixel, 0)));
 	if(depth >= 0.99999) {
 		return 1; // Sky or nothing rendered
 	}
@@ -987,12 +1015,12 @@ float psAmbientOcclusionBlur(float4 position : SV_Position) : SV_Target {
 	int2 axis = int2(1, 0);
 	#endif
 	
-	float centerDistance = aoViewDistance(aoDepth.Load(int3(pixel * AoScale, 0)));
+	float centerDistance = aoViewDistance(PROJECTION_DEPTH(aoDepth.Load(int3(pixel * AoScale, 0))));
 	float sum = 0;
 	float weights = 0;
 	[unroll] for(int i = -4; i <= 4; i++) {
 		int2 p = clamp(pixel + axis * i, aoHalfMin(), aoHalfMax());
-		float distance = aoViewDistance(aoDepth.Load(int3(p * AoScale, 0)));
+		float distance = aoViewDistance(PROJECTION_DEPTH(aoDepth.Load(int3(p * AoScale, 0))));
 		float weight = exp(-float(i * i) / 12) * exp(-abs(distance - centerDistance) / (centerDistance * 0.02 + 1));
 		sum += aoInput.Load(int3(p, 0)) * weight;
 		weights += weight;
@@ -1008,7 +1036,7 @@ float4 psApplyAmbientOcclusion(float4 position : SV_Position) : SV_Target {
 	if(sceneMasked(pixel)) {
 		return float4(1, 1, 1, 1); // The hand above the book darkened it (user)
 	}
-	float centerDistance = aoViewDistance(aoDepth.Load(int3(pixel, 0)));
+	float centerDistance = aoViewDistance(PROJECTION_DEPTH(aoDepth.Load(int3(pixel, 0))));
 	float2 halfPosition = (float2(pixel) + 0.5) / AoScale - 0.5;
 	int2 base = int2(floor(halfPosition));
 	float2 f = halfPosition - float2(base);
@@ -1018,7 +1046,7 @@ float4 psApplyAmbientOcclusion(float4 position : SV_Position) : SV_Target {
 		int2 offset = int2(i & 1, i >> 1);
 		int2 p = clamp(base + offset, aoHalfMin(), aoHalfMax());
 		float2 bilinear = lerp(1 - f, f, float2(offset));
-		float distance = aoViewDistance(aoDepth.Load(int3(p * AoScale, 0)));
+		float distance = aoViewDistance(PROJECTION_DEPTH(aoDepth.Load(int3(p * AoScale, 0))));
 		float weight = bilinear.x * bilinear.y * exp(-abs(distance - centerDistance) / (centerDistance * 0.02 + 1)) + 1e-4;
 		sum += aoInput.Load(int3(p, 0)) * weight;
 		weights += weight;
@@ -1054,7 +1082,7 @@ Texture2D<float4> ssrColor : register(t2);
 
 float ssrViewDistance(int2 pixel) {
 	pixel = clamp(pixel, int2(ssrRegion.xy), int2(ssrRegion.xy + ssrRegion.zw) - 1);
-	float depth = ssrDepth.Load(int3(pixel, 0));
+	float depth = PROJECTION_DEPTH(ssrDepth.Load(int3(pixel, 0)));
 	return ssrProjection.z * ssrProjection.w / (ssrProjection.w - depth * (ssrProjection.w - ssrProjection.z));
 }
 
@@ -1078,7 +1106,7 @@ float4 psReflection(float4 position : SV_Position) : SV_Target {
 	int2 pixel = int2(position.xy);
 	float4 surface = ssrSurface.Load(int3(pixel, 0));
 	float reflectivity = surface.z;
-	if(reflectivity <= 0.004 || ssrDepth.Load(int3(pixel, 0)) >= 0.99999) {
+	if(reflectivity <= 0.004 || PROJECTION_DEPTH(ssrDepth.Load(int3(pixel, 0))) >= 0.99999) {
 		discard;
 	}
 	
@@ -1453,7 +1481,7 @@ void shadowVisibility(float3 offset, float3 tangent, float3 bitangent, float rad
 float4 psShadow(float4 position : SV_Position) : SV_Target {
 
 	int2 pixel = int2(position.xy);
-	float depth = shadowDepth.Load(int3(pixel, 0));
+	float depth = PROJECTION_DEPTH(shadowDepth.Load(int3(pixel, 0)));
 	float4 shading = shadowShading.Load(int3(pixel, 0));
 	// The book held in VR: the shading under it is the one of the surface behind it
 	if(depth >= 0.99999 || shading.y < 0.5 || sceneMasked(pixel)) {
@@ -1534,8 +1562,10 @@ float4 psShadow(float4 position : SV_Position) : SV_Target {
 
 Texture2DArray texture0Array : register(t0);
 Texture2DArray texture1Array : register(t1);
+#ifdef SUBPASS_INPUT // Any shader in a module with it needs a render pass
 [[vk::input_attachment_index(0)]]
 SubpassInput<float4> subpassColor : register(t0);
+#endif
 
 #ifdef MOBILE_RELIEF
 /*
@@ -1669,9 +1699,11 @@ half4_t psColorGradingBloomArray(BlitMultiviewOutput input) : SV_Target {
 	return applyColorGrading(color, input.uv);
 }
 
+#ifdef SUBPASS_INPUT
 half4_t psColorGradingSubpass(BlitOutput input) : SV_Target {
 	return applyColorGrading(half3_t(subpassColor.SubpassLoad().rgb), input.uv);
 }
+#endif
 
 )HLSL" // MSVC limits the length of a single string literal
 R"HLSL(
@@ -1697,6 +1729,12 @@ PSOutput psMain(PSInput input) {
 	}
 	PSOutput o;
 	o.color = OUTPUT_COLOR(color);
+	#ifdef SURFACE_OUTPUT
+	// Not reflective, but opaque draws cover reflective surfaces
+	o.surface = float4(0.5, 0.5, 0, (surfaceParams.y == 0) ? 1 : 0);
+	// World surfaces that receive shadows use the other shaders
+	o.shading = float4(0, 0, 0, (surfaceParams.y == 0) ? 1 : 0);
+	#endif
 	return o;
 }
 #elif defined(WORLD_RELIEF_SHADER)
@@ -1835,12 +1873,20 @@ PSOutput psMain(PSInput input) {
 		specular *= half_t(specularParams.x);
 		color.rgb = saturate(color.rgb + dynamicLight);
 	}
+	#ifdef SURFACE_OUTPUT
+	// The light that reaches the surface, which the dynamic shadows take away from
+	float incidentLight = dot(saturate(float3(color.rgb)), float3(0.299, 0.587, 0.114));
+	#endif
 
 	half4_t texel0 = half4_t(1, 1, 1, 1);
 	[branch] if(stages[0].z != 0) {
 		texel0 = half4_t(texture0.SampleGrad(sampler0, uv0, dx0, dy0));
 		color = combine(stages[0], color, texel0);
 	}
+
+	#ifdef SURFACE_OUTPUT
+	float reflectivity = (normalLength > 0.01) ? surfaceParams.x : 0;
+	#endif
 
 	#ifdef WORLD_ICE
 	{
@@ -1873,6 +1919,9 @@ PSOutput psMain(PSInput input) {
 		color.rgb = saturate(color.rgb);
 		// The earth between the ice is not shiny
 		specular *= lerp(half_t(0.3), half_t(1), iceMask);
+		#ifdef SURFACE_OUTPUT
+		reflectivity *= float(iceMask);
+		#endif
 	}
 	#endif
 
@@ -1891,6 +1940,11 @@ PSOutput psMain(PSInput input) {
 
 	PSOutput o;
 	o.color = OUTPUT_COLOR(color);
+	#ifdef SURFACE_OUTPUT
+	float3 surfaceNormal = (normalLength > 0.01) ? normal : float3(0, -1, 0);
+	o.surface = float4(encodeNormal(surfaceNormal), reflectivity, (surfaceParams.y == 0 || reflectivity > 0) ? 1 : 0);
+	o.shading = float4(incidentLight, (normalLength > 0.01) ? 1 : 0, 0, (surfaceParams.y == 0) ? 1 : 0);
+	#endif
 	return o;
 }
 #endif
@@ -1912,7 +1966,9 @@ struct ModelPatchVertex {
 	float4 color : COLOR0;
 	float2 uv : TEXCOORD0;
 	float4 clip : TEXCOORD4;
+	#ifndef __spirv__
 	float4 prevClip : TEXCOORD5;
+	#endif
 	uint tessellation : TESSELLATION;
 };
 
@@ -1991,23 +2047,27 @@ ModelPatchVertex hsModelPatch(InputPatch<ModelPatchVertex, 3> patch, uint id : S
 static const char d3d11ModelPatchStagesSource[] = R"HLSL(
 
 ModelPatchVertex vsModelPatch(float4 position : POSITION, float4 color : COLOR, float2 uv : TEXCOORD0,
-                              float4 prevPosition : PREVPOSITION, float3 normal : NORMAL,
-                              uint tessellation : TESSELLATION) {
+                              #ifndef __spirv__
+                              float4 prevPosition : PREVPOSITION,
+                              #endif
+                              float3 normal : NORMAL, uint tessellation : TESSELLATION VS_VIEW_PARAM) {
 	ModelPatchVertex o;
-	float4 world = mul(modelToWorld, position);
+	float4 world = mul(VS_MODEL_TO_WORLD, position);
 	o.world = world.xyz / world.w;
 	o.normal = normal;
 	o.color = color;
 	o.uv = uv;
-	o.clip = mul(transform, position);
+	o.clip = mul(VS_TRANSFORM, position);
+	#ifndef __spirv__
 	o.prevClip = prevPosition.w > 0 ? mul(prevTransform, prevPosition) : float4(0, 0, 0, 0);
+	#endif
 	o.tessellation = tessellation;
 	return o;
 }
 
 [domain("tri")]
 VSOutput dsModelPatch(ModelPatchConstants c, float3 location : SV_DomainLocation,
-                      const OutputPatch<ModelPatchVertex, 3> patch) {
+                      const OutputPatch<ModelPatchVertex, 3> patch VS_VIEW_PARAM) {
 	
 	float a = location.x;
 	float b = location.y;
@@ -2021,25 +2081,33 @@ VSOutput dsModelPatch(ModelPatchConstants c, float3 location : SV_DomainLocation
 	               + 6 * a * b * d * c.b111;
 	
 	// The curved surface is an offset to the flat triangle, which moves with it between frames
-	float4 offset = mul(worldToClip, float4(world - flat, 0));
+	float4 offset = mul(VS_WORLD_TO_CLIP, float4(world - flat, 0));
 	float4 clip = a * patch[0].clip + b * patch[1].clip + d * patch[2].clip + offset;
+	#ifndef __spirv__
 	float4 prevClip = float4(0, 0, 0, 0);
 	if(patch[0].prevClip.w > 0 && patch[1].prevClip.w > 0 && patch[2].prevClip.w > 0) {
 		prevClip = a * patch[0].prevClip + b * patch[1].prevClip + d * patch[2].prevClip + offset;
 	}
+	#else
+	float4 prevClip = float4(0, 0, 0, 0);
+	#endif
 	
 	float4 color = a * patch[0].color + b * patch[1].color + d * patch[2].color;
 	float2 uv = a * patch[0].uv + b * patch[1].uv + d * patch[2].uv;
-	VSOutput o = makeOutput(clip, prevClip, color, uv, float2(0, 0), float2(0, 0));
+	#ifdef SIMPLE_SHADER
+	return makeSimpleOutput(clip, half4_t(color), uv);
+	#else
+	VSOutput o = makeOutput(clip, prevClip, half4_t(color), uv, float2(0, 0), float2(0, 0));
 	
 	float3 normal = a * patch[0].normal + b * patch[1].normal + d * patch[2].normal;
 	if(dot(normal, normal) > 0) {
 		o.world = world;
 		o.normal = normalize(normal);
-		o.view = camera.xyz - world;
+		o.view = VS_CAMERA.xyz - world;
 	}
 	
 	return o;
+	#endif
 }
 
 )HLSL";

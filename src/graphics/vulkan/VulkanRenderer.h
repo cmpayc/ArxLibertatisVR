@@ -141,7 +141,19 @@ public:
 	void setParallaxMapping(float strength) override;
 	bool supportsSpecular() const override { return true; }
 	void setSpecular(float strength) override;
+	bool supportsAmbientOcclusion() const override { return m_ambientOcclusionSupported; }
+	void setAmbientOcclusion(float strength) override;
+	bool supportsShadows() const override { return m_shadowsSupported; }
+	void setShadows(int quality) override;
+	size_t getShadowLightLimit() const override;
+	void setShadowLights(const ShadowLight * lights, size_t count) override;
+	void setShadowOccluders(const Vec3f * vertices, size_t count) override;
+	void addShadowCasters(const Vec3f * vertices, size_t count) override;
+	bool supportsReflections() const override { return m_reflectionsSupported; }
+	void setReflections(float strength) override;
 	void setWaterSurface(bool water) override { m_waterSurface = water; }
+	//! Not on Android: tessellation is slow on tiled GPUs, the CPU smooths the models there
+	bool supportsModelTessellation() const override;
 	void setModelTessellation(bool enabled) override { m_modelBatch = enabled; }
 	bool supportsBloom() const override { return true; }
 	void setBloom(float strength) override;
@@ -149,7 +161,7 @@ public:
 	void setColorGrading(std::string_view preset) override;
 	void setSceneEffectsExcluded(bool excluded) override { m_sceneEffectsExcluded = excluded; }
 	bool needsModelNormals() const override {
-		return m_specularStrength > 0.f || m_pixelLighting || reliefMapsEnabled();
+		return m_specularStrength > 0.f || m_pixelLighting || reliefMapsEnabled() || supportsModelTessellation();
 	}
 	void savePipelineCache() override;
 
@@ -471,6 +483,9 @@ private:
 		float transform[16];
 		float camera[4]; // World position of the camera
 		float modelToWorld[16]; // From pre-transformed model vertices to world space, for per-pixel highlights
+		#ifndef __ANDROID__
+		float worldToClip[16]; // From world space to clip space in the 3D scene, for tessellated models
+		#endif
 	};
 
 	struct PSConstants {
@@ -533,7 +548,10 @@ private:
 	 *
 	 * \return false if the draw must be skipped
 	 */
-	bool prepareDraw(VertexType type, Primitive primitive);
+	bool prepareDraw(VertexType type, Primitive primitive, bool tessellate = false);
+	//! \return true if a draw has model triangles to smooth, others do not need the tessellation shaders
+	bool hasTessellatedTriangles(VertexType type, Primitive primitive, const TexturedVertex * vertices,
+	                             size_t count) const;
 	glm::mat4x4 screenTransform() const;
 	//! Copy vertices into the ring buffer of the frame and bind them
 	bool bindVertices(VertexType type, const void * vertices, size_t count);
@@ -555,7 +573,7 @@ private:
 	void releaseSizeDependentResources();
 	bool createImageTarget(ImageTarget & target, VkFormat format, VkImageUsageFlags usage,
 	                       VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples,
-	                       uint32_t layers = 1, VkImageCreateFlags flags = 0);
+	                       uint32_t layers = 1, VkImageCreateFlags flags = 0, uint32_t levels = 1);
 	void releaseImageTarget(ImageTarget & target);
 	bool canUseMobileBloom(bool multiview);
 	bool createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview = false,
@@ -577,6 +595,12 @@ private:
 		bool sceneMask = false; //!< The pixel shader reads the scene stencil (t4)
 		bool inputAttachment = false; //!< Source binding is VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT (no sampler)
 		bool secondSource = false; //!< The pixel shader reads a second sampled image (t1)
+		//! The pixel shader reads a third sampled image (t2) with mipmaps and returns premultiplied colors
+		bool reflections = false;
+		//! The pixel shader reads the shading (t2) and the shadow maps (t5 and t6), see renderShadows()
+		bool shadows = false;
+		bool depthSource = false; //!< The first source is a depth image
+		bool multiply = false; //!< Multiply the target with the result instead of adding it
 	};
 	//! Vertex shader, pixel shader, target format, render pass (VK_NULL_HANDLE for dynamic), subpass, additive, overlay
 	typedef std::tuple<VkShaderModule, VkShaderModule, VkFormat, VkRenderPass, uint32_t, bool, bool> PostPipelineKey;
@@ -591,7 +615,7 @@ private:
 	void releasePostProcessResources();
 	bool createPostLayout(PostLayout & layout, uint32_t constantsBinding, bool sceneMask,
 	                      bool inputAttachment = false, uint32_t secondConstantsBinding = 0,
-	                      bool secondSource = false);
+	                      bool secondSource = false, bool reflections = false, bool shadows = false);
 	void releasePostLayout(PostLayout & layout);
 	//! \param format VK_FORMAT_UNDEFINED for the window target
 	VkPipeline getPostPipeline(VkShaderModule pixelShader, const char * entry, const PostLayout & layout,
@@ -605,7 +629,8 @@ private:
 	bool drawPostPass(VkPipeline pipeline, const PostLayout & layout, VkImageView source, const Vec4f & sourceRect,
 	                  const void * constants, size_t constantsSize, const Vec2i & targetSize,
 	                  const Vec4f & targetRect, const void * secondConstants = nullptr,
-	                  size_t secondConstantsSize = 0, VkImageView secondSource = VK_NULL_HANDLE);
+	                  size_t secondConstantsSize = 0, VkImageView secondSource = VK_NULL_HANDLE,
+	                  VkImageView thirdSource = VK_NULL_HANDLE);
 	//! A full-screen pass from one image into another, for each region
 	void postPass(ImageTarget & target, VkFormat format, const Vec2i & targetSize, ImageTarget & source,
 	              VkShaderModule shader, const char * entry, const PostLayout & layout,
@@ -613,6 +638,49 @@ private:
 	              VkImageView targetView = VK_NULL_HANDLE, VkImageView sourceView = VK_NULL_HANDLE);
 	//! The views of the scene target: both eyes of the stereo scene, or the whole target
 	std::vector<Vec4f> sceneRegions() const;
+	bool reflectionsEnabled() const { return m_reflectionsSupported && m_reflectionStrength > 0.f; }
+	bool ambientOcclusionEnabled() const { return m_ambientOcclusionSupported && m_ambientOcclusionStrength > 0.f; }
+	//! A part of the scene targets with its own projection: one eye of the stereo scene, or everything
+	struct SceneView {
+		Rect pixels;
+		uint32_t layer;
+		const glm::mat4x4 * projection;
+		const glm::mat4x4 * view;
+	};
+	std::vector<SceneView> sceneViews() const;
+	//! Make the depth of the finished scene readable in m_sceneDepthViews
+	void prepareSceneDepth();
+	bool shadowsEnabled() const { return m_shadowQuality > 0 && m_shadowWorldMaps.image; }
+	//! \return true if the scene shaders write the surface normals, for the reflections and the shadows
+	bool surfaceNeeded() const { return reflectionsEnabled() || shadowsEnabled(); }
+
+	// Dynamic shadows, see VulkanShadows.cpp
+	static constexpr size_t MaxShadowLights = 6;
+	struct ShadowMaps {
+		VkImage image = VK_NULL_HANDLE;
+		VmaAllocation allocation = VK_NULL_HANDLE;
+		VkImageView view = VK_NULL_HANDLE; //!< Cube map array
+		std::vector<VkImageView> faces;
+	};
+	bool createShadowResources();
+	void releaseShadowResources();
+	bool createShadowMaps(ShadowMaps & maps, size_t lights, u32 size);
+	void releaseShadowMaps(ShadowMaps & maps);
+	void releaseShadowMaps();
+	//! Create or free the shadow maps for the current quality
+	bool updateShadowMaps();
+	/*!
+	 * Draw the occluders and casters of the shadow casting lights into their cube maps
+	 * \param cubes receives the cube map index of each light in m_shadowLights
+	 */
+	bool renderShadowMaps(size_t * cubes);
+	//! Darken the parts of the resolved scene that the shadow casting lights do not reach, like Direct3D 11
+	void renderShadows(ImageTarget & scene);
+
+	//! Darken the resolved scene, like the Direct3D 11 backend
+	void renderAmbientOcclusion(ImageTarget & scene);
+	//! Blend the screen-space reflections into the resolved scene, like the Direct3D 11 backend
+	void renderReflections(ImageTarget & scene);
 	void renderBloom(ImageTarget & scene);
 	//! Pipeline of a mobile bloom pass, VK_NULL_HANDLE if it or its render pass cannot be created
 	VkPipeline getMobileBloomPipeline(VkShaderModule shader, const char * entry, bool additive);
@@ -703,6 +771,7 @@ private:
 	VkPhysicalDeviceProperties m_properties;
 	uint32_t m_apiVersion; //!< The Vulkan version used by both the instance and the device
 	bool m_dynamicRenderingExtension; //!< VK_KHR_dynamic_rendering instead of Vulkan 1.3
+	bool m_multiviewTessellation = false; //!< Tessellation shaders can be used with multiview
 	bool m_multiview; //!< Multiview (Vulkan 1.1 core) enabled with >= 2 views
 	bool m_fragmentDensityMap; //!< VK_EXT_fragment_density_map enabled on the device
 	bool m_fragmentDensityMapDynamic; //!< VK_EXT_fragment_density_map dynamic density maps enabled
@@ -736,6 +805,8 @@ private:
 	// The 3D scene, rendered at a lower resolution, see beginScene()
 	float m_sceneScale;
 	bool m_inScene;
+	//! Resources released while uploads that may use them wait for the next frame, see deferRelease()
+	std::vector<std::function<void()>> m_nextFrameReleases;
 	bool m_scenePassStarted = false; //!< Since beginScene(), the scene pass is never resumed (see beginRendering)
 	bool m_sceneMultiview = false; //!< Current scene targets are 2-layer multiview arrays
 	StereoPassMode m_scenePassMode = StereoPassDynamic;
@@ -757,6 +828,16 @@ private:
 	ImageTarget m_sceneResolved; //!< Only with MSAA, resolved at the end of rendering
 	//! The stencil of m_sceneDepth, sampled by the effects: 1 where they are left out (see setSceneEffectsExcluded)
 	VkImageView m_sceneStencilViews[2] = {};
+	// Only with reflections, shadows or ambient occlusion, see createSceneTargets()
+	ImageTarget m_aoTargets[2]; //!< Ambient occlusion and the blur between, one eye at half the scene size
+	ImageTarget m_sceneSurface; //!< Surface normal and reflectivity written by the scene shaders
+	ImageTarget m_sceneSurfaceResolved; //!< Only with MSAA
+	ImageTarget m_sceneShading; //!< The light at the surface, which the shadows take away from
+	ImageTarget m_sceneShadingResolved; //!< Only with MSAA
+	ImageTarget m_sceneDepthResolved; //!< Only with MSAA, the first sample
+	VkImageView m_sceneDepthViews[2] = {}; //!< The depth of m_sceneDepthResolved or m_sceneDepth, for each layer
+	ImageTarget m_reflectionColor; //!< Copy of the scene (one eye with multiview) with mipmaps for blurry reflections
+	uint32_t m_reflectionColorLevels = 0;
 	bool m_sceneEffectsExcluded = false; //!< The draws mark their pixels in the scene stencil
 	PendingClear m_pendingClear[TargetCount]; //!< Deferred full-target clears folded into VK_ATTACHMENT_LOAD_OP_CLEAR
 	VkSampleCountFlagBits m_sceneSamples;
@@ -764,6 +845,7 @@ private:
 	VkSampleCountFlags m_stereoSampleCounts = 0; //!< Supported by the stereo scene targets
 
 	Frame m_frames[FramesInFlight];
+	size_t m_lastPresentedFrame = 0; //!< Index of the last frame presented to the window, see present()
 	uint64_t m_frameSerial; //!< Unique number of the frame being recorded, see FrameCopy
 	double m_timestampPeriod = 0.0; //!< Nanoseconds per timestamp tick, 0 without timestamp support
 	uint64_t m_timestampMask = 0;
@@ -804,12 +886,22 @@ private:
 	VkShaderModule m_vertexShadersSimpleMultiview[VertexTypeCount];
 	VkShaderModule m_vertexShaderWorldRelief;
 	VkShaderModule m_vertexShaderWorldReliefMultiview;
+	// Tessellated models, null if not supported. The second index of the arrays is 1 for multiview.
+	VkShaderModule m_modelPatchVertexShaders[2] = { };
+	VkShaderModule m_modelPatchHullShader = VK_NULL_HANDLE;
+	VkShaderModule m_modelPatchDomainShaders[2][2] = { }; //!< First index 1: for the simple pixel shaders
 	VkShaderModule m_pixelShader;
 	VkShaderModule m_pixelShaderSimple;
 	VkShaderModule m_pixelShaderCutout;
 	VkShaderModule m_pixelShaderWorldRelief;
 	VkShaderModule m_pixelShaderWorldIce; //!< Opaque ice
 	VkShaderModule m_pixelShaderSampleShading;
+	static constexpr VkFormat AmbientOcclusionFormat = VK_FORMAT_R8_UNORM;
+	static constexpr VkFormat SurfaceFormat = VK_FORMAT_R8G8B8A8_UNORM; //!< Of m_sceneSurface
+	static constexpr VkFormat ShadingFormat = VK_FORMAT_R8G8_UNORM; //!< Of m_sceneShading
+	static constexpr size_t SurfaceShaderCount = 6;
+	//! Pixel shaders that also write m_sceneSurface and m_sceneShading: for each shader variant, then with sample shading
+	VkShaderModule m_pixelShadersSurface[SurfaceShaderCount] = {};
 	VkDescriptorSetLayout m_constantsSetLayout;
 	VkDescriptorSetLayout m_materialSetLayout;
 	VkPipelineLayout m_pipelineLayout;
@@ -831,6 +923,11 @@ private:
 	PostLayout m_gradingLayout;
 	PostLayout m_gradingBloomLayout;
 	PostLayout m_gradingSubpassLayout;
+	PostLayout m_reflectionLayout;
+	PostLayout m_shadowLayout;
+	PostLayout m_aoLayout;
+	PostLayout m_aoBlurLayout;
+	PostLayout m_aoApplyLayout;
 	std::map<PostPipelineKey, VkPipeline> m_postPipelines;
 	VkShaderModule m_bloomPrefilterShader;
 	VkShaderModule m_bloomPrefilterShaderMS = VK_NULL_HANDLE; //!< Reads the stencil of a multisampled scene
@@ -844,6 +941,21 @@ private:
 	VkShaderModule m_gradingArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_gradingBloomArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_gradingSubpassShader = VK_NULL_HANDLE;
+	VkShaderModule m_reflectionShader = VK_NULL_HANDLE;
+	VkShaderModule m_shadowVertexShader = VK_NULL_HANDLE;
+	VkShaderModule m_shadowCasterShader = VK_NULL_HANDLE;
+	VkShaderModule m_shadowShader = VK_NULL_HANDLE;
+	VkShaderModule m_shadowShaderMS = VK_NULL_HANDLE; //!< With a multisampled scene stencil
+	VkDescriptorSetLayout m_shadowMapSetLayout = VK_NULL_HANDLE;
+	VkPipelineLayout m_shadowMapPipelineLayout = VK_NULL_HANDLE;
+	VkPipeline m_shadowWorldPipeline = VK_NULL_HANDLE;
+	VkPipeline m_shadowModelPipeline = VK_NULL_HANDLE;
+	VkSampler m_shadowSampler = VK_NULL_HANDLE;
+	VkShaderModule m_aoShader = VK_NULL_HANDLE;
+	VkShaderModule m_aoBlurShader = VK_NULL_HANDLE;
+	VkShaderModule m_aoBlurVerticalShader = VK_NULL_HANDLE;
+	VkShaderModule m_aoApplyShader = VK_NULL_HANDLE;
+	VkShaderModule m_aoApplyShaderMS = VK_NULL_HANDLE; //!< With a multisampled scene stencil
 	ImageTarget m_noSceneMask; //!< Bound as the scene stencil: no pixel is excluded from the effects
 	VkImageView m_postSceneMask = VK_NULL_HANDLE; //!< The scene stencil for the next passes instead, see renderBloom()
 	VkShaderModule m_overlayVertexShader;
@@ -889,6 +1001,43 @@ private:
 	float m_normalMapStrength;
 	float m_parallaxStrength;
 	float m_specularStrength;
+	/*
+	 * Dynamic shadows: two cube maps for each shadow casting light, one with the static world geometry and one with
+	 * the models of the current frame
+	 */
+	bool m_shadowsSupported = false;
+	VkFormat m_shadowMapFormat = VK_FORMAT_UNDEFINED;
+	int m_shadowQuality = 0; //!< 0 = off
+	u32 m_shadowMapSize = 0;
+	size_t m_shadowMapLights = 0; //!< Number of lights the shadow maps were created for
+	ShadowMaps m_shadowWorldMaps;
+	ShadowMaps m_shadowModelMaps;
+	bool m_shadowMapsInitialized = false; //!< The images are in the layout for reading
+	struct ShadowSlot {
+		ShadowLight light;
+		bool used = false;
+		bool worldValid = false; //!< The world cube map has the occluders around the current position
+		bool modelsEmpty = false; //!< The model cube map is cleared
+	};
+	ShadowSlot m_shadowSlots[MaxShadowLights];
+	std::vector<ShadowLight> m_shadowLights;
+	//! Static world geometry sorted into chunks for culling by the light range
+	struct ShadowChunk {
+		u32 start;
+		u32 count;
+		Vec3f min;
+		Vec3f max;
+	};
+	std::vector<ShadowChunk> m_shadowChunks;
+	VkBuffer m_shadowOccluders = VK_NULL_HANDLE;
+	VmaAllocation m_shadowOccludersAllocation = VK_NULL_HANDLE;
+	std::vector<Vec3f> m_shadowCasters; //!< Model triangles of the current frame in world space
+	Vec3f m_shadowCastersMin = Vec3f(0.f);
+	Vec3f m_shadowCastersMax = Vec3f(0.f);
+	bool m_ambientOcclusionSupported = false;
+	float m_ambientOcclusionStrength = 0.f;
+	bool m_reflectionsSupported = false;
+	float m_reflectionStrength = 0.f;
 	bool m_waterSurface;
 	bool m_modelBatch; //!< Drawing the triangle lists of models, see setModelTessellation()
 	bool m_drawingScene; //!< Between beginScene() and endScene(), also without the scene targets

@@ -107,7 +107,7 @@ constexpr const int
 	maxAnisotropicFiltering = Standalone ? 8 : 9001,
 	characterSmoothing = Standalone ? 1 : 2,
 	objectSmoothing = Standalone ? 1 : 2,
-	shadows = Standalone ? 2 : 3,
+	shadows = Standalone ? 0 : 3, // Expensive on tiled GPUs, like ambient occlusion and reflections
 	alphaCutoutAntialiasing = Standalone ? 0 : 2,
 	cinematicWidescreenMode = CinematicFadeEdges,
 	hudScaleFilter = UIFilterBilinear,
@@ -169,6 +169,8 @@ constexpr const bool
 	vrShieldBlock = true,
 	vrNpcContact = true,
 	vrImprovedRuneDrawing = false,
+	vrPointerMode = true,
+	vrWeaponAutoHold = true,
 	vrFoveationDynamic = true;
 
 #ifdef ARX_DEBUG
@@ -184,12 +186,12 @@ constexpr const float
 	renderScale = 1.f,
 	fsrSharpness = 0.f,
 	// Menu strengths: low = 0.3, medium = 0.5, high = 0.75
-	ambientOcclusion = Standalone ? 0.5f : 0.3f,
+	ambientOcclusion = Standalone ? 0.f : 0.3f,
 	bloom = 0.3f,
 	normalMaps = 0.3f,
 	parallaxMapping = 0.5f,
-	specular = 0.5f,
-	reflections = Standalone ? 0.5f : 0.75f,
+	specular = Standalone ? 0.3f : 0.5f,
+	reflections = Standalone ? 0.f : 0.75f,
 	hudScale = 0.5f,
 	bookScale = 1.f,
 	cursorScale = 0.5f,
@@ -300,15 +302,17 @@ constexpr const std::string_view
 	maxAnisotropicFiltering = "max_anisotropic_filtering",
 	renderScale = "render_scale",
 	fsrSharpness = "fsr_sharpness",
-	ambientOcclusion = "ambient_occlusion",
+	// The first Android releases saved ambient occlusion, reflections and shadows as enabled without supporting them:
+	// other names there, so that these expensive effects do not turn on with an old configuration
+	ambientOcclusion = Standalone ? "mobile_ambient_occlusion" : "ambient_occlusion",
 	bloom = "bloom",
 	normalMaps = "normal_maps",
 	parallaxMapping = "parallax_mapping",
 	specular = "specular_highlights",
-	reflections = "reflections",
+	reflections = Standalone ? "mobile_reflections" : "reflections",
 	characterSmoothing = "character_smoothing",
 	objectSmoothing = "object_smoothing",
-	shadows = "shadows",
+	shadows = Standalone ? "mobile_shadows" : "shadows",
 	upscaler = "upscaler",
 	colorGrading = "color_grading",
 	dlssPreset = "dlss_preset",
@@ -390,6 +394,9 @@ constexpr const std::string_view
 	vrFullMouse = "full_mouse",
 	vrBodyRadius = "body_radius",
 	vrThrowStrength = "throw_strength",
+	vrPointerMode = "pointer_mode",
+	// The first Android version with this setting had it off by default and saved that: do not use the old value
+	vrWeaponAutoHold = Standalone ? "mobile_weapon_auto_hold" : "weapon_auto_hold",
 	vrShowHud = "show_hud",
 	vrDebugRay = "debug_ray",
 	vrShowPerf = "show_perf",
@@ -716,6 +723,8 @@ bool Config::save() {
 	writer.writeKey(Key::vrFullMouse, vr.fullMouse);
 	writer.writeKey(Key::vrBodyRadius, vr.bodyRadius);
 	writer.writeKey(Key::vrThrowStrength, vr.throwStrength);
+	writer.writeKey(Key::vrPointerMode, vr.pointerMode);
+	writer.writeKey(Key::vrWeaponAutoHold, vr.weaponAutoHold);
 	writer.writeKey(Key::vrShowHud, vr.showHud);
 	writer.writeKey(Key::vrDebugRay, vr.debugRay);
 	writer.writeKey(Key::vrShowPerf, vr.showPerf);
@@ -934,6 +943,8 @@ bool Config::init(const fs::path & file) {
 	vr.fullMouse = !Standalone && reader.getKey(Section::VR, Key::vrFullMouse, Default::vrFullMouse);
 	vr.bodyRadius = glm::clamp(reader.getKey(Section::VR, Key::vrBodyRadius, Default::vrBodyRadius), 0.15f, 0.52f);
 	vr.throwStrength = glm::clamp(reader.getKey(Section::VR, Key::vrThrowStrength, Default::vrThrowStrength), 0.f, 5.f);
+	vr.pointerMode = reader.getKey(Section::VR, Key::vrPointerMode, Default::vrPointerMode);
+	vr.weaponAutoHold = reader.getKey(Section::VR, Key::vrWeaponAutoHold, Default::vrWeaponAutoHold);
 	vr.showHud = reader.getKey(Section::VR, Key::vrShowHud, Default::vrShowHud);
 	vr.debugRay = reader.getKey(Section::VR, Key::vrDebugRay, Default::vrDebugRay);
 	vr.showPerf = reader.getKey(Section::VR, Key::vrShowPerf, Default::vrShowPerf);

@@ -967,6 +967,8 @@ public:
 	bool m_fsrAvailable;
 	bool m_anyUpscalerAvailable;
 	std::vector<std::string_view> m_upscalerValues; //!< Config value for each upscaler entry
+	TextWidget * m_rendererRestartText = nullptr;
+	std::string m_rendererRestartMessage;
 	
 	void init() override {
 		
@@ -999,11 +1001,20 @@ public:
 				arx_assert(size_t(pos) < renderers.size());
 				config.video.renderer = renderers[size_t(pos)].second;
 				setUpscalerState();
+				updateRendererRestartText();
 			};
 			addCenter(std::move(slider));
 		}
 		
-		addCenter(std::make_unique<Spacer>(hFontMenu->getLineHeight() / 2));
+		{
+			// Only shown while another renderer than the one the game was started with is selected
+			m_rendererRestartMessage = getLocalised("system_menus_options_video_renderer_restart",
+			                                        "Restart the game to apply the new renderer");
+			auto txt = std::make_unique<TextWidget>(hFontControls, m_rendererRestartMessage);
+			m_rendererRestartText = txt.get();
+			addCenter(std::move(txt));
+			updateRendererRestartText();
+		}
 		
 		{
 			std::string_view label = getLocalised("system_menus_options_detail");
@@ -1371,6 +1382,18 @@ private:
 		
 	}
 	
+	void updateRendererRestartText() {
+		
+		// The renderer is created when the game starts, and the setting is only changed on this page
+		static const std::string startedRenderer = config.video.renderer;
+		
+		if(m_rendererRestartText) {
+			bool changed = (config.video.renderer != startedRenderer);
+			m_rendererRestartText->setText(changed ? std::string_view(m_rendererRestartMessage) : std::string_view());
+		}
+		
+	}
+	
 	// Scene scaling and upscalers are only available with the Direct3D 11 renderer
 	void setUpscalerState() {
 		
@@ -1402,10 +1425,10 @@ private:
 			m_colorGradingCycleText->setEnabled(direct3D || vulkan);
 		}
 		if(m_ambientOcclusionCycleText) {
-			m_ambientOcclusionCycleText->setEnabled(direct3D);
+			m_ambientOcclusionCycleText->setEnabled(direct3D || vulkan);
 		}
 		if(m_shadowsCycleText) {
-			m_shadowsCycleText->setEnabled(direct3D);
+			m_shadowsCycleText->setEnabled(direct3D || vulkan);
 		}
 		if(m_normalMapsCycleText) {
 			m_normalMapsCycleText->setEnabled(direct3D || vulkan);
@@ -1417,7 +1440,7 @@ private:
 			m_specularCycleText->setEnabled(direct3D || vulkan);
 		}
 		if(m_reflectionsCycleText) {
-			m_reflectionsCycleText->setEnabled(direct3D);
+			m_reflectionsCycleText->setEnabled(direct3D || vulkan);
 		}
 		if(m_pixelLightingCheckbox) {
 			m_pixelLightingCheckbox->setEnabled(direct3D || vulkan);
@@ -1900,6 +1923,28 @@ public:
 			cb->setChecked(config.vr.improvedRuneDrawing);
 			cb->stateChanged = [](bool checked) noexcept {
 				config.vr.improvedRuneDrawing = checked;
+			};
+			addCenter(std::move(cb));
+		}
+
+		{
+			std::string_view label = getLocalised("system_menus_options_vr_weapon_auto_hold", "Weapon auto-hold");
+			auto cb = std::make_unique<CheckboxWidget>(checkboxSize(), hFontMenu, label);
+			cb->setChecked(config.vr.weaponAutoHold);
+			cb->stateChanged = [](bool checked) {
+				config.vr.weaponAutoHold = checked;
+				initLocalisation(); // The tutorial tells how to hold the weapon, see getVRLocalisation
+			};
+			addCenter(std::move(cb));
+		}
+
+		{
+			std::string_view label = getLocalised("system_menus_options_vr_pointer_mode",
+			                                      "Hold the inventory button to point");
+			auto cb = std::make_unique<CheckboxWidget>(checkboxSize(), hFontMenu, label);
+			cb->setChecked(config.vr.pointerMode);
+			cb->stateChanged = [](bool checked) noexcept {
+				config.vr.pointerMode = checked;
 			};
 			addCenter(std::move(cb));
 		}

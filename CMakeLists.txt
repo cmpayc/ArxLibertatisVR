@@ -1096,6 +1096,7 @@ set(GRAPHICS_VULKAN_SOURCES
 	src/graphics/vulkan/VulkanLibraries.cpp
 	src/graphics/vulkan/VulkanPipelines.cpp
 	src/graphics/vulkan/VulkanPostProcess.cpp
+	src/graphics/vulkan/VulkanShadows.cpp
 	src/graphics/vulkan/VulkanRenderer.cpp
 	src/graphics/vulkan/VulkanTexture.cpp
 	src/graphics/vulkan/VulkanTextureStage.cpp
@@ -1418,13 +1419,18 @@ if(USE_VULKAN AND ARX_HAVE_SDL2)
 		spirv_shader(vsTLSimple Scene.hlsl vsTL vs_6_0 SIMPLE_SHADER=1)
 		spirv_shader(vsWorldSimple Scene.hlsl vsWorld vs_6_0 SIMPLE_SHADER=1)
 		spirv_shader(vsWorldRelief Scene.hlsl vsWorld vs_6_0 WORLD_RELIEF_SHADER=1)
+		set(spirv_multiview_defines MULTIVIEW=1)
+		if(NOT ANDROID)
+			# Adds a matrix to the constants of each view, see VulkanRenderer::VSConstants
+			list(APPEND spirv_multiview_defines MODEL_TESSELLATION=1)
+		endif()
 		foreach(entry IN ITEMS vsTL vsWorld vsWorld3)
-			spirv_shader(${entry}Multiview Scene.hlsl ${entry} vs_6_1 MULTIVIEW=1)
+			spirv_shader(${entry}Multiview Scene.hlsl ${entry} vs_6_1 ${spirv_multiview_defines})
 		endforeach()
-		spirv_shader(vsTLSimpleMultiview Scene.hlsl vsTL vs_6_1 SIMPLE_SHADER=1 MULTIVIEW=1)
-		spirv_shader(vsWorldSimpleMultiview Scene.hlsl vsWorld vs_6_1 SIMPLE_SHADER=1 MULTIVIEW=1)
-		spirv_shader(vsWorldReliefMultiview Scene.hlsl vsWorld vs_6_1 WORLD_RELIEF_SHADER=1 MULTIVIEW=1)
-		spirv_shader(vsBlitMultiview Scene.hlsl vsBlitMultiview vs_6_1 MULTIVIEW=1)
+		spirv_shader(vsTLSimpleMultiview Scene.hlsl vsTL vs_6_1 SIMPLE_SHADER=1 ${spirv_multiview_defines})
+		spirv_shader(vsWorldSimpleMultiview Scene.hlsl vsWorld vs_6_1 SIMPLE_SHADER=1 ${spirv_multiview_defines})
+		spirv_shader(vsWorldReliefMultiview Scene.hlsl vsWorld vs_6_1 WORLD_RELIEF_SHADER=1 ${spirv_multiview_defines})
+		spirv_shader(vsBlitMultiview Scene.hlsl vsBlitMultiview vs_6_1 ${spirv_multiview_defines})
 		set(spirv_relief_defines)
 		if(ANDROID)
 			list(APPEND spirv_relief_defines MOBILE_RELIEF=1)
@@ -1436,12 +1442,46 @@ if(USE_VULKAN AND ARX_HAVE_SDL2)
 		foreach(entry IN ITEMS psBlit psBlitArray psBlitBloomArray psBloomPrefilter psBloomPrefilterArray
 		                       psBloomDownsample psBloomDownsampleArray psBloomUpsample psBloomUpsampleArray
 		                       psBloomComposite psColorGrading psColorGradingArray psColorGradingBloomArray
-		                       psColorGradingSubpass psNormalMap)
+		                       psNormalMap)
 			spirv_shader(${entry} Scene.hlsl ${entry} ps_6_0)
 		endforeach()
+		spirv_shader(psColorGradingSubpass Scene.hlsl psColorGradingSubpass ps_6_0 SUBPASS_INPUT=1)
 		spirv_shader(psSimple Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SIMPLE_SHADER=1 NO_ALPHA_TEST=1)
 		spirv_shader(psCutout Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SIMPLE_SHADER=1)
 		spirv_shader(psMainSampleShading Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SAMPLE_SHADING=1 ${spirv_relief_defines})
+		# Also write the surface normal, reflectivity and light, for the reflections and shadows
+		spirv_shader(psMainSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SURFACE_OUTPUT=1 ${spirv_relief_defines})
+		spirv_shader(psWorldReliefSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 WORLD_RELIEF_SHADER=1 SURFACE_OUTPUT=1
+		             ${spirv_relief_defines})
+		spirv_shader(psWorldIceSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 WORLD_RELIEF_SHADER=1 WORLD_ICE=1
+		             SURFACE_OUTPUT=1 ${spirv_relief_defines})
+		spirv_shader(psSimpleSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SIMPLE_SHADER=1 NO_ALPHA_TEST=1
+		             SURFACE_OUTPUT=1)
+		spirv_shader(psCutoutSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SIMPLE_SHADER=1 SURFACE_OUTPUT=1)
+		spirv_shader(psMainSampleShadingSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SAMPLE_SHADING=1 SURFACE_OUTPUT=1
+		             ${spirv_relief_defines})
+		spirv_shader(psReflection Scene.hlsl psReflection ps_6_0)
+		if(NOT ANDROID)
+			# Smooth models on the GPU, see animation/MeshSmoothing.h
+			spirv_hlsl_source(ModelPatch.hlsl d3d11ShaderSource d3d11ModelPatchSource d3d11ModelPatchStagesSource)
+			spirv_shader(vsModelPatch ModelPatch.hlsl vsModelPatch vs_6_0 MODEL_TESSELLATION=1)
+			spirv_shader(vsModelPatchMultiview ModelPatch.hlsl vsModelPatch vs_6_1 ${spirv_multiview_defines})
+			spirv_shader(hsModelPatch ModelPatch.hlsl hsModelPatch hs_6_0 MODEL_TESSELLATION=1)
+			spirv_shader(dsModelPatch ModelPatch.hlsl dsModelPatch ds_6_0 MODEL_TESSELLATION=1)
+			spirv_shader(dsModelPatchSimple ModelPatch.hlsl dsModelPatch ds_6_0 MODEL_TESSELLATION=1 SIMPLE_SHADER=1)
+			spirv_shader(dsModelPatchMultiview ModelPatch.hlsl dsModelPatch ds_6_1 ${spirv_multiview_defines})
+			spirv_shader(dsModelPatchSimpleMultiview ModelPatch.hlsl dsModelPatch ds_6_1 SIMPLE_SHADER=1
+			             ${spirv_multiview_defines})
+		endif()
+		spirv_shader(vsShadow Scene.hlsl vsShadow vs_6_0)
+		spirv_shader(psShadowCaster Scene.hlsl psShadowCaster ps_6_0)
+		spirv_shader(psShadow Scene.hlsl psShadow ps_6_0)
+		spirv_shader(psShadowMS Scene.hlsl psShadow ps_6_0 MSAA_DEPTH=1)
+		spirv_shader(psAmbientOcclusion Scene.hlsl psAmbientOcclusion ps_6_0)
+		spirv_shader(psAmbientOcclusionBlur Scene.hlsl psAmbientOcclusionBlur ps_6_0)
+		spirv_shader(psAmbientOcclusionBlurVertical Scene.hlsl psAmbientOcclusionBlur ps_6_0 BLUR_VERTICAL=1)
+		spirv_shader(psApplyAmbientOcclusion Scene.hlsl psApplyAmbientOcclusion ps_6_0)
+		spirv_shader(psApplyAmbientOcclusionMS Scene.hlsl psApplyAmbientOcclusion ps_6_0 MSAA_DEPTH=1)
 		spirv_shader(psBloomPrefilterMS Scene.hlsl psBloomPrefilter ps_6_0 MSAA_DEPTH=1)
 		spirv_shader_target()
 	endif()

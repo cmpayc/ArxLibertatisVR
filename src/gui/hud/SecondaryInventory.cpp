@@ -137,14 +137,15 @@ Entity * SecondaryInventoryHud::getSecondaryOrStealInvEntity() {
 	return nullptr;
 }
 
+bool SecondaryInventoryHud::isInReach(const Entity & container) {
+	float maxDist = player.m_telekinesis ? 900.f : 350.f;
+	return fdist(container.pos, player.pos + Vec3f(0.f, 80.f, 0.f)) <= maxDist;
+}
+
 void SecondaryInventoryHud::update() {
 	Entity * io = getSecondaryOrStealInvEntity();
 	if(io) {
-		float dist = fdist(io->pos, player.pos + Vec3f(0.f, 80.f, 0.f));
-		
-		float maxDist = player.m_telekinesis ? 900.f : 350.f;
-		
-		if(dist > maxDist) {
+		if(!isInReach(*io)) {
 			if(m_fadeDirection != Fade_left) {
 				ARX_SOUND_PlayInterface(g_snd.BACKPACK, Random::getf(0.9f, 1.1f));
 				m_fadeDirection = Fade_left;

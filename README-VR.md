@@ -48,7 +48,7 @@ The right hand is the main hand (Options → VR settings → Main hand switches 
 | Left stick click | Sneak on/off |
 | A | Jump; also changes level when the stairs icon shows on your left wrist |
 | B | Book (hold it to open the spell pages) |
-| X | Inventory (above your left wrist) |
+| X | Inventory (above your left wrist); hold it to point at objects with a beam, see below |
 | Y / Menu | Game menu (pauses the game) |
 | Right trigger | Click what you point at; in the world, tap it to enter magic mode |
 | Right grip | Activate what you point at: doors, levers, talking, looting dead bodies |
@@ -58,9 +58,23 @@ The right hand is the main hand (Options → VR settings → Main hand switches 
 | Left trigger | Potion wheel: move the hand towards a potion and let go to drink it |
 | Grip and trigger | Make a fist to punch; on an item (out of combat), take the whole stack, in the world or in an inventory |
 
-**Weapons.** Reach over a shoulder and press the grip to draw your weapon into that hand; bring it back over the
-shoulder, blade pointing back, to put it away. Swing to strike: faster, wider swings hit harder. A shield held up
-towards an attacker blocks part of the hit (the Defense skill helps; VR settings → Physical shield block).
+**Pointing at objects.** Hold X to show a beam from your right hand, or from the left one while the right hand holds a
+weapon. The object it selects is highlighted and its name is shown. The trigger takes an item or activates anything else
+(doors, levers, containers, talking), so you can pick up several items one after the other. The grip works as without
+the beam: a short press takes, holding it grabs. The beam reaches 3.6 m, or 8.5 m with the Telekinesis spell (not for
+characters), like in the original game. While X is held the trigger does not start magic. A short press of X still opens
+the inventory, when you let go of it. Options → VR settings → Hold the inventory button to point turns this off.
+
+**Weapons.** Reach over a shoulder and press the grip to draw your weapon into that hand. Swing to strike: faster, wider
+swings hit harder. A shield held up towards an attacker blocks part of the hit (the Defense skill helps; VR settings →
+Physical shield block). How you hold the weapon and put it away depends on VR settings → Weapon auto-hold:
+
+- **Off:** the weapon (or bow) is only in your hand while you keep the grip pressed. Letting go puts
+  it away at once, wherever your hand is; bringing it over the shoulder does not. To cast a spell with that hand (also
+  a precast one), let go first.
+- **On (default):** the weapon stays in your hand without the grip. To put it away, reach over the shoulder, keep
+  the hand still until the short vibration and press the grip again (letting go of it there works too, if you keep it
+  pressed while you hold the weapon), or hold the weapon over the shoulder for a moment with the blade pointing back.
 
 **Bow.** Draw the bow over a shoulder like a weapon. Bring the other hand near the bow to nock an arrow, press its
 trigger to take the string, pull back and let go.
@@ -77,8 +91,8 @@ keyboard next to the menu.
 ## VR settings
 
 Options → VR settings: turning, snap angle or smooth speed, comfort vignette, physical shield block, improved rune
-drawing, movement direction, main hand, height, throw strength, and the desktop view (full screen, window or off;
-applied after a restart).
+drawing, weapon auto-hold, pointing with the inventory button, movement direction, main hand, height, throw strength,
+and the desktop view (full screen, window or off; applied after a restart).
 
 More settings are in the `[vr]` section of `cfg.ini`. The OpenXR runtime is chosen with `runtime=`:
 

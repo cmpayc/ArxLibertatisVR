@@ -3114,12 +3114,33 @@ void VRSystem::updatePointer() {
 	bool onWorld = !onUI && inGame && getVRWorldPointer(hand.aim, mouse);
 	
 	/*
+	 * The pointer mode (the inventory button held): the trigger or the grip of the hand with the beam activates what it
+	 * is on, items are taken in VRGrab. The trigger does nothing else then (magic, selecting an item to combine).
+	 */
+	updateVRPointerMode(inGame, onUI);
+	const bool selecting = isVRPointerMode(pointing);
+	if(Entity * target = getVRPointerModeTarget()) {
+		const VRHand selectingHand = getVRPointerModeHand();
+		const VRHandState & state = m_input.getHand(selectingHand);
+		bool trigger = state.wasPressed(VRButtonTrigger) && !state.isPressed(VRButtonGrip);
+		bool grip = state.wasPressed(VRButtonGrip) && !state.isPressed(VRButtonTrigger);
+		if(trigger || grip) {
+			activateWithGrip(selectingHand, target);
+		}
+	}
+	
+	/*
 	 * The "click" (left mouse button): in the world the grip uses and activates (levers, doors, containers, talking, see
 	 * below), on an interface panel the trigger or the grip click. Items are taken and grabbed with the grip (VRGrab).
 	 * The trigger is otherwise used for magic (see VRControls). A trigger click started on a panel stays a click
 	 * until the trigger is released, e.g. to drag an item out of the inventory.
 	 */
-	if(hand.wasPressed(VRButtonTrigger)) {
+	if(selecting) {
+		m_magicDrawing = m_magicStroke = false;
+	}
+	if(selecting && hand.wasPressed(VRButtonTrigger)) {
+		m_clickByTrigger = m_clickUseOnTap = m_triggerOnItem = false;
+	} else if(hand.wasPressed(VRButtonTrigger)) {
 		/*
 		 * While the game waits for the target of a spell, the trigger on a valid target clicks (the game casts the
 		 * spell on it), elsewhere it cancels the spell. Neither taps items nor toggles the magic mode.
@@ -3152,7 +3173,8 @@ void VRSystem::updatePointer() {
 		}
 		// Elsewhere in the world a tap toggles the magic mode, in it the trigger held draws runes with the hand
 		m_magicDrawing = inGame && !onUI && !spellTarget && !m_clickByTrigger && !m_triggerOnItem && !m_bookOpen
-		                 && !isVRGrabbing() && !isVRFist(pointing) && !isVRArcheryActive();
+		                 && !isVRGrabbing() && !isVRFist(pointing) && !isVRArcheryActive()
+		                 && !isVRWeaponHeldWithGrip(pointing); // The grip stores spells in the magic mode
 		m_magicStroke = false;
 		m_magicPressTime = 0.f;
 		m_magicPressPosition = hand.grip.position + hand.grip.orientation * Vec3f(0.f, 0.f, -0.08f);
@@ -3214,7 +3236,8 @@ void VRSystem::updatePointer() {
 	if(hand.wasPressed(VRButtonGrip)) {
 		// Touching an object grabs it even while pointing at a panel
 		m_gripIsClick = !isVRGripGrabbing() && !isVRHandAtSheath(pointing) // Not at the sheath (draws the weapon)
-		                && !isVRHandOnWeaponHandle(pointing); // Nor at the handle of a two-handed weapon
+		                && !isVRHandOnWeaponHandle(pointing) // Nor at the handle of a two-handed weapon
+		                && !isVRWeaponHeldWithGrip(pointing); // Nor when it slipped a little while holding the weapon
 		Vec3f bookPosition;
 		glm::quat bookOrientation;
 		Vec2f bookSize;
@@ -3241,6 +3264,9 @@ void VRSystem::updatePointer() {
 		 */
 		if(inGame && !onUI && hand.isPressed(VRButtonTrigger)) {
 			m_gripIsClick = false; // A fist punches (see VRCombat)
+		}
+		if(isVRPointerModeActive() && !onUI) {
+			m_gripIsClick = false; // The beam selects, not the cursor
 		}
 		if(m_gripIsClick && inGame && !onUI && !m_bookOpen) {
 			// The game's own pick at the pointer (like its double click finds objects), else the hand ray
@@ -3291,7 +3317,7 @@ void VRSystem::updatePointer() {
 	 * three frames (a key release only counts after two) and released, with the cursor kept on the item - a right
 	 * click would also toggle free look, which closes the inventory.
 	 */
-	if(hand.isPressed(VRButtonGrip) && hand.isPressed(VRButtonTrigger)) {
+	if(hand.isPressed(VRButtonGrip) && hand.isPressed(VRButtonTrigger) && !isVRWeaponHeldWithGrip(pointing)) {
 		m_clickUseOnTap = false; // Grip and trigger drag the whole stack at once (see VRGrab), nothing is used
 	}
 	bool tapClick = m_clickByTrigger || (clickEnded && m_clickUseOnTap);
@@ -3401,9 +3427,9 @@ void VRSystem::updatePointer() {
 	 * a fist (punches) or holding the book
 	 */
 	m_offHandUseTarget = EntityHandle();
-	if(inGame && !onUI && !m_bookOpen && !off.isPressed(VRButtonTrigger) && off.aim.valid
+	if(inGame && !onUI && !m_bookOpen && !isVRPointerModeActive() && !off.isPressed(VRButtonTrigger) && off.aim.valid
 	   && !isVROffHandGrabbing() && !isVRHandAtSheath(offHand) && !isVRHandAtBeltTorch(offHand)
-	   && !isVRHandOnWeaponHandle(offHand)) {
+	   && !isVRHandOnWeaponHandle(offHand) && !isVRWeaponHeldWithGrip(offHand)) {
 		// Highlighted like the objects the hands would grab (see isVRUseTarget)
 		if(Entity * target = getGripTarget(offHand, nullptr)) {
 			m_offHandUseTarget = target->index();
@@ -3412,9 +3438,11 @@ void VRSystem::updatePointer() {
 			}
 		}
 	}
-	bool rightClick = (off.isPressed(VRButtonGrip) && onUI && !m_bookOpen) || (gripPressed && gripRightClick);
+	// Nor the grip that holds the weapon or selected with the beam of the pointer mode
+	bool offHandClicks = !m_bookOpen && !isVRWeaponHeldWithGrip(offHand) && !isVRPointerModeGripUsed(offHand);
+	bool rightClick = (off.isPressed(VRButtonGrip) && onUI && offHandClicks) || (gripPressed && gripRightClick);
 	GInput->setVirtualMouseButton(Mouse::Button_1, rightClick);
-	bool rightClickStarted = (off.wasPressed(VRButtonGrip) && !m_bookOpen)
+	bool rightClickStarted = (off.wasPressed(VRButtonGrip) && offHandClicks)
 	                         || (gripRightClick && gripPressed && hand.wasPressed(VRButtonGrip));
 
 	if(onUI && (clickStarted || rightClickStarted)) {

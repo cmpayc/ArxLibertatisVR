@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -59,6 +60,21 @@
 #include "psWorldRelief.h"
 #include "psWorldIce.h"
 #include "psMainSampleShading.h"
+#ifndef __ANDROID__
+#include "vsModelPatch.h"
+#include "vsModelPatchMultiview.h"
+#include "hsModelPatch.h"
+#include "dsModelPatch.h"
+#include "dsModelPatchSimple.h"
+#include "dsModelPatchMultiview.h"
+#include "dsModelPatchSimpleMultiview.h"
+#endif
+#include "psMainSurface.h"
+#include "psSimpleSurface.h"
+#include "psCutoutSurface.h"
+#include "psWorldReliefSurface.h"
+#include "psWorldIceSurface.h"
+#include "psMainSampleShadingSurface.h"
 #include "vsBlit.h"
 #include "psBlit.h"
 #include "psNormalMap.h"
@@ -181,6 +197,9 @@ struct PipelineState {
 	bool foveated = false; //!< Stereo VkRenderPass2 has an FDM attachment
 	bool preserveAlpha = false; //!< Mask out alpha writes so scene alpha acts as a bloom exclusion mask
 	bool clearAlpha = false; //!< Output alpha 0 instead, with the full write mask (see prepareDraw())
+	bool surface = false; //!< Also write the surface normal and reflectivity of the scene, see surfaceNeeded()
+	bool tessellate = false; //!< Model triangles are patches for the tessellation shaders
+	bool shading = false; //!< Also write the light at the surface, for the shadows (only with surface)
 
 	uint64_t key() const {
 		return uint64_t(vertexType) | (uint64_t(topology) << 2) | (uint64_t(blendSrc) << 5)
@@ -191,7 +210,8 @@ struct PipelineState {
 		       | (uint64_t(shaderVariant & 3) << 29) | (uint64_t(multiview) << 31)
 		       | (uint64_t(stereoPassMode) << 32) | (uint64_t(foveated) << 34)
 		       | (uint64_t(preserveAlpha) << 35) | (uint64_t(clearAlpha) << 36)
-		       | (uint64_t(shaderVariant >> 2) << 37);
+		       | (uint64_t(shaderVariant >> 2) << 37) | (uint64_t(surface) << 38)
+		       | (uint64_t(shading) << 39) | (uint64_t(tessellate) << 40);
 	}
 
 	static PipelineState fromKey(uint64_t key) {
@@ -216,6 +236,9 @@ struct PipelineState {
 		state.foveated = ((key >> 34) & 1) != 0;
 		state.preserveAlpha = ((key >> 35) & 1) != 0;
 		state.clearAlpha = ((key >> 36) & 1) != 0;
+		state.surface = ((key >> 38) & 1) != 0;
+		state.shading = ((key >> 39) & 1) != 0;
+		state.tessellate = ((key >> 40) & 1) != 0;
 		return state;
 	}
 
@@ -330,6 +353,55 @@ bool VulkanRenderer::createPipelineResources() {
 		                                                sizeof(spirv_psMainSampleShading), "psMainSampleShading");
 	}
 
+	#ifndef __ANDROID__
+	// Tessellated models are optional
+	if(m_features.tessellationShader && !std::getenv("ARX_VULKAN_NO_TESSELLATION")) {
+		m_modelPatchHullShader = createShaderModule(m_device, spirv_hsModelPatch, sizeof(spirv_hsModelPatch),
+		                                            "hsModelPatch");
+		m_modelPatchDomainShaders[0][0] = createShaderModule(m_device, spirv_dsModelPatch, sizeof(spirv_dsModelPatch),
+		                                                     "dsModelPatch");
+		m_modelPatchDomainShaders[1][0] = createShaderModule(m_device, spirv_dsModelPatchSimple,
+		                                                     sizeof(spirv_dsModelPatchSimple), "dsModelPatchSimple");
+		if(m_modelPatchHullShader && m_modelPatchDomainShaders[0][0] && m_modelPatchDomainShaders[1][0]) {
+			m_modelPatchVertexShaders[0] = createShaderModule(m_device, spirv_vsModelPatch, sizeof(spirv_vsModelPatch),
+			                                                  "vsModelPatch");
+		}
+		if(m_modelPatchHullShader && m_multiviewTessellation) {
+			m_modelPatchDomainShaders[0][1] = createShaderModule(m_device, spirv_dsModelPatchMultiview,
+			                                                     sizeof(spirv_dsModelPatchMultiview),
+			                                                     "dsModelPatchMultiview");
+			m_modelPatchDomainShaders[1][1] = createShaderModule(m_device, spirv_dsModelPatchSimpleMultiview,
+			                                                     sizeof(spirv_dsModelPatchSimpleMultiview),
+			                                                     "dsModelPatchSimpleMultiview");
+			if(m_modelPatchDomainShaders[0][1] && m_modelPatchDomainShaders[1][1]) {
+				m_modelPatchVertexShaders[1] = createShaderModule(m_device, spirv_vsModelPatchMultiview,
+				                                                  sizeof(spirv_vsModelPatchMultiview),
+				                                                  "vsModelPatchMultiview");
+			}
+		}
+	}
+	LogInfo << "Models are smoothed by the " << (m_modelPatchVertexShaders[0] ? "GPU" : "CPU");
+	#endif
+
+	// In the order of ShaderVariant, optional: only for the reflections and shadows, see createPostProcessResources()
+	static_assert(ShaderWorldIce + 2 == SurfaceShaderCount, "one shader for each variant and sample shading");
+	m_pixelShadersSurface[ShaderFull] = createShaderModule(m_device, spirv_psMainSurface, sizeof(spirv_psMainSurface),
+	                                                       "psMainSurface");
+	m_pixelShadersSurface[ShaderSimple] = createShaderModule(m_device, spirv_psSimpleSurface,
+	                                                         sizeof(spirv_psSimpleSurface), "psSimpleSurface");
+	m_pixelShadersSurface[ShaderCutout] = createShaderModule(m_device, spirv_psCutoutSurface,
+	                                                         sizeof(spirv_psCutoutSurface), "psCutoutSurface");
+	m_pixelShadersSurface[ShaderWorldRelief] = createShaderModule(m_device, spirv_psWorldReliefSurface,
+	                                                              sizeof(spirv_psWorldReliefSurface),
+	                                                              "psWorldReliefSurface");
+	m_pixelShadersSurface[ShaderWorldIce] = createShaderModule(m_device, spirv_psWorldIceSurface,
+	                                                           sizeof(spirv_psWorldIceSurface), "psWorldIceSurface");
+	if(m_features.sampleRateShading) {
+		m_pixelShadersSurface[SurfaceShaderCount - 1] = createShaderModule(m_device, spirv_psMainSampleShadingSurface,
+		                                                                   sizeof(spirv_psMainSampleShadingSurface),
+		                                                                   "psMainSampleShadingSurface");
+	}
+
 	// Set 0: per-frame dynamic UBOs (VS, PS, Lights)
 	{
 		std::vector<VkDescriptorSetLayoutBinding> bindings;
@@ -341,7 +413,11 @@ bool VulkanRenderer::createPipelineResources() {
 			entry.stageFlags = stages;
 			bindings.push_back(entry);
 		};
-		addBinding(VSConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_VERTEX_BIT);
+		VkShaderStageFlags vertexStages = VK_SHADER_STAGE_VERTEX_BIT;
+		if(m_modelPatchVertexShaders[0]) {
+			vertexStages |= VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+		}
+		addBinding(VSConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, vertexStages);
 		addBinding(PSConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_FRAGMENT_BIT);
 		// The lights change during the frame, they are copied into the memory of the frame like the other constants
 		addBinding(LightConstantsBinding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -584,6 +660,22 @@ void VulkanRenderer::releasePipelineResources() {
 	m_pixelShaderWorldIce = VK_NULL_HANDLE;
 	vkDestroyShaderModule(m_device, m_pixelShaderSampleShading, nullptr);
 	m_pixelShaderSampleShading = VK_NULL_HANDLE;
+	for(VkShaderModule & module : m_modelPatchVertexShaders) {
+		vkDestroyShaderModule(m_device, module, nullptr);
+		module = VK_NULL_HANDLE;
+	}
+	vkDestroyShaderModule(m_device, m_modelPatchHullShader, nullptr);
+	m_modelPatchHullShader = VK_NULL_HANDLE;
+	for(auto & modules : m_modelPatchDomainShaders) {
+		for(VkShaderModule & module : modules) {
+			vkDestroyShaderModule(m_device, module, nullptr);
+			module = VK_NULL_HANDLE;
+		}
+	}
+	for(VkShaderModule & module : m_pixelShadersSurface) {
+		vkDestroyShaderModule(m_device, module, nullptr);
+		module = VK_NULL_HANDLE;
+	}
 
 }
 
@@ -596,7 +688,9 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 
 	PipelineState state = PipelineState::fromKey(key);
 
-	VkPipelineShaderStageCreateInfo stages[2] = {
+	VkPipelineShaderStageCreateInfo stages[4] = {
+		{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
+		{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
 		{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO },
 		{ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO }
 	};
@@ -623,6 +717,10 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		case ShaderWorldIce: stages[1].module = m_pixelShaderWorldIce; break;
 		default: stages[1].module = state.sampleShading ? m_pixelShaderSampleShading : m_pixelShader; break;
 	}
+	if(state.surface) {
+		bool sampleShading = (state.shaderVariant == ShaderFull && state.sampleShading);
+		stages[1].module = m_pixelShadersSurface[sampleShading ? SurfaceShaderCount - 1 : size_t(state.shaderVariant)];
+	}
 	stages[1].pName = "psMain";
 	// clearAlpha in D3D11Shaders.h
 	const VkBool32 clearAlpha = VK_TRUE;
@@ -630,6 +728,18 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 	const VkSpecializationInfo specialization = { 1, &clearAlphaEntry, sizeof(clearAlpha), &clearAlpha };
 	if(state.clearAlpha) {
 		stages[1].pSpecializationInfo = &specialization;
+	}
+	if(state.tessellate) {
+		arx_assert(state.vertexType == VertexTL && state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+		size_t view = state.multiview ? 1 : 0;
+		stages[0].module = m_modelPatchVertexShaders[view];
+		stages[0].pName = "vsModelPatch";
+		stages[2].stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
+		stages[2].module = m_modelPatchHullShader;
+		stages[2].pName = "hsModelPatch";
+		stages[3].stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+		stages[3].module = m_modelPatchDomainShaders[simpleShader ? 1 : 0][view];
+		stages[3].pName = "dsModelPatch";
 	}
 
 	VkVertexInputBindingDescription binding = {};
@@ -647,7 +757,7 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 			              && offsetof(TexturedVertex, color) == offsetof(SlimVertexTL, color)
 			              && offsetof(TexturedVertex, uv) == offsetof(SlimVertexTL, uv),
 			              "TexturedVertex prefix must match SlimVertexTL");
-			if(simpleShader) {
+			if(simpleShader && !state.tessellate) {
 				binding.stride = sizeof(SlimVertexTL);
 				addAttribute(0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(SlimVertexTL, p));
 				addAttribute(1, VK_FORMAT_R8G8B8A8_UNORM, offsetof(SlimVertexTL, color));
@@ -660,6 +770,9 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 				addAttribute(1, VK_FORMAT_R8G8B8A8_UNORM, offsetof(TexturedVertex, color));
 				addAttribute(2, VK_FORMAT_R32G32_SFLOAT, offsetof(TexturedVertex, uv));
 				addAttribute(3, VK_FORMAT_R32G32B32_SFLOAT, offsetof(TexturedVertex, normal));
+				if(state.tessellate) {
+					addAttribute(4, VK_FORMAT_R32_UINT, offsetof(TexturedVertex, tessellation));
+				}
 			}
 			break;
 		}
@@ -693,7 +806,15 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 
 	VkPipelineInputAssemblyStateCreateInfo inputAssembly
 		= { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
-	inputAssembly.topology = state.topology;
+	inputAssembly.topology = state.tessellate ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : state.topology;
+
+	// The HLSL shaders expect the domain of Direct3D, the other origin turns the triangles around
+	VkPipelineTessellationDomainOriginStateCreateInfo domainOrigin
+		= { VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO };
+	domainOrigin.domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
+	VkPipelineTessellationStateCreateInfo tessellation = { VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO };
+	tessellation.pNext = &domainOrigin;
+	tessellation.patchControlPoints = 3;
 
 	VkPipelineViewportStateCreateInfo viewport = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
 	viewport.viewportCount = 1;
@@ -729,7 +850,8 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		depthStencil.front = depthStencil.back = mark;
 	}
 
-	VkPipelineColorBlendAttachmentState blend = {};
+	VkPipelineColorBlendAttachmentState blends[3] = {};
+	VkPipelineColorBlendAttachmentState & blend = blends[0];
 	blend.blendEnable = (state.blendSrc != BlendOne || state.blendDst != BlendZero) ? VK_TRUE : VK_FALSE;
 	blend.srcColorBlendFactor = arxToVkBlendFactor[state.blendSrc];
 	blend.dstColorBlendFactor = arxToVkBlendFactor[state.blendDst];
@@ -750,10 +872,27 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		blend.srcAlphaBlendFactor = coverage ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO;
 		blend.dstAlphaBlendFactor = coverage ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
 	}
+	// The surface normal and reflectivity are replaced where their alpha is 1, which the shader sets for opaque draws
+	// and for reflective surfaces like water
+	VkPipelineColorBlendAttachmentState & surfaceBlend = blends[1];
+	surfaceBlend.blendEnable = VK_TRUE;
+	surfaceBlend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+	surfaceBlend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	surfaceBlend.colorBlendOp = VK_BLEND_OP_ADD;
+	surfaceBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+	surfaceBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	surfaceBlend.alphaBlendOp = VK_BLEND_OP_ADD;
+	surfaceBlend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT
+	                              | VK_COLOR_COMPONENT_A_BIT;
+
+	// The light at the surface is replaced by opaque draws in the same way
+	blends[2] = surfaceBlend;
+	arx_assert(state.surface || !state.shading);
+	const uint32_t colorAttachments = state.shading ? 3 : state.surface ? 2 : 1;
 
 	VkPipelineColorBlendStateCreateInfo colorBlend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
-	colorBlend.attachmentCount = 1;
-	colorBlend.pAttachments = &blend;
+	colorBlend.attachmentCount = colorAttachments;
+	colorBlend.pAttachments = blends;
 
 	const VkDynamicState dynamicStates[] = {
 		VK_DYNAMIC_STATE_VIEWPORT,
@@ -766,23 +905,26 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 
 	VkPipelineRenderingCreateInfoKHR rendering = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
 	rendering.viewMask = state.multiview ? 0x3u : 0u;
-	rendering.colorAttachmentCount = 1;
-	rendering.pColorAttachmentFormats = &m_colorFormat;
+	const VkFormat colorFormats[3] = { m_colorFormat, SurfaceFormat, ShadingFormat };
+	rendering.colorAttachmentCount = colorAttachments;
+	rendering.pColorAttachmentFormats = colorFormats;
 	rendering.depthAttachmentFormat = m_depthFormat;
 	rendering.stencilAttachmentFormat = m_depthFormat;
 
 	VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
 	if(state.stereoPassMode != 0) {
+		arx_assert(!state.surface);
 		arx_assert(m_activeStereoRenderPass != VK_NULL_HANDLE);
 		info.renderPass = m_activeStereoRenderPass;
 		info.subpass = 0;
 	} else {
 		info.pNext = &rendering;
 	}
-	info.stageCount = uint32_t(std::size(stages));
+	info.stageCount = state.tessellate ? 4 : 2;
 	info.pStages = stages;
 	info.pVertexInputState = &vertexInput;
 	info.pInputAssemblyState = &inputAssembly;
+	info.pTessellationState = state.tessellate ? &tessellation : nullptr;
 	info.pViewportState = &viewport;
 	info.pRasterizationState = &rasterization;
 	info.pMultisampleState = &multisample;
@@ -814,7 +956,7 @@ glm::mat4x4 VulkanRenderer::screenTransform() const {
 	return glm::translate(transform, Vec3f(0.5f, 0.5f, 0.f));
 }
 
-bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
+bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive, bool tessellate) {
 
 	if(!m_colorTarget.image || m_deviceLost || !m_pipelineLayout) {
 		return false;
@@ -906,6 +1048,10 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	// Blended VertexWorld draws are POLY_TRANS world polygons with zero normals (see Mesh.cpp) and skip relief/lighting
 	bool opaqueWorld = (type == VertexWorld && !m_state.isBlendEnabled());
 
+	bool surface = m_inScene && m_sceneSurface.image;
+	bool shading = surface && m_sceneShading.image;
+	bool reflective = surface && m_reflectionColor.image;
+
 	// Material of the main texture, same as the Direct3D 11 backend (without the model tessellation)
 	if(stage0Texture) {
 
@@ -940,6 +1086,10 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			}
 		}
 
+		if(reflective && opaqueWorld) {
+			psConstants.surface[0] = material.reflectivity;
+		}
+
 		// Lava glows and flows in the 3D scene
 		if((type == VertexWorld || type == VertexTL) && m_drawingScene && material.glow > 0.f) {
 			psConstants.effect[0] = m_effectTime;
@@ -960,6 +1110,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		psConstants.specular[0] = WaterMaterial.strength * m_specularStrength * SpecularScale;
 		psConstants.specular[1] = WaterMaterial.exponent;
 		psConstants.specular[2] = WaterMaterial.metallic;
+		psConstants.surface[0] = reflective ? WaterMaterial.reflectivity : 0.f;
 		psConstants.surface[2] = 1.f;
 	}
 
@@ -1006,6 +1157,9 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		state.clearAlpha = !state.preserveAlpha;
 	}
 	state.multiview = multiview;
+	state.surface = surface;
+	state.shading = shading;
+	state.tessellate = tessellate;
 	if(m_inScene && m_activeStereoRenderPass != VK_NULL_HANDLE) {
 		state.stereoPassMode = uint8_t(m_scenePassMode);
 		state.foveated = m_activeStereoFoveated;
@@ -1019,7 +1173,8 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	bool useSimple = (noSpecialEffects
 	                  && psConstants.stages[0][3] == 0
 	                  && psConstants.specular[0] == 0.f
-	                  && !(m_pixelLighting && opaqueWorld));
+	                  && psConstants.surface[0] == 0.f
+	                  && !((m_pixelLighting || shading) && opaqueWorld));
 	bool useWorldRelief = (!useSimple && noSpecialEffects
 	                       && type == VertexWorld && alphaTest == TestNone);
 	bool useWorldIce = (noSpecialEffectsButIce && psConstants.effect[2] > 0.f
@@ -1033,7 +1188,8 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	} else {
 		state.shaderVariant = ShaderFull;
 	}
-	m_boundTLSimple = (type == VertexTL && useSimple);
+	// The tessellation needs the normals
+	m_boundTLSimple = (type == VertexTL && useSimple && !tessellate);
 
 	uint64_t pipelineKey = state.key();
 	if(!m_boundPipeline || pipelineKey != m_boundPipelineKey) {
@@ -1099,7 +1255,12 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 
 	// Constants
 
-	static_assert(sizeof(VSConstants) == 144, "VSConstants must match HLSL VSViewConstants packing");
+	#ifdef __ANDROID__
+	const size_t VSConstantsSize = 144;
+	#else
+	const size_t VSConstantsSize = 208;
+	#endif
+	static_assert(sizeof(VSConstants) == VSConstantsSize, "VSConstants must match HLSL VSViewConstants packing");
 	VkDeviceSize alignment = std::max<VkDeviceSize>(m_properties.limits.minUniformBufferOffsetAlignment, 16);
 	// Always allocate the full vsViews[2] range when multiview is enabled so dynamicOffset + range <= chunkSize
 	VkDeviceSize vsAllocSize = m_multiview ? (sizeof(VSConstants) * 2) : sizeof(VSConstants);
@@ -1121,7 +1282,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		};
 
 		auto fill = [](VSConstants & constants, const glm::mat4x4 & transform, const glm::mat4x4 & view,
-		               const glm::mat4x4 & modelToWorld) {
+		               const glm::mat4x4 & projection, const glm::mat4x4 & modelToWorld) {
 			std::memcpy(constants.transform, &transform, sizeof(constants.transform));
 			// The view matrix is a rotation and translation
 			Vec3f camera = -(glm::transpose(glm::mat3(view)) * Vec3f(view[3]));
@@ -1130,6 +1291,12 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			constants.camera[2] = camera.z;
 			constants.camera[3] = 0.f;
 			std::memcpy(constants.modelToWorld, &modelToWorld, sizeof(constants.modelToWorld));
+			#ifndef __ANDROID__
+			glm::mat4x4 worldToClip = projection * view;
+			std::memcpy(constants.worldToClip, &worldToClip, sizeof(constants.worldToClip));
+			#else
+			ARX_UNUSED(projection);
+			#endif
 		};
 
 		if(stereo) {
@@ -1158,7 +1325,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 						const StereoView & view = m_stereoViews[std::min(eye, views - 1)];
 						// Pre-transformed vertices are re-projected from the center camera into the eye
 						glm::mat4x4 transform = (type == VertexTL) ? view.screenToClip : view.projection * view.view;
-						fill(dst[eye], transform, view.view, modelToWorld);
+						fill(dst[eye], transform, view.view, view.projection, modelToWorld);
 					}
 					m_stereoVSOffsets[0] = uint32_t(m_vsConstants.offset);
 					m_stereoVSOffsets[1] = uint32_t(m_vsConstants.offset);
@@ -1172,7 +1339,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 						// Pre-transformed vertices are re-projected from the center camera into the eye
 						glm::mat4x4 transform = (type == VertexTL) ? view.screenToClip : view.projection * view.view;
 						VSConstants constants;
-						fill(constants, transform, view.view, modelToWorld);
+						fill(constants, transform, view.view, view.projection, modelToWorld);
 						std::memcpy(static_cast<u8 *>(m_vsConstants.data) + eye * stride, &constants,
 						            sizeof(VSConstants));
 						m_stereoVSOffsets[eye] = uint32_t(m_vsConstants.offset + eye * stride);
@@ -1189,7 +1356,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			glm::mat4x4 modelToWorld = getModelToWorld();
 			glm::mat4x4 transform = (type == VertexTL) ? screenTransform() : m_projection * m_view;
 			VSConstants constants;
-			fill(constants, transform, m_view, modelToWorld);
+			fill(constants, transform, m_view, m_projection, modelToWorld);
 			if(!m_vsConstants.buffer || !m_vsConstantsValid
 			   || std::memcmp(&m_vsConstantsData, &constants, sizeof(constants)) != 0) {
 				if(!allocate(m_frames[m_frameIndex].constants, vsAllocSize, alignment, m_vsConstants)) {

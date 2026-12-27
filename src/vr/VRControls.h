@@ -83,7 +83,11 @@ void applyVRRoomScale();
 //! The hand that drew the weapon, which holds it while it is drawn (the main hand by default)
 [[nodiscard]] VRHand getVRWeaponHand();
 
-//! \return true while a hand makes a fist, grip and trigger held together: it punches (see VRCombat)
+//! \return true if the grip of a hand holds the drawn weapon (without the auto-hold setting): it does nothing else then
+[[nodiscard]] bool isVRWeaponHeldWithGrip(VRHand hand);
+
+//! \return true while a hand makes a fist, grip and trigger held together: it punches (see VRCombat). Not if the grip
+//! holds the weapon (see isVRWeaponHeldWithGrip).
 [[nodiscard]] bool isVRFist(VRHand hand);
 
 /*!
@@ -107,6 +111,49 @@ void drawVRPointerBeam();
 
 //! \return the interactive object a controller points at (with aim assist), or nullptr; optionally shows the debug ray
 class Entity * getVRPointedEntity(const struct VRPose & aim, bool debugRay);
+
+/*!
+ * The pointer mode: while the inventory button (X) is held, a beam from the main hand (the off hand while the main hand
+ * holds a weapon or an object) shows exactly what it points at. The trigger takes an item or activates anything else
+ * (doors, levers, containers, talking), the grip does the same and grabs items when held, as without the mode. A short
+ * press still opens the inventory.
+ *
+ * Without the mode the hands point with an invisible ray and a wide aim assist, which is hard to use when several
+ * objects are close to each other (user).
+ *
+ * Called once per VR frame from VRSystem::updatePointer.
+ *
+ * \param inGame The game world is shown
+ * \param onUI   The main hand points at an interface panel
+ */
+void updateVRPointerMode(bool inGame, bool onUI);
+
+//! \return true while the beam of the pointer mode is shown
+[[nodiscard]] bool isVRPointerModeActive();
+
+//! \return true while the beam of the pointer mode is shown at this hand
+[[nodiscard]] bool isVRPointerMode(VRHand hand);
+
+//! \return true if the grip of this hand was pressed to select with the beam, until it is released
+[[nodiscard]] bool isVRPointerModeGripUsed(VRHand hand);
+
+/*!
+ * \return true while the object under the cursor (FlyingOverIO) is what the beam of the pointer mode selects: it is
+ *         shown and the main hand does not point at an interface panel
+ */
+[[nodiscard]] bool isVRPointerModeSelecting();
+
+//! \return the hand the pointer mode uses, only valid while it is active
+[[nodiscard]] VRHand getVRPointerModeHand();
+
+//! \return the object selected with the pointer mode, nullptr if there is none or the mode is not active
+[[nodiscard]] class Entity * getVRPointerModeTarget();
+
+/*!
+ * \return how far from the player the pointer mode selects an object in cm, like the game's clicks (see InterClick):
+ *         further with the Telekinesis spell, but not for characters
+ */
+[[nodiscard]] float getVRPointerModeReach(const class Entity & entity);
 
 //! The spell drawn is stored instead of cast (the grip held in the magic mode): \ref g_precastSpellHook
 bool isVRPrecastRequested();

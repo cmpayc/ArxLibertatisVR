@@ -1245,7 +1245,10 @@ static void Cedric_RenderObject(EERIE_3DOBJ * eobj, Skeleton * obj, Entity * io,
 				TexturedVertex * tv2 = PushVertexInTable(TexSpecialColor.m_modelBatch[BatchBucket_Opaque]);
 				std::copy(vertices + t * 3, vertices + t * 3 + 3, tv2);
 				tv2[0].color = tv2[1].color = tv2[2].color = glowColor;
-				tv2[0].normal = tv2[1].normal = tv2[2].normal = Vec3f(0.f);
+				if(tv2[0].tessellation == 0) {
+					// Curved like the triangle below if the renderer tessellates it, which needs the normals
+					tv2[0].normal = tv2[1].normal = tv2[2].normal = Vec3f(0.f);
+				}
 			}
 		}
 		

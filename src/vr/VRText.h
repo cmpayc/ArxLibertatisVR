@@ -25,7 +25,8 @@
 /*!
  * Game texts that name keyboard and mouse controls (the tutorial messages), rewritten for the VR controllers.
  *
- * In the localisation format, loaded over the game's texts when VR is enabled (see loadLocalisations).
+ * In the localisation format, loaded over the game's texts when VR is enabled (see loadLocalisations). They depend on
+ * the settings keyboardMouse and weaponAutoHold: call initLocalisation after changing them.
  * \return the texts for a language, empty if there are none
  */
 [[nodiscard]] std::string_view getVRLocalisation(std::string_view language);
