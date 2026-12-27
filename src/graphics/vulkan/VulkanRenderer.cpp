@@ -981,10 +981,12 @@ bool VulkanRenderer::createSwapchain() {
 	};
 	m_presentMode = VK_PRESENT_MODE_FIFO_KHR;
 	if(m_vsync == 0) {
-		if(hasMode(VK_PRESENT_MODE_MAILBOX_KHR)) {
-			m_presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-		} else if(hasMode(VK_PRESENT_MODE_IMMEDIATE_KHR)) {
+		// Like D3D11 with tearing allowed: mailbox can still limit the frame rate to a multiple of the refresh rate,
+		// as acquiring an image may wait until the presentation engine has released one
+		if(hasMode(VK_PRESENT_MODE_IMMEDIATE_KHR)) {
 			m_presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+		} else if(hasMode(VK_PRESENT_MODE_MAILBOX_KHR)) {
+			m_presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
 		}
 	} else if(m_vsync < 0 && hasMode(VK_PRESENT_MODE_FIFO_RELAXED_KHR)) {
 		m_presentMode = VK_PRESENT_MODE_FIFO_RELAXED_KHR;
@@ -3707,6 +3709,7 @@ void VulkanRenderer::present() {
 
 	transition(swapchainImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_ASPECT_COLOR_BIT);
 
+	size_t presentedFrame = m_frameIndex;
 	VkSemaphore renderFinished = m_renderFinished[index];
 	endFrame(frame.imageAcquired, acquireWaitStage, renderFinished);
 	if(m_deviceLost) {
@@ -3728,6 +3731,17 @@ void VulkanRenderer::present() {
 	} else {
 		checkVk(result, "vkQueuePresentKHR");
 	}
+
+	/*
+	 * With vsync the CPU is not necessarily held back by vkAcquireNextImageKHR(), and would run up to FramesInFlight
+	 * frames ahead of the display: over 100 ms of input lag at 60 Hz. Wait for the previous frame before the next one
+	 * reads the input. Without vsync (always the case in VR, paced by the OpenXR runtime) there is no wait.
+	 */
+	if(m_vsync != 0 && !m_deviceLost) {
+		vkWaitForFences(m_device, 1, &m_frames[m_lastPresentedFrame].fence, VK_TRUE,
+		                std::numeric_limits<uint64_t>::max());
+	}
+	m_lastPresentedFrame = presentedFrame;
 
 }
 

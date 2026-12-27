@@ -764,6 +764,7 @@ private:
 	VkSampleCountFlags m_stereoSampleCounts = 0; //!< Supported by the stereo scene targets
 
 	Frame m_frames[FramesInFlight];
+	size_t m_lastPresentedFrame = 0; //!< Index of the last frame presented to the window, see present()
 	uint64_t m_frameSerial; //!< Unique number of the frame being recorded, see FrameCopy
 	double m_timestampPeriod = 0.0; //!< Nanoseconds per timestamp tick, 0 without timestamp support
 	uint64_t m_timestampMask = 0;
