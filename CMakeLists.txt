@@ -1096,6 +1096,7 @@ set(GRAPHICS_VULKAN_SOURCES
 	src/graphics/vulkan/VulkanLibraries.cpp
 	src/graphics/vulkan/VulkanPipelines.cpp
 	src/graphics/vulkan/VulkanPostProcess.cpp
+	src/graphics/vulkan/VulkanShadows.cpp
 	src/graphics/vulkan/VulkanRenderer.cpp
 	src/graphics/vulkan/VulkanTexture.cpp
 	src/graphics/vulkan/VulkanTextureStage.cpp
@@ -1443,7 +1444,7 @@ if(USE_VULKAN AND ARX_HAVE_SDL2)
 		spirv_shader(psSimple Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SIMPLE_SHADER=1 NO_ALPHA_TEST=1)
 		spirv_shader(psCutout Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SIMPLE_SHADER=1)
 		spirv_shader(psMainSampleShading Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SAMPLE_SHADING=1 ${spirv_relief_defines})
-		# Also write the surface normal and reflectivity, for the screen-space reflections (not on Android)
+		# Also write the surface normal, reflectivity and light, for the reflections and shadows (not on Android)
 		spirv_shader(psMainSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SURFACE_OUTPUT=1)
 		spirv_shader(psWorldReliefSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 WORLD_RELIEF_SHADER=1 SURFACE_OUTPUT=1)
 		spirv_shader(psWorldIceSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 WORLD_RELIEF_SHADER=1 WORLD_ICE=1
@@ -1453,6 +1454,10 @@ if(USE_VULKAN AND ARX_HAVE_SDL2)
 		spirv_shader(psCutoutSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SIMPLE_SHADER=1 SURFACE_OUTPUT=1)
 		spirv_shader(psMainSampleShadingSurface Scene.hlsl psMain ps_6_0 SCENE_SET1=1 SAMPLE_SHADING=1 SURFACE_OUTPUT=1)
 		spirv_shader(psReflection Scene.hlsl psReflection ps_6_0)
+		spirv_shader(vsShadow Scene.hlsl vsShadow vs_6_0)
+		spirv_shader(psShadowCaster Scene.hlsl psShadowCaster ps_6_0)
+		spirv_shader(psShadow Scene.hlsl psShadow ps_6_0)
+		spirv_shader(psShadowMS Scene.hlsl psShadow ps_6_0 MSAA_DEPTH=1)
 		spirv_shader(psAmbientOcclusion Scene.hlsl psAmbientOcclusion ps_6_0)
 		spirv_shader(psAmbientOcclusionBlur Scene.hlsl psAmbientOcclusionBlur ps_6_0)
 		spirv_shader(psAmbientOcclusionBlurVertical Scene.hlsl psAmbientOcclusionBlur ps_6_0 BLUR_VERTICAL=1)

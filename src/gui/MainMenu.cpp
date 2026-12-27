@@ -1432,7 +1432,11 @@ private:
 			#endif
 		}
 		if(m_shadowsCycleText) {
-			m_shadowsCycleText->setEnabled(direct3D);
+			#ifdef __ANDROID__
+			m_shadowsCycleText->setEnabled(false); // See VulkanRenderer::supportsShadows()
+			#else
+			m_shadowsCycleText->setEnabled(direct3D || vulkan);
+			#endif
 		}
 		if(m_normalMapsCycleText) {
 			m_normalMapsCycleText->setEnabled(direct3D || vulkan);

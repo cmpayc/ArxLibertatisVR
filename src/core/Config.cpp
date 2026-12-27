@@ -107,7 +107,7 @@ constexpr const int
 	maxAnisotropicFiltering = Standalone ? 8 : 9001,
 	characterSmoothing = Standalone ? 1 : 2,
 	objectSmoothing = Standalone ? 1 : 2,
-	shadows = Standalone ? 2 : 3,
+	shadows = Standalone ? 0 : 3, // Not supported on Android
 	alphaCutoutAntialiasing = Standalone ? 0 : 2,
 	cinematicWidescreenMode = CinematicFadeEdges,
 	hudScaleFilter = UIFilterBilinear,

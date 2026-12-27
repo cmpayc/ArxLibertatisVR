@@ -1275,10 +1275,12 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 		colorUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
 	}
 
-	// The reflections need the surface target, the depth and a copy of the scene (see beginScene for the pass mode)
+	// The reflections and shadows need the surface target and the depth, the reflections also a copy of the scene
+	// (see beginScene for the pass mode)
 	bool reflections = reflectionsEnabled() && passMode == StereoPassDynamic;
 	bool ambientOcclusion = ambientOcclusionEnabled() && passMode == StereoPassDynamic;
-	bool sampledDepth = reflections || ambientOcclusion;
+	bool shadows = shadowsEnabled() && passMode == StereoPassDynamic;
+	bool sampledDepth = reflections || ambientOcclusion || shadows;
 	bool multisampled = (samples != VK_SAMPLE_COUNT_1_BIT);
 	if(reflections && !multisampled) {
 		colorUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -1296,7 +1298,7 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 
 	// Only desktop effects sample the scene stencil (see setSceneEffectsExcluded); otherwise keep depth/stencil transient
 	bool sampledStencil = false;
-	bool needStencil = ambientOcclusion
+	bool needStencil = ambientOcclusion || shadows
 	                   || (m_bloom && !mobileBloom
 	                       && (passMode == StereoPassOffscreen || passMode == StereoPassDynamic));
 	if(needStencil) {
@@ -1373,18 +1375,23 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 				                                       VK_IMAGE_ASPECT_COLOR_BIT, (size + Vec2i(1)) / Vec2i(2), VK_SAMPLE_COUNT_1_BIT);
 			}
 		}
+		// Targets that the scene shaders write next to the color, resolved like it
+		auto createSurfaceTarget = [&](ImageTarget & target, ImageTarget & resolved, VkFormat format) {
+			VkImageUsageFlags usage = multisampled ? (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+			                                          | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) : sampledColor;
+			return createImageTarget(target, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, size, samples, layers)
+			       && (!multisampled || createImageTarget(resolved, format, sampledColor, VK_IMAGE_ASPECT_COLOR_BIT,
+			                                              size, VK_SAMPLE_COUNT_1_BIT, layers));
+		};
+		if(reflections || shadows) {
+			created = created && createSurfaceTarget(m_sceneSurface, m_sceneSurfaceResolved, SurfaceFormat);
+		}
+		if(shadows) {
+			created = created && createSurfaceTarget(m_sceneShading, m_sceneShadingResolved, ShadingFormat);
+		}
 		if(reflections) {
 			// Rough surfaces use at most the third level, see psReflection
 			m_reflectionColorLevels = std::min(vulkanMipLevels(uint32_t(size.x), uint32_t(size.y)), uint32_t(3));
-			created = created && createImageTarget(m_sceneSurface, SurfaceFormat,
-			                                       multisampled ? (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-			                                                       | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)
-			                                                    : sampledColor,
-			                                       VK_IMAGE_ASPECT_COLOR_BIT, size, samples, layers);
-			if(multisampled) {
-				created = created && createImageTarget(m_sceneSurfaceResolved, SurfaceFormat, sampledColor,
-				                                       VK_IMAGE_ASPECT_COLOR_BIT, size, VK_SAMPLE_COUNT_1_BIT, layers);
-			}
 			created = created && createImageTarget(m_reflectionColor, m_colorFormat,
 			                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
 			                                       | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
@@ -1394,9 +1401,11 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 		if(!created) {
 			// Draw the scene without these effects instead of not at all
 			LogError << "Failed to create " << size.x << "x" << size.y
-			         << " Vulkan effect targets, disabling ambient occlusion and reflections";
+			         << " Vulkan effect targets, disabling ambient occlusion, reflections and shadows";
 			m_ambientOcclusionSupported = false;
 			m_reflectionsSupported = false;
+			m_shadowQuality = 0;
+			releaseShadowMaps();
 			return createSceneTargets(size, samples, multiview, passMode, foveated, subsampled);
 		}
 	}
@@ -1478,6 +1487,8 @@ void VulkanRenderer::releaseSceneTargets() {
 	releaseImageTarget(m_sceneSurface);
 	releaseImageTarget(m_sceneSurfaceResolved);
 	releaseImageTarget(m_sceneDepthResolved);
+	releaseImageTarget(m_sceneShading);
+	releaseImageTarget(m_sceneShadingResolved);
 	releaseImageTarget(m_reflectionColor);
 	for(ImageTarget & target : m_aoTargets) {
 		releaseImageTarget(target);
@@ -1569,8 +1580,8 @@ void VulkanRenderer::beginScene() {
 				                        std::max<s32>(s32(float(m_stereoSize.y) * m_sceneScale + 0.5f), 1));
 			}
 			size = m_stereoEyeSize;
-			// These need the depth, and the reflections a second color target, which only the dynamic pass has
-			if(supportsRenderPass2() && !reflectionsEnabled() && !ambientOcclusionEnabled()) {
+			// These need the depth and most of them more color targets, which only the dynamic pass has
+			if(supportsRenderPass2() && !surfaceNeeded() && !ambientOcclusionEnabled()) {
 				passMode = StereoPassOffscreen;
 				bool canDirect = m_stereoDirectMultiview && m_stereoDirectEyes[0] != VK_NULL_HANDLE
 				                 && !m_bloom && m_sceneScale >= 1.f;
@@ -1609,14 +1620,15 @@ void VulkanRenderer::beginScene() {
 			                        std::max<s32>(s32(float(eye.y) * m_sceneScale + 0.5f), 1));
 			size = Vec2i(m_stereoEyeSize.x * s32(m_stereoViews.size()), m_stereoEyeSize.y);
 		}
-	} else if(m_sceneScale >= 1.f && !m_bloom && m_colorGrading == 0 && !reflectionsEnabled()
+	} else if(m_sceneScale >= 1.f && !m_bloom && m_colorGrading == 0 && !surfaceNeeded()
 	          && !ambientOcclusionEnabled()) {
 		// The scene has its own targets for the render scale and the effects applied after it
 		return;
 	}
 	if(size != m_sceneSize || samples != m_sceneSamples || multiview != m_sceneMultiview
 	   || passMode != m_scenePassMode || foveated != m_sceneFoveated || subsampled != m_sceneSubsampled
-	   || bool(m_bloomTargets[0].image) != m_bloom || bool(m_sceneSurface.image) != reflectionsEnabled()
+	   || bool(m_bloomTargets[0].image) != m_bloom || bool(m_sceneSurface.image) != surfaceNeeded()
+	   || bool(m_reflectionColor.image) != reflectionsEnabled() || bool(m_sceneShading.image) != shadowsEnabled()
 	   || bool(m_aoTargets[0].image) != ambientOcclusionEnabled()
 	   || canUseMobileBloom(multiview) != m_sceneMobileBloom) {
 		if(!createSceneTargets(size, samples, multiview, passMode, foveated, subsampled)) {
@@ -1640,6 +1652,7 @@ void VulkanRenderer::beginScene() {
 
 	m_inScene = true;
 	m_scenePassStarted = false;
+	m_shadowCasters.clear();
 	// No pixels without effects yet (see setSceneEffectsExcluded)
 	m_pendingClear[TargetScene].stencil = true;
 	m_pendingClear[TargetScene].stencilValue = 0;
@@ -1667,6 +1680,7 @@ void VulkanRenderer::endScene() {
 
 	ImageTarget & scene = m_sceneResolved.image ? m_sceneResolved : m_sceneColor;
 
+	renderShadows(scene);
 	renderAmbientOcclusion(scene);
 	renderReflections(scene);
 
@@ -2066,13 +2080,14 @@ void VulkanRenderer::beginRendering() {
 	bool resolve = (m_inScene || output) && resolveTarget.image;
 	bool surface = m_inScene && m_sceneSurface.image;
 	bool resolveSurface = surface && m_sceneSurfaceResolved.image;
+	bool shading = surface && m_sceneShading.image;
 	bool resolveDepth = m_inScene && m_sceneDepthResolved.image;
 
 	VkImageLayout colorOldLayout = colorTarget.layout;
 	VkImageLayout depthOldLayout = depthTarget.layout;
 
 	// Batch layout transitions and cross-frame WAW/RAW barriers for single-buffered attachments
-	VkImageMemoryBarrier barriers[6];
+	VkImageMemoryBarrier barriers[8];
 	uint32_t barrierCount = 0;
 	VkPipelineStageFlags srcStage = 0;
 	VkPipelineStageFlags dstStage = 0;
@@ -2108,6 +2123,12 @@ void VulkanRenderer::beginRendering() {
 	if(resolveSurface) {
 		addTransition(m_sceneSurfaceResolved, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
 	}
+	if(shading) {
+		addTransition(m_sceneShading, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+	}
+	if(shading && resolveSurface) {
+		addTransition(m_sceneShadingResolved, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+	}
 	if(resolveDepth) {
 		addTransition(m_sceneDepthResolved, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
 		              VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
@@ -2129,11 +2150,12 @@ void VulkanRenderer::beginRendering() {
 	// The multisampled scene is resolved in-pass and never resumed; output color can be resumed after captureHeldPanel
 	bool colorTransient = m_inScene && resolve;
 	// Scene depth without bloom and UI depth are transient (never stored); never LOAD_OP_LOAD a discarded target
-	// Reflections and ambient occlusion read the depth, with MSAA the resolved one
+	// Reflections, shadows and ambient occlusion read the depth, with MSAA the resolved one
 	bool storeSceneDepth = hasSceneStencilView() || (m_sceneDepthViews[0] && !resolveDepth);
 	bool depthTransient = (m_inScene && !storeSceneDepth) || output;
 
-	VkRenderingAttachmentInfoKHR colors[2] = {
+	VkRenderingAttachmentInfoKHR colors[3] = {
+		{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR },
 		{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR },
 		{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR }
 	};
@@ -2173,6 +2195,11 @@ void VulkanRenderer::beginRendering() {
 			attachment.resolveImageView = m_sceneSurfaceResolved.view;
 			attachment.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		}
+		if(shading) {
+			colors[2] = attachment;
+			colors[2].imageView = m_sceneShading.view;
+			colors[2].resolveImageView = m_sceneShadingResolved.view;
+		}
 	}
 
 	VkRenderingAttachmentInfoKHR depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
@@ -2205,7 +2232,7 @@ void VulkanRenderer::beginRendering() {
 	// Per Vulkan spec, layerCount must be 1 when viewMask is non-zero
 	info.layerCount = 1;
 	info.viewMask = (m_inScene && m_sceneMultiview) ? 0x3u : 0u;
-	info.colorAttachmentCount = surface ? 2 : 1;
+	info.colorAttachmentCount = shading ? 3 : surface ? 2 : 1;
 	info.pColorAttachments = colors;
 	info.pDepthAttachment = &depth;
 	info.pStencilAttachment = &stencil;

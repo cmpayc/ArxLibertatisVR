@@ -66,8 +66,11 @@ const uint32_t GradingConstantsBinding = 64 + 5; // PS b5
 const uint32_t ReflectionConstantsBinding = 64 + 7; // PS b7
 const uint32_t SourceBinding = 64 + 16; // PS t0
 const uint32_t BloomSourceBinding = 64 + 16 + 1; // PS t1
-const uint32_t ReflectionColorBinding = 64 + 16 + 2; // PS t2
+const uint32_t ThirdSourceBinding = 64 + 16 + 2; // PS t2
 const uint32_t SceneMaskBinding = 64 + 16 + 4; // PS t4
+const uint32_t ShadowWorldMapsBinding = 64 + 16 + 5; // PS t5
+const uint32_t ShadowModelMapsBinding = 64 + 16 + 6; // PS t6
+const uint32_t ShadowSamplerBinding = 64 + 48 + 3; // PS s3
 const uint32_t SamplerBinding = 64 + 48; // PS s0
 
 struct BlitConstants {
@@ -201,7 +204,7 @@ GradingConstants makeGradingConstants(size_t presetIndex, const Vec2i & size, bo
 
 bool VulkanRenderer::createPostLayout(PostLayout & layout, uint32_t constantsBinding, bool sceneMask,
                                       bool inputAttachment, uint32_t secondConstantsBinding, bool secondSource,
-                                      bool reflections) {
+                                      bool reflections, bool shadows) {
 
 	arx_assert(!secondConstantsBinding || (constantsBinding && secondConstantsBinding > constantsBinding));
 
@@ -227,8 +230,13 @@ bool VulkanRenderer::createPostLayout(PostLayout & layout, uint32_t constantsBin
 	if(secondSource) {
 		addBinding(BloomSourceBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
 	}
-	if(reflections) {
-		addBinding(ReflectionColorBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
+	if(reflections || shadows) {
+		addBinding(ThirdSourceBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
+	}
+	if(shadows) {
+		addBinding(ShadowWorldMapsBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
+		addBinding(ShadowModelMapsBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
+		addBinding(ShadowSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
 	}
 	if(sceneMask) {
 		addBinding(SceneMaskBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -257,6 +265,7 @@ bool VulkanRenderer::createPostLayout(PostLayout & layout, uint32_t constantsBin
 	layout.inputAttachment = inputAttachment;
 	layout.secondSource = secondSource;
 	layout.reflections = reflections;
+	layout.shadows = shadows;
 
 	return true;
 }
@@ -323,8 +332,8 @@ bool VulkanRenderer::createPostProcessResources() {
 	m_aoApplyLayout.multiply = true;
 
 	/*
-	 * Ambient occlusion and screen-space reflections, not on Android: the second color target and the stored depth do not fit the scene pass
-	 * for tiled GPUs (see StereoPassMode)
+	 * Ambient occlusion, screen-space reflections and shadows, not on Android: the additional color targets and the
+	 * stored depth do not fit the scene pass for tiled GPUs (see StereoPassMode)
 	 */
 	m_ambientOcclusionSupported = false;
 	m_reflectionsSupported = false;
@@ -368,6 +377,10 @@ bool VulkanRenderer::createPostProcessResources() {
 		LogWarning << "Reflections are not supported by this Vulkan device";
 	}
 	#endif
+
+	if(!createShadowResources()) {
+		return false;
+	}
 
 	// The bloom is added up in a format with more range than the scene, like R11G11B10 in Direct3D 11
 	m_bloomFormat = VK_FORMAT_UNDEFINED;
@@ -434,6 +447,7 @@ void VulkanRenderer::releasePostProcessResources() {
 	releasePostLayout(m_gradingLayout);
 	releasePostLayout(m_gradingBloomLayout);
 	releasePostLayout(m_gradingSubpassLayout);
+	releaseShadowResources();
 	releasePostLayout(m_reflectionLayout);
 	releasePostLayout(m_aoLayout);
 	releasePostLayout(m_aoBlurLayout);
@@ -652,8 +666,18 @@ bool VulkanRenderer::drawPostPass(VkPipeline pipeline, const PostLayout & layout
 	if(layout.secondSource) {
 		addWrite(BloomSourceBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &secondImage);
 	}
-	if(layout.reflections) {
-		addWrite(ReflectionColorBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &thirdImage);
+	VkDescriptorImageInfo shadowMaps[2] = {
+		{ VK_NULL_HANDLE, m_shadowWorldMaps.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL },
+		{ VK_NULL_HANDLE, m_shadowModelMaps.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }
+	};
+	VkDescriptorImageInfo shadowSampler = { m_shadowSampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED };
+	if(layout.shadows) {
+		addWrite(ShadowWorldMapsBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &shadowMaps[0]);
+		addWrite(ShadowModelMapsBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &shadowMaps[1]);
+		addWrite(ShadowSamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, nullptr, &shadowSampler);
+	}
+	if(layout.reflections || layout.shadows) {
+		addWrite(ThirdSourceBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &thirdImage);
 	}
 	if(layout.sceneMask) {
 		addWrite(SceneMaskBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &mask);
@@ -2300,6 +2324,7 @@ bool VulkanRenderer::finishStereoScene() {
 
 	ImageTarget & scene = m_sceneResolved.image ? m_sceneResolved : m_sceneColor;
 
+	renderShadows(scene);
 	renderAmbientOcclusion(scene);
 	renderReflections(scene);
 

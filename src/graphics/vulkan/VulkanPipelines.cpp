@@ -189,7 +189,8 @@ struct PipelineState {
 	bool foveated = false; //!< Stereo VkRenderPass2 has an FDM attachment
 	bool preserveAlpha = false; //!< Mask out alpha writes so scene alpha acts as a bloom exclusion mask
 	bool clearAlpha = false; //!< Output alpha 0 instead, with the full write mask (see prepareDraw())
-	bool surface = false; //!< Also write the surface normal and reflectivity of the scene, for the reflections
+	bool surface = false; //!< Also write the surface normal and reflectivity of the scene, see surfaceNeeded()
+	bool shading = false; //!< Also write the light at the surface, for the shadows (only with surface)
 
 	uint64_t key() const {
 		return uint64_t(vertexType) | (uint64_t(topology) << 2) | (uint64_t(blendSrc) << 5)
@@ -200,7 +201,8 @@ struct PipelineState {
 		       | (uint64_t(shaderVariant & 3) << 29) | (uint64_t(multiview) << 31)
 		       | (uint64_t(stereoPassMode) << 32) | (uint64_t(foveated) << 34)
 		       | (uint64_t(preserveAlpha) << 35) | (uint64_t(clearAlpha) << 36)
-		       | (uint64_t(shaderVariant >> 2) << 37) | (uint64_t(surface) << 38);
+		       | (uint64_t(shaderVariant >> 2) << 37) | (uint64_t(surface) << 38)
+		       | (uint64_t(shading) << 39);
 	}
 
 	static PipelineState fromKey(uint64_t key) {
@@ -226,6 +228,7 @@ struct PipelineState {
 		state.preserveAlpha = ((key >> 35) & 1) != 0;
 		state.clearAlpha = ((key >> 36) & 1) != 0;
 		state.surface = ((key >> 38) & 1) != 0;
+		state.shading = ((key >> 39) & 1) != 0;
 		return state;
 	}
 
@@ -768,7 +771,7 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		depthStencil.front = depthStencil.back = mark;
 	}
 
-	VkPipelineColorBlendAttachmentState blends[2] = {};
+	VkPipelineColorBlendAttachmentState blends[3] = {};
 	VkPipelineColorBlendAttachmentState & blend = blends[0];
 	blend.blendEnable = (state.blendSrc != BlendOne || state.blendDst != BlendZero) ? VK_TRUE : VK_FALSE;
 	blend.srcColorBlendFactor = arxToVkBlendFactor[state.blendSrc];
@@ -803,8 +806,13 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 	surfaceBlend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT
 	                              | VK_COLOR_COMPONENT_A_BIT;
 
+	// The light at the surface is replaced by opaque draws in the same way
+	blends[2] = surfaceBlend;
+	arx_assert(state.surface || !state.shading);
+	const uint32_t colorAttachments = state.shading ? 3 : state.surface ? 2 : 1;
+
 	VkPipelineColorBlendStateCreateInfo colorBlend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
-	colorBlend.attachmentCount = state.surface ? 2 : 1;
+	colorBlend.attachmentCount = colorAttachments;
 	colorBlend.pAttachments = blends;
 
 	const VkDynamicState dynamicStates[] = {
@@ -818,8 +826,8 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 
 	VkPipelineRenderingCreateInfoKHR rendering = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
 	rendering.viewMask = state.multiview ? 0x3u : 0u;
-	const VkFormat colorFormats[2] = { m_colorFormat, SurfaceFormat };
-	rendering.colorAttachmentCount = state.surface ? 2 : 1;
+	const VkFormat colorFormats[3] = { m_colorFormat, SurfaceFormat, ShadingFormat };
+	rendering.colorAttachmentCount = colorAttachments;
 	rendering.pColorAttachmentFormats = colorFormats;
 	rendering.depthAttachmentFormat = m_depthFormat;
 	rendering.stencilAttachmentFormat = m_depthFormat;
@@ -961,6 +969,8 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	bool opaqueWorld = (type == VertexWorld && !m_state.isBlendEnabled());
 
 	bool surface = m_inScene && m_sceneSurface.image;
+	bool shading = surface && m_sceneShading.image;
+	bool reflective = surface && m_reflectionColor.image;
 
 	// Material of the main texture, same as the Direct3D 11 backend (without the model tessellation)
 	if(stage0Texture) {
@@ -996,7 +1006,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			}
 		}
 
-		if(surface && opaqueWorld) {
+		if(reflective && opaqueWorld) {
 			psConstants.surface[0] = material.reflectivity;
 		}
 
@@ -1020,7 +1030,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		psConstants.specular[0] = WaterMaterial.strength * m_specularStrength * SpecularScale;
 		psConstants.specular[1] = WaterMaterial.exponent;
 		psConstants.specular[2] = WaterMaterial.metallic;
-		psConstants.surface[0] = surface ? WaterMaterial.reflectivity : 0.f;
+		psConstants.surface[0] = reflective ? WaterMaterial.reflectivity : 0.f;
 		psConstants.surface[2] = 1.f;
 	}
 
@@ -1068,6 +1078,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	}
 	state.multiview = multiview;
 	state.surface = surface;
+	state.shading = shading;
 	if(m_inScene && m_activeStereoRenderPass != VK_NULL_HANDLE) {
 		state.stereoPassMode = uint8_t(m_scenePassMode);
 		state.foveated = m_activeStereoFoveated;
@@ -1082,7 +1093,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	                  && psConstants.stages[0][3] == 0
 	                  && psConstants.specular[0] == 0.f
 	                  && psConstants.surface[0] == 0.f
-	                  && !(m_pixelLighting && opaqueWorld));
+	                  && !((m_pixelLighting || shading) && opaqueWorld));
 	bool useWorldRelief = (!useSimple && noSpecialEffects
 	                       && type == VertexWorld && alphaTest == TestNone);
 	bool useWorldIce = (noSpecialEffectsButIce && psConstants.effect[2] > 0.f

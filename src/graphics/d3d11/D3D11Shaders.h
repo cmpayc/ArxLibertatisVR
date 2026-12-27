@@ -164,7 +164,9 @@ struct PSOutput {
 	float4 surface : SV_Target2; // xy = encoded normal, z = reflectivity, w = 1 to replace the old value
 	float4 shading : SV_Target3; // x = brightness of the light at the surface, y = 1 if shadows can darken it, w = 1 to replace
 	#elif defined(SURFACE_OUTPUT)
-	float4 surface : SV_Target1; // Like SV_Target2 of Direct3D 11, only while the reflections are enabled
+	// Like SV_Target2 and SV_Target3 of Direct3D 11, only while the reflections or the shadows are enabled
+	float4 surface : SV_Target1;
+	float4 shading : SV_Target2;
 	#endif
 };
 
@@ -601,7 +603,7 @@ PSOutput psMain(PSInput input
 	}
 	// The light that reaches the surface, which the dynamic shadows take away from
 	float3 surfaceLight = saturate(color.rgb);
-	#ifndef __spirv__
+	#if !defined(__spirv__) || defined(SURFACE_OUTPUT)
 	float incidentLight = dot(surfaceLight, float3(0.299, 0.587, 0.114));
 	#endif
 	float4 texel0 = float4(1, 1, 1, 1);
@@ -732,8 +734,6 @@ PSOutput psMain(PSInput input
 	// (surfaces without a normal get any valid one)
 	float3 surfaceNormal = (normalLength > 0.01) ? normal : float3(0, -1, 0);
 	o.surface = float4(encodeNormal(surfaceNormal), reflectivity, (surfaceParams.y == 0 || reflectivity > 0) ? 1 : 0);
-	#endif
-	#ifndef __spirv__
 	// Lit opaque world surfaces receive shadows, but not water, which has no normal of its own, or glowing lava.
 	// Models do not: their shadow map depth is too coarse for their curved surfaces, which flickered.
 	bool receiver = normalLength > 0.01 && !water && !lava && surfaceParams.w == 0;
@@ -1471,7 +1471,7 @@ void shadowVisibility(float3 offset, float3 tangent, float3 bitangent, float rad
 float4 psShadow(float4 position : SV_Position) : SV_Target {
 
 	int2 pixel = int2(position.xy);
-	float depth = shadowDepth.Load(int3(pixel, 0));
+	float depth = PROJECTION_DEPTH(shadowDepth.Load(int3(pixel, 0)));
 	float4 shading = shadowShading.Load(int3(pixel, 0));
 	// The book held in VR: the shading under it is the one of the surface behind it
 	if(depth >= 0.99999 || shading.y < 0.5 || sceneMasked(pixel)) {
@@ -1722,6 +1722,8 @@ PSOutput psMain(PSInput input) {
 	#ifdef SURFACE_OUTPUT
 	// Not reflective, but opaque draws cover reflective surfaces
 	o.surface = float4(0.5, 0.5, 0, (surfaceParams.y == 0) ? 1 : 0);
+	// World surfaces that receive shadows use the other shaders
+	o.shading = float4(0, 0, 0, (surfaceParams.y == 0) ? 1 : 0);
 	#endif
 	return o;
 }
@@ -1861,6 +1863,10 @@ PSOutput psMain(PSInput input) {
 		specular *= half_t(specularParams.x);
 		color.rgb = saturate(color.rgb + dynamicLight);
 	}
+	#ifdef SURFACE_OUTPUT
+	// The light that reaches the surface, which the dynamic shadows take away from
+	float incidentLight = dot(saturate(float3(color.rgb)), float3(0.299, 0.587, 0.114));
+	#endif
 
 	half4_t texel0 = half4_t(1, 1, 1, 1);
 	[branch] if(stages[0].z != 0) {
@@ -1927,6 +1933,7 @@ PSOutput psMain(PSInput input) {
 	#ifdef SURFACE_OUTPUT
 	float3 surfaceNormal = (normalLength > 0.01) ? normal : float3(0, -1, 0);
 	o.surface = float4(encodeNormal(surfaceNormal), reflectivity, (surfaceParams.y == 0 || reflectivity > 0) ? 1 : 0);
+	o.shading = float4(incidentLight, (normalLength > 0.01) ? 1 : 0, 0, (surfaceParams.y == 0) ? 1 : 0);
 	#endif
 	return o;
 }
