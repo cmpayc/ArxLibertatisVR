@@ -170,7 +170,7 @@ constexpr const bool
 	vrNpcContact = true,
 	vrImprovedRuneDrawing = false,
 	vrPointerMode = true,
-	vrWeaponAutoHold = !Standalone,
+	vrWeaponAutoHold = true,
 	vrFoveationDynamic = true;
 
 #ifdef ARX_DEBUG
@@ -190,7 +190,7 @@ constexpr const float
 	bloom = 0.3f,
 	normalMaps = 0.3f,
 	parallaxMapping = 0.5f,
-	specular = 0.5f,
+	specular = Standalone ? 0.3f : 0.5f,
 	reflections = Standalone ? 0.f : 0.75f,
 	hudScale = 0.5f,
 	bookScale = 1.f,
@@ -395,7 +395,8 @@ constexpr const std::string_view
 	vrBodyRadius = "body_radius",
 	vrThrowStrength = "throw_strength",
 	vrPointerMode = "pointer_mode",
-	vrWeaponAutoHold = "weapon_auto_hold",
+	// The first Android version with this setting had it off by default and saved that: do not use the old value
+	vrWeaponAutoHold = Standalone ? "mobile_weapon_auto_hold" : "weapon_auto_hold",
 	vrShowHud = "show_hud",
 	vrDebugRay = "debug_ray",
 	vrShowPerf = "show_perf",
