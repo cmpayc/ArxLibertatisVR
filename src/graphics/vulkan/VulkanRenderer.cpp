@@ -1100,7 +1100,7 @@ void VulkanRenderer::releaseSwapchain() {
 
 bool VulkanRenderer::createImageTarget(ImageTarget & target, VkFormat format, VkImageUsageFlags usage,
                                        VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples,
-                                       uint32_t layers, VkImageCreateFlags flags) {
+                                       uint32_t layers, VkImageCreateFlags flags, uint32_t levels) {
 
 	arx_assert(layers == 1 || layers == 2);
 
@@ -1109,7 +1109,7 @@ bool VulkanRenderer::createImageTarget(ImageTarget & target, VkFormat format, Vk
 	image.imageType = VK_IMAGE_TYPE_2D;
 	image.format = format;
 	image.extent = { uint32_t(size.x), uint32_t(size.y), 1 };
-	image.mipLevels = 1;
+	image.mipLevels = levels;
 	image.arrayLayers = layers;
 	image.samples = samples;
 	image.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1136,7 +1136,7 @@ bool VulkanRenderer::createImageTarget(ImageTarget & target, VkFormat format, Vk
 	view.image = target.image;
 	view.viewType = (layers > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
 	view.format = format;
-	view.subresourceRange = { aspect, 0, 1, 0, layers };
+	view.subresourceRange = { aspect, 0, levels, 0, layers };
 	// The handle is undefined after a failure, it must not reach the deferred destruction in releaseImageTarget()
 	if(!checkVk(vkCreateImageView(m_device, &view, nullptr, &target.view), "vkCreateImageView")) {
 		target.view = VK_NULL_HANDLE;
@@ -1275,7 +1275,15 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 		colorUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
 	}
 
-	VkImageUsageFlags resolvedUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	// The reflections need the surface target, the depth and a copy of the scene (see beginScene for the pass mode)
+	bool reflections = reflectionsEnabled() && passMode == StereoPassDynamic;
+	bool multisampled = (samples != VK_SAMPLE_COUNT_1_BIT);
+	if(reflections && !multisampled) {
+		colorUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	}
+
+	VkImageUsageFlags resolvedUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+	                                  | (reflections ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0);
 	if(passMode == StereoPassDirectGrading) {
 		resolvedUsage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
 	} else {
@@ -1292,8 +1300,8 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 		sampledStencil = (depthProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
 	}
 	VkImageUsageFlags depthUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-	                               | (sampledStencil ? VK_IMAGE_USAGE_SAMPLED_BIT
-	                                                 : VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
+	                               | ((sampledStencil || (reflections && !multisampled))
+	                                  ? VK_IMAGE_USAGE_SAMPLED_BIT : VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
 	if((needColor
 	    && !createImageTarget(m_sceneColor, m_colorFormat, colorUsage, VK_IMAGE_ASPECT_COLOR_BIT, size, samples,
 	                          layers, createFlags))
@@ -1333,6 +1341,46 @@ bool VulkanRenderer::createSceneTargets(const Vec2i & size, VkSampleCountFlagBit
 	if(m_bloom && !mobileBloom && (passMode == StereoPassOffscreen || passMode == StereoPassDynamic)
 	   && !hasSceneStencilView()) {
 		LogWarning << "Vulkan scene stencil cannot be sampled: the held book gets the effects";
+	}
+
+	if(reflections) {
+		const VkImageAspectFlags depthAspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+		const VkImageUsageFlags sampledColor = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+		// Rough surfaces use at most the third level, see psReflection
+		m_reflectionColorLevels = std::min(vulkanMipLevels(uint32_t(size.x), uint32_t(size.y)), uint32_t(3));
+		bool created = createImageTarget(m_sceneSurface, SurfaceFormat,
+		                                 multisampled ? (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+		                                                 | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) : sampledColor,
+		                                 VK_IMAGE_ASPECT_COLOR_BIT, size, samples, layers);
+		if(created && multisampled) {
+			created = createImageTarget(m_sceneSurfaceResolved, SurfaceFormat, sampledColor, VK_IMAGE_ASPECT_COLOR_BIT,
+			                            size, VK_SAMPLE_COUNT_1_BIT, layers)
+			          && createImageTarget(m_sceneDepthResolved, m_depthFormat,
+			                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+			                               depthAspect, size, VK_SAMPLE_COUNT_1_BIT, layers);
+		}
+		created = created && createImageTarget(m_reflectionColor, m_colorFormat,
+		                                       VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT
+		                                       | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+		                                       VK_IMAGE_ASPECT_COLOR_BIT, size, VK_SAMPLE_COUNT_1_BIT, 1, 0,
+		                                       m_reflectionColorLevels);
+		for(uint32_t i = 0; created && i < layers; i++) {
+			VkImageViewCreateInfo view = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+			view.image = multisampled ? m_sceneDepthResolved.image : m_sceneDepth.image;
+			view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+			view.format = m_depthFormat;
+			view.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, i, 1 };
+			if(vkCreateImageView(m_device, &view, nullptr, &m_sceneDepthViews[i]) != VK_SUCCESS) {
+				m_sceneDepthViews[i] = VK_NULL_HANDLE;
+				created = false;
+			}
+		}
+		if(!created) {
+			// Draw the scene without reflections instead of not at all
+			LogError << "Failed to create " << size.x << "x" << size.y << " Vulkan reflection targets, disabling reflections";
+			m_reflectionsSupported = false;
+			return createSceneTargets(size, samples, multiview, passMode, foveated, subsampled);
+		}
 	}
 
 	// Bloom chain: 4 quarter-res multiview levels on Android, or 6 half-res 2D levels on desktop
@@ -1395,19 +1443,25 @@ void VulkanRenderer::releaseSceneTargets() {
 	// Destroy framebuffers referencing scene views before destroying the views themselves
 	releaseStereoFramebuffers(true);
 
-	for(VkImageView & view : m_sceneStencilViews) {
-		if(view) {
+	for(VkImageView * view : { &m_sceneStencilViews[0], &m_sceneStencilViews[1],
+	                           &m_sceneDepthViews[0], &m_sceneDepthViews[1] }) {
+		if(*view) {
 			VkDevice device = m_device;
-			VkImageView handle = view;
+			VkImageView handle = *view;
 			deferRelease([device, handle]() {
 				vkDestroyImageView(device, handle, nullptr);
 			});
-			view = VK_NULL_HANDLE;
+			*view = VK_NULL_HANDLE;
 		}
 	}
 	releaseImageTarget(m_sceneColor);
 	releaseImageTarget(m_sceneDepth);
 	releaseImageTarget(m_sceneResolved);
+	releaseImageTarget(m_sceneSurface);
+	releaseImageTarget(m_sceneSurfaceResolved);
+	releaseImageTarget(m_sceneDepthResolved);
+	releaseImageTarget(m_reflectionColor);
+	m_reflectionColorLevels = 0;
 	for(ImageTarget & target : m_bloomTargets) {
 		releaseImageTarget(target);
 	}
@@ -1494,7 +1548,8 @@ void VulkanRenderer::beginScene() {
 				                        std::max<s32>(s32(float(m_stereoSize.y) * m_sceneScale + 0.5f), 1));
 			}
 			size = m_stereoEyeSize;
-			if(supportsRenderPass2()) {
+			// The reflections need a second color target and the depth, which only the dynamic pass has
+			if(supportsRenderPass2() && !reflectionsEnabled()) {
 				passMode = StereoPassOffscreen;
 				bool canDirect = m_stereoDirectMultiview && m_stereoDirectEyes[0] != VK_NULL_HANDLE
 				                 && !m_bloom && m_sceneScale >= 1.f;
@@ -1533,13 +1588,14 @@ void VulkanRenderer::beginScene() {
 			                        std::max<s32>(s32(float(eye.y) * m_sceneScale + 0.5f), 1));
 			size = Vec2i(m_stereoEyeSize.x * s32(m_stereoViews.size()), m_stereoEyeSize.y);
 		}
-	} else if(m_sceneScale >= 1.f && !m_bloom && m_colorGrading == 0) {
+	} else if(m_sceneScale >= 1.f && !m_bloom && m_colorGrading == 0 && !reflectionsEnabled()) {
 		// The scene has its own targets for the render scale and the effects applied after it
 		return;
 	}
 	if(size != m_sceneSize || samples != m_sceneSamples || multiview != m_sceneMultiview
 	   || passMode != m_scenePassMode || foveated != m_sceneFoveated || subsampled != m_sceneSubsampled
-	   || bool(m_bloomTargets[0].image) != m_bloom || canUseMobileBloom(multiview) != m_sceneMobileBloom) {
+	   || bool(m_bloomTargets[0].image) != m_bloom || bool(m_sceneSurface.image) != reflectionsEnabled()
+	   || canUseMobileBloom(multiview) != m_sceneMobileBloom) {
 		if(!createSceneTargets(size, samples, multiview, passMode, foveated, subsampled)) {
 			// Fall back to non-subsampled offscreen targets if direct / subsampled creation failed
 			if(passMode == StereoPassDirectResolve || passMode == StereoPassDirectGrading) {
@@ -1587,6 +1643,8 @@ void VulkanRenderer::endScene() {
 	invalidateBoundState();
 
 	ImageTarget & scene = m_sceneResolved.image ? m_sceneResolved : m_sceneColor;
+
+	renderReflections(scene);
 
 	if(m_bloom) {
 		renderBloom(scene);
@@ -1968,12 +2026,14 @@ void VulkanRenderer::beginRendering() {
 	ImageTarget & resolveTarget = m_inScene ? m_sceneResolved : m_outputResolved;
 	Vec2i size = m_inScene ? m_sceneSize : output ? m_outputSize : m_size;
 	bool resolve = (m_inScene || output) && resolveTarget.image;
+	bool surface = m_inScene && m_sceneSurface.image;
+	bool resolveSurface = surface && m_sceneSurfaceResolved.image;
 
 	VkImageLayout colorOldLayout = colorTarget.layout;
 	VkImageLayout depthOldLayout = depthTarget.layout;
 
 	// Batch layout transitions and cross-frame WAW/RAW barriers for single-buffered attachments
-	VkImageMemoryBarrier barriers[3];
+	VkImageMemoryBarrier barriers[6];
 	uint32_t barrierCount = 0;
 	VkPipelineStageFlags srcStage = 0;
 	VkPipelineStageFlags dstStage = 0;
@@ -2003,6 +2063,17 @@ void VulkanRenderer::beginRendering() {
 	if(resolve) {
 		addTransition(resolveTarget, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
 	}
+	if(surface) {
+		addTransition(m_sceneSurface, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+	}
+	if(resolveSurface) {
+		addTransition(m_sceneSurfaceResolved, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+		addTransition(m_sceneDepthResolved, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		              VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+		// Resolves are color attachment writes, also for depth
+		dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		barriers[barrierCount - 1].dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	}
 	if(barrierCount > 0) {
 		if(srcStage != VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) {
 			srcStage &= ~VkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
@@ -2017,9 +2088,14 @@ void VulkanRenderer::beginRendering() {
 	// The multisampled scene is resolved in-pass and never resumed; output color can be resumed after captureHeldPanel
 	bool colorTransient = m_inScene && resolve;
 	// Scene depth without bloom and UI depth are transient (never stored); never LOAD_OP_LOAD a discarded target
-	bool depthTransient = (m_inScene && !hasSceneStencilView()) || output;
+	// Reflections read the depth, with MSAA the resolved one
+	bool depthTransient = (m_inScene && !hasSceneStencilView() && !(surface && !resolveSurface)) || output;
 
-	VkRenderingAttachmentInfoKHR color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+	VkRenderingAttachmentInfoKHR colors[2] = {
+		{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR },
+		{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR }
+	};
+	VkRenderingAttachmentInfoKHR & color = colors[0];
 	color.imageView = colorTarget.view;
 	color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	if(pending.color) {
@@ -2043,6 +2119,19 @@ void VulkanRenderer::beginRendering() {
 		color.resolveImageView = resolveTarget.view;
 		color.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 	}
+	if(surface) {
+		// The scene is a single pass, nothing is reflective yet
+		VkRenderingAttachmentInfoKHR & attachment = colors[1];
+		attachment.imageView = m_sceneSurface.view;
+		attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		attachment.storeOp = resolveSurface ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+		if(resolveSurface) {
+			attachment.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+			attachment.resolveImageView = m_sceneSurfaceResolved.view;
+			attachment.resolveImageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		}
+	}
 
 	VkRenderingAttachmentInfoKHR depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
 	depth.imageView = depthTarget.view;
@@ -2060,6 +2149,13 @@ void VulkanRenderer::beginRendering() {
 		depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
 	}
 
+	if(resolveSurface) {
+		// The only mode that is always supported. Resolving the stencil as well does not need independent resolves.
+		depth.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+		depth.resolveImageView = m_sceneDepthResolved.view;
+		depth.resolveImageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	}
+
 	VkRenderingAttachmentInfoKHR stencil = depth;
 
 	VkRenderingInfoKHR info = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
@@ -2067,8 +2163,8 @@ void VulkanRenderer::beginRendering() {
 	// Per Vulkan spec, layerCount must be 1 when viewMask is non-zero
 	info.layerCount = 1;
 	info.viewMask = (m_inScene && m_sceneMultiview) ? 0x3u : 0u;
-	info.colorAttachmentCount = 1;
-	info.pColorAttachments = &color;
+	info.colorAttachmentCount = surface ? 2 : 1;
+	info.pColorAttachments = colors;
 	info.pDepthAttachment = &depth;
 	info.pStencilAttachment = &stencil;
 

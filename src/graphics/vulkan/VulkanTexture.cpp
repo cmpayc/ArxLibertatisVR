@@ -748,8 +748,9 @@ void recordVulkanMipmaps(VkCommandBuffer commands, VkImage image, uint32_t width
 		return;
 	}
 
+	// After earlier barriers of the caller for all levels, if the image was used before
 	imageBarrier(commands, image, 1, levels - 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-	             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 
 	// Box-filtered mipmaps like glGenerateMipmap and Direct3D 11 GenerateMips
 	int32_t levelWidth = int32_t(width);

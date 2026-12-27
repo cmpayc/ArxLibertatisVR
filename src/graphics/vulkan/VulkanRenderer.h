@@ -141,6 +141,8 @@ public:
 	void setParallaxMapping(float strength) override;
 	bool supportsSpecular() const override { return true; }
 	void setSpecular(float strength) override;
+	bool supportsReflections() const override { return m_reflectionsSupported; }
+	void setReflections(float strength) override;
 	void setWaterSurface(bool water) override { m_waterSurface = water; }
 	void setModelTessellation(bool enabled) override { m_modelBatch = enabled; }
 	bool supportsBloom() const override { return true; }
@@ -555,7 +557,7 @@ private:
 	void releaseSizeDependentResources();
 	bool createImageTarget(ImageTarget & target, VkFormat format, VkImageUsageFlags usage,
 	                       VkImageAspectFlags aspect, const Vec2i & size, VkSampleCountFlagBits samples,
-	                       uint32_t layers = 1, VkImageCreateFlags flags = 0);
+	                       uint32_t layers = 1, VkImageCreateFlags flags = 0, uint32_t levels = 1);
 	void releaseImageTarget(ImageTarget & target);
 	bool canUseMobileBloom(bool multiview);
 	bool createSceneTargets(const Vec2i & size, VkSampleCountFlagBits samples, bool multiview = false,
@@ -577,6 +579,8 @@ private:
 		bool sceneMask = false; //!< The pixel shader reads the scene stencil (t4)
 		bool inputAttachment = false; //!< Source binding is VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT (no sampler)
 		bool secondSource = false; //!< The pixel shader reads a second sampled image (t1)
+		//! The first source is a depth image, and the pixel shader reads a third sampled image (t2) with mipmaps
+		bool reflections = false;
 	};
 	//! Vertex shader, pixel shader, target format, render pass (VK_NULL_HANDLE for dynamic), subpass, additive, overlay
 	typedef std::tuple<VkShaderModule, VkShaderModule, VkFormat, VkRenderPass, uint32_t, bool, bool> PostPipelineKey;
@@ -591,7 +595,7 @@ private:
 	void releasePostProcessResources();
 	bool createPostLayout(PostLayout & layout, uint32_t constantsBinding, bool sceneMask,
 	                      bool inputAttachment = false, uint32_t secondConstantsBinding = 0,
-	                      bool secondSource = false);
+	                      bool secondSource = false, bool reflections = false);
 	void releasePostLayout(PostLayout & layout);
 	//! \param format VK_FORMAT_UNDEFINED for the window target
 	VkPipeline getPostPipeline(VkShaderModule pixelShader, const char * entry, const PostLayout & layout,
@@ -605,7 +609,8 @@ private:
 	bool drawPostPass(VkPipeline pipeline, const PostLayout & layout, VkImageView source, const Vec4f & sourceRect,
 	                  const void * constants, size_t constantsSize, const Vec2i & targetSize,
 	                  const Vec4f & targetRect, const void * secondConstants = nullptr,
-	                  size_t secondConstantsSize = 0, VkImageView secondSource = VK_NULL_HANDLE);
+	                  size_t secondConstantsSize = 0, VkImageView secondSource = VK_NULL_HANDLE,
+	                  VkImageView thirdSource = VK_NULL_HANDLE);
 	//! A full-screen pass from one image into another, for each region
 	void postPass(ImageTarget & target, VkFormat format, const Vec2i & targetSize, ImageTarget & source,
 	              VkShaderModule shader, const char * entry, const PostLayout & layout,
@@ -613,6 +618,9 @@ private:
 	              VkImageView targetView = VK_NULL_HANDLE, VkImageView sourceView = VK_NULL_HANDLE);
 	//! The views of the scene target: both eyes of the stereo scene, or the whole target
 	std::vector<Vec4f> sceneRegions() const;
+	bool reflectionsEnabled() const { return m_reflectionsSupported && m_reflectionStrength > 0.f; }
+	//! Blend the screen-space reflections into the resolved scene, like the Direct3D 11 backend
+	void renderReflections(ImageTarget & scene);
 	void renderBloom(ImageTarget & scene);
 	//! Pipeline of a mobile bloom pass, VK_NULL_HANDLE if it or its render pass cannot be created
 	VkPipeline getMobileBloomPipeline(VkShaderModule shader, const char * entry, bool additive);
@@ -757,6 +765,13 @@ private:
 	ImageTarget m_sceneResolved; //!< Only with MSAA, resolved at the end of rendering
 	//! The stencil of m_sceneDepth, sampled by the effects: 1 where they are left out (see setSceneEffectsExcluded)
 	VkImageView m_sceneStencilViews[2] = {};
+	// Only with reflections, see createSceneTargets()
+	ImageTarget m_sceneSurface; //!< Surface normal and reflectivity written by the scene shaders
+	ImageTarget m_sceneSurfaceResolved; //!< Only with MSAA
+	ImageTarget m_sceneDepthResolved; //!< Only with MSAA, the first sample
+	VkImageView m_sceneDepthViews[2] = {}; //!< The depth of m_sceneDepthResolved or m_sceneDepth, for each layer
+	ImageTarget m_reflectionColor; //!< Copy of the scene (one eye with multiview) with mipmaps for blurry reflections
+	uint32_t m_reflectionColorLevels = 0;
 	bool m_sceneEffectsExcluded = false; //!< The draws mark their pixels in the scene stencil
 	PendingClear m_pendingClear[TargetCount]; //!< Deferred full-target clears folded into VK_ATTACHMENT_LOAD_OP_CLEAR
 	VkSampleCountFlagBits m_sceneSamples;
@@ -811,6 +826,10 @@ private:
 	VkShaderModule m_pixelShaderWorldRelief;
 	VkShaderModule m_pixelShaderWorldIce; //!< Opaque ice
 	VkShaderModule m_pixelShaderSampleShading;
+	static constexpr VkFormat SurfaceFormat = VK_FORMAT_R8G8B8A8_UNORM; //!< Of m_sceneSurface
+	static constexpr size_t SurfaceShaderCount = 6;
+	//! Pixel shaders that also write m_sceneSurface: for each shader variant, then with sample shading
+	VkShaderModule m_pixelShadersSurface[SurfaceShaderCount] = {};
 	VkDescriptorSetLayout m_constantsSetLayout;
 	VkDescriptorSetLayout m_materialSetLayout;
 	VkPipelineLayout m_pipelineLayout;
@@ -832,6 +851,7 @@ private:
 	PostLayout m_gradingLayout;
 	PostLayout m_gradingBloomLayout;
 	PostLayout m_gradingSubpassLayout;
+	PostLayout m_reflectionLayout;
 	std::map<PostPipelineKey, VkPipeline> m_postPipelines;
 	VkShaderModule m_bloomPrefilterShader;
 	VkShaderModule m_bloomPrefilterShaderMS = VK_NULL_HANDLE; //!< Reads the stencil of a multisampled scene
@@ -845,6 +865,7 @@ private:
 	VkShaderModule m_gradingArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_gradingBloomArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_gradingSubpassShader = VK_NULL_HANDLE;
+	VkShaderModule m_reflectionShader = VK_NULL_HANDLE;
 	ImageTarget m_noSceneMask; //!< Bound as the scene stencil: no pixel is excluded from the effects
 	VkImageView m_postSceneMask = VK_NULL_HANDLE; //!< The scene stencil for the next passes instead, see renderBloom()
 	VkShaderModule m_overlayVertexShader;
@@ -890,6 +911,8 @@ private:
 	float m_normalMapStrength;
 	float m_parallaxStrength;
 	float m_specularStrength;
+	bool m_reflectionsSupported = false;
+	float m_reflectionStrength = 0.f;
 	bool m_waterSurface;
 	bool m_modelBatch; //!< Drawing the triangle lists of models, see setModelTessellation()
 	bool m_drawingScene; //!< Between beginScene() and endScene(), also without the scene targets

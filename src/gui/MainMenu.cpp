@@ -1440,7 +1440,11 @@ private:
 			m_specularCycleText->setEnabled(direct3D || vulkan);
 		}
 		if(m_reflectionsCycleText) {
-			m_reflectionsCycleText->setEnabled(direct3D);
+			#ifdef __ANDROID__
+			m_reflectionsCycleText->setEnabled(false); // Too expensive, see VulkanRenderer::supportsReflections()
+			#else
+			m_reflectionsCycleText->setEnabled(direct3D || vulkan);
+			#endif
 		}
 		if(m_pixelLightingCheckbox) {
 			m_pixelLightingCheckbox->setEnabled(direct3D || vulkan);

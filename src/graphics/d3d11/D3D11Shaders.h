@@ -163,6 +163,8 @@ struct PSOutput {
 	float4 motion : SV_Target1; // xy = previous - current position in NDC, w = 1 if valid
 	float4 surface : SV_Target2; // xy = encoded normal, z = reflectivity, w = 1 to replace the old value
 	float4 shading : SV_Target3; // x = brightness of the light at the surface, y = 1 if shadows can darken it, w = 1 to replace
+	#elif defined(SURFACE_OUTPUT)
+	float4 surface : SV_Target1; // Like SV_Target2 of Direct3D 11, only while the reflections are enabled
 	#endif
 };
 
@@ -418,7 +420,7 @@ float lavaPulse(float3 world, float time) {
 	return 0.65 + 0.35 * sin(p.x * 1.7 + p.y * 1.3 + time * 1.2) * sin(p.y * 2.3 - p.x * 0.9 - time * 0.8);
 }
 
-#ifndef __spirv__
+#if !defined(__spirv__) || defined(SURFACE_OUTPUT)
 // Octahedral encoding of a unit vector into [0, 1]^2
 float2 encodeNormal(float3 n) {
 	n /= abs(n.x) + abs(n.y) + abs(n.z);
@@ -718,6 +720,8 @@ PSOutput psMain(PSInput input
 	if(input.prevClip.w > 0 && input.clip.w > 0) {
 		o.motion = float4(input.prevClip.xy / input.prevClip.w - input.clip.xy / input.clip.w, 0, 1);
 	}
+	#endif
+	#if !defined(__spirv__) || defined(SURFACE_OUTPUT)
 	// Normal and reflectivity for the screen-space reflections: opaque draws always replace them, blended draws
 	// only for reflective surfaces like water
 	float reflectivity = (normalLength > 0.01) ? surfaceParams.x : 0;
@@ -725,7 +729,11 @@ PSOutput psMain(PSInput input
 	if(effectParams.z > 0 || effectParams.w > 0) {
 		reflectivity *= iceMask;
 	}
-	o.surface = float4(encodeNormal(normal), reflectivity, (surfaceParams.y == 0 || reflectivity > 0) ? 1 : 0);
+	// (surfaces without a normal get any valid one)
+	float3 surfaceNormal = (normalLength > 0.01) ? normal : float3(0, -1, 0);
+	o.surface = float4(encodeNormal(surfaceNormal), reflectivity, (surfaceParams.y == 0 || reflectivity > 0) ? 1 : 0);
+	#endif
+	#ifndef __spirv__
 	// Lit opaque world surfaces receive shadows, but not water, which has no normal of its own, or glowing lava.
 	// Models do not: their shadow map depth is too coarse for their curved surfaces, which flickered.
 	bool receiver = normalLength > 0.01 && !water && !lava && surfaceParams.w == 0;
@@ -1697,6 +1705,10 @@ PSOutput psMain(PSInput input) {
 	}
 	PSOutput o;
 	o.color = OUTPUT_COLOR(color);
+	#ifdef SURFACE_OUTPUT
+	// Not reflective, but opaque draws cover reflective surfaces
+	o.surface = float4(0.5, 0.5, 0, (surfaceParams.y == 0) ? 1 : 0);
+	#endif
 	return o;
 }
 #elif defined(WORLD_RELIEF_SHADER)
@@ -1842,6 +1854,10 @@ PSOutput psMain(PSInput input) {
 		color = combine(stages[0], color, texel0);
 	}
 
+	#ifdef SURFACE_OUTPUT
+	float reflectivity = (normalLength > 0.01) ? surfaceParams.x : 0;
+	#endif
+
 	#ifdef WORLD_ICE
 	{
 		// Only the icy (bluish, not brown earth) parts
@@ -1873,6 +1889,9 @@ PSOutput psMain(PSInput input) {
 		color.rgb = saturate(color.rgb);
 		// The earth between the ice is not shiny
 		specular *= lerp(half_t(0.3), half_t(1), iceMask);
+		#ifdef SURFACE_OUTPUT
+		reflectivity *= float(iceMask);
+		#endif
 	}
 	#endif
 
@@ -1891,6 +1910,10 @@ PSOutput psMain(PSInput input) {
 
 	PSOutput o;
 	o.color = OUTPUT_COLOR(color);
+	#ifdef SURFACE_OUTPUT
+	float3 surfaceNormal = (normalLength > 0.01) ? normal : float3(0, -1, 0);
+	o.surface = float4(encodeNormal(surfaceNormal), reflectivity, (surfaceParams.y == 0 || reflectivity > 0) ? 1 : 0);
+	#endif
 	return o;
 }
 #endif

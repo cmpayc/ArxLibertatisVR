@@ -59,6 +59,14 @@
 #include "psWorldRelief.h"
 #include "psWorldIce.h"
 #include "psMainSampleShading.h"
+#ifndef __ANDROID__
+#include "psMainSurface.h"
+#include "psSimpleSurface.h"
+#include "psCutoutSurface.h"
+#include "psWorldReliefSurface.h"
+#include "psWorldIceSurface.h"
+#include "psMainSampleShadingSurface.h"
+#endif
 #include "vsBlit.h"
 #include "psBlit.h"
 #include "psNormalMap.h"
@@ -181,6 +189,7 @@ struct PipelineState {
 	bool foveated = false; //!< Stereo VkRenderPass2 has an FDM attachment
 	bool preserveAlpha = false; //!< Mask out alpha writes so scene alpha acts as a bloom exclusion mask
 	bool clearAlpha = false; //!< Output alpha 0 instead, with the full write mask (see prepareDraw())
+	bool surface = false; //!< Also write the surface normal and reflectivity of the scene, for the reflections
 
 	uint64_t key() const {
 		return uint64_t(vertexType) | (uint64_t(topology) << 2) | (uint64_t(blendSrc) << 5)
@@ -191,7 +200,7 @@ struct PipelineState {
 		       | (uint64_t(shaderVariant & 3) << 29) | (uint64_t(multiview) << 31)
 		       | (uint64_t(stereoPassMode) << 32) | (uint64_t(foveated) << 34)
 		       | (uint64_t(preserveAlpha) << 35) | (uint64_t(clearAlpha) << 36)
-		       | (uint64_t(shaderVariant >> 2) << 37);
+		       | (uint64_t(shaderVariant >> 2) << 37) | (uint64_t(surface) << 38);
 	}
 
 	static PipelineState fromKey(uint64_t key) {
@@ -216,6 +225,7 @@ struct PipelineState {
 		state.foveated = ((key >> 34) & 1) != 0;
 		state.preserveAlpha = ((key >> 35) & 1) != 0;
 		state.clearAlpha = ((key >> 36) & 1) != 0;
+		state.surface = ((key >> 38) & 1) != 0;
 		return state;
 	}
 
@@ -329,6 +339,27 @@ bool VulkanRenderer::createPipelineResources() {
 		m_pixelShaderSampleShading = createShaderModule(m_device, spirv_psMainSampleShading,
 		                                                sizeof(spirv_psMainSampleShading), "psMainSampleShading");
 	}
+
+	#ifndef __ANDROID__
+	// In the order of ShaderVariant, optional: only for the reflections, see createPostProcessResources()
+	static_assert(ShaderWorldIce + 2 == SurfaceShaderCount, "one shader for each variant and sample shading");
+	m_pixelShadersSurface[ShaderFull] = createShaderModule(m_device, spirv_psMainSurface, sizeof(spirv_psMainSurface),
+	                                                       "psMainSurface");
+	m_pixelShadersSurface[ShaderSimple] = createShaderModule(m_device, spirv_psSimpleSurface,
+	                                                         sizeof(spirv_psSimpleSurface), "psSimpleSurface");
+	m_pixelShadersSurface[ShaderCutout] = createShaderModule(m_device, spirv_psCutoutSurface,
+	                                                         sizeof(spirv_psCutoutSurface), "psCutoutSurface");
+	m_pixelShadersSurface[ShaderWorldRelief] = createShaderModule(m_device, spirv_psWorldReliefSurface,
+	                                                              sizeof(spirv_psWorldReliefSurface),
+	                                                              "psWorldReliefSurface");
+	m_pixelShadersSurface[ShaderWorldIce] = createShaderModule(m_device, spirv_psWorldIceSurface,
+	                                                           sizeof(spirv_psWorldIceSurface), "psWorldIceSurface");
+	if(m_features.sampleRateShading) {
+		m_pixelShadersSurface[SurfaceShaderCount - 1] = createShaderModule(m_device, spirv_psMainSampleShadingSurface,
+		                                                                   sizeof(spirv_psMainSampleShadingSurface),
+		                                                                   "psMainSampleShadingSurface");
+	}
+	#endif
 
 	// Set 0: per-frame dynamic UBOs (VS, PS, Lights)
 	{
@@ -584,6 +615,10 @@ void VulkanRenderer::releasePipelineResources() {
 	m_pixelShaderWorldIce = VK_NULL_HANDLE;
 	vkDestroyShaderModule(m_device, m_pixelShaderSampleShading, nullptr);
 	m_pixelShaderSampleShading = VK_NULL_HANDLE;
+	for(VkShaderModule & module : m_pixelShadersSurface) {
+		vkDestroyShaderModule(m_device, module, nullptr);
+		module = VK_NULL_HANDLE;
+	}
 
 }
 
@@ -622,6 +657,10 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		case ShaderWorldRelief: stages[1].module = m_pixelShaderWorldRelief; break;
 		case ShaderWorldIce: stages[1].module = m_pixelShaderWorldIce; break;
 		default: stages[1].module = state.sampleShading ? m_pixelShaderSampleShading : m_pixelShader; break;
+	}
+	if(state.surface) {
+		bool sampleShading = (state.shaderVariant == ShaderFull && state.sampleShading);
+		stages[1].module = m_pixelShadersSurface[sampleShading ? SurfaceShaderCount - 1 : size_t(state.shaderVariant)];
 	}
 	stages[1].pName = "psMain";
 	// clearAlpha in D3D11Shaders.h
@@ -729,7 +768,8 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		depthStencil.front = depthStencil.back = mark;
 	}
 
-	VkPipelineColorBlendAttachmentState blend = {};
+	VkPipelineColorBlendAttachmentState blends[2] = {};
+	VkPipelineColorBlendAttachmentState & blend = blends[0];
 	blend.blendEnable = (state.blendSrc != BlendOne || state.blendDst != BlendZero) ? VK_TRUE : VK_FALSE;
 	blend.srcColorBlendFactor = arxToVkBlendFactor[state.blendSrc];
 	blend.dstColorBlendFactor = arxToVkBlendFactor[state.blendDst];
@@ -750,10 +790,22 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 		blend.srcAlphaBlendFactor = coverage ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO;
 		blend.dstAlphaBlendFactor = coverage ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
 	}
+	// The surface normal and reflectivity are replaced where their alpha is 1, which the shader sets for opaque draws
+	// and for reflective surfaces like water
+	VkPipelineColorBlendAttachmentState & surfaceBlend = blends[1];
+	surfaceBlend.blendEnable = VK_TRUE;
+	surfaceBlend.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+	surfaceBlend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	surfaceBlend.colorBlendOp = VK_BLEND_OP_ADD;
+	surfaceBlend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+	surfaceBlend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+	surfaceBlend.alphaBlendOp = VK_BLEND_OP_ADD;
+	surfaceBlend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT
+	                              | VK_COLOR_COMPONENT_A_BIT;
 
 	VkPipelineColorBlendStateCreateInfo colorBlend = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
-	colorBlend.attachmentCount = 1;
-	colorBlend.pAttachments = &blend;
+	colorBlend.attachmentCount = state.surface ? 2 : 1;
+	colorBlend.pAttachments = blends;
 
 	const VkDynamicState dynamicStates[] = {
 		VK_DYNAMIC_STATE_VIEWPORT,
@@ -766,13 +818,15 @@ VkPipeline VulkanRenderer::getPipeline(uint64_t key) {
 
 	VkPipelineRenderingCreateInfoKHR rendering = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
 	rendering.viewMask = state.multiview ? 0x3u : 0u;
-	rendering.colorAttachmentCount = 1;
-	rendering.pColorAttachmentFormats = &m_colorFormat;
+	const VkFormat colorFormats[2] = { m_colorFormat, SurfaceFormat };
+	rendering.colorAttachmentCount = state.surface ? 2 : 1;
+	rendering.pColorAttachmentFormats = colorFormats;
 	rendering.depthAttachmentFormat = m_depthFormat;
 	rendering.stencilAttachmentFormat = m_depthFormat;
 
 	VkGraphicsPipelineCreateInfo info = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
 	if(state.stereoPassMode != 0) {
+		arx_assert(!state.surface);
 		arx_assert(m_activeStereoRenderPass != VK_NULL_HANDLE);
 		info.renderPass = m_activeStereoRenderPass;
 		info.subpass = 0;
@@ -906,6 +960,8 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	// Blended VertexWorld draws are POLY_TRANS world polygons with zero normals (see Mesh.cpp) and skip relief/lighting
 	bool opaqueWorld = (type == VertexWorld && !m_state.isBlendEnabled());
 
+	bool surface = m_inScene && m_sceneSurface.image;
+
 	// Material of the main texture, same as the Direct3D 11 backend (without the model tessellation)
 	if(stage0Texture) {
 
@@ -940,6 +996,10 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 			}
 		}
 
+		if(surface && opaqueWorld) {
+			psConstants.surface[0] = material.reflectivity;
+		}
+
 		// Lava glows and flows in the 3D scene
 		if((type == VertexWorld || type == VertexTL) && m_drawingScene && material.glow > 0.f) {
 			psConstants.effect[0] = m_effectTime;
@@ -960,6 +1020,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		psConstants.specular[0] = WaterMaterial.strength * m_specularStrength * SpecularScale;
 		psConstants.specular[1] = WaterMaterial.exponent;
 		psConstants.specular[2] = WaterMaterial.metallic;
+		psConstants.surface[0] = surface ? WaterMaterial.reflectivity : 0.f;
 		psConstants.surface[2] = 1.f;
 	}
 
@@ -1006,6 +1067,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 		state.clearAlpha = !state.preserveAlpha;
 	}
 	state.multiview = multiview;
+	state.surface = surface;
 	if(m_inScene && m_activeStereoRenderPass != VK_NULL_HANDLE) {
 		state.stereoPassMode = uint8_t(m_scenePassMode);
 		state.foveated = m_activeStereoFoveated;
@@ -1019,6 +1081,7 @@ bool VulkanRenderer::prepareDraw(VertexType type, Primitive primitive) {
 	bool useSimple = (noSpecialEffects
 	                  && psConstants.stages[0][3] == 0
 	                  && psConstants.specular[0] == 0.f
+	                  && psConstants.surface[0] == 0.f
 	                  && !(m_pixelLighting && opaqueWorld));
 	bool useWorldRelief = (!useSimple && noSpecialEffects
 	                       && type == VertexWorld && alphaTest == TestNone);

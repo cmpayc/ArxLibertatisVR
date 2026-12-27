@@ -47,6 +47,9 @@
 #include "psColorGradingBloomArray.h"
 #include "psColorGradingSubpass.h"
 #include "vsOverlay.h"
+#ifndef __ANDROID__
+#include "psReflection.h"
+#endif
 
 namespace {
 
@@ -54,8 +57,10 @@ namespace {
 const uint32_t BlitConstantsBinding = 8;  // VS b8
 const uint32_t BloomConstantsBinding = 64 + 4; // PS b4
 const uint32_t GradingConstantsBinding = 64 + 5; // PS b5
+const uint32_t ReflectionConstantsBinding = 64 + 7; // PS b7
 const uint32_t SourceBinding = 64 + 16; // PS t0
 const uint32_t BloomSourceBinding = 64 + 16 + 1; // PS t1
+const uint32_t ReflectionColorBinding = 64 + 16 + 2; // PS t2
 const uint32_t SceneMaskBinding = 64 + 16 + 4; // PS t4
 const uint32_t SamplerBinding = 64 + 48; // PS s0
 
@@ -79,6 +84,18 @@ struct GradingConstants {
 	float highlights[4];
 	float tone[4];
 };
+
+struct ReflectionConstants {
+	float target[4];     // xy = size, zw = 1 / size
+	float projection[4]; // x = 1 / projection[0][0], y = 1 / projection[1][1], z = near, w = far
+	float view[3][4];    // Rows of the rotation from world space to the view space of the depth reconstruction
+	float params[4];     // x = strength, y = maximum ray length, z = mip levels of the scene copy, w = debug view
+	float region[4];     // The view in the scene target: xy = first pixel, zw = size
+	float center[4];     // xy = projection[2][0], projection[2][1] (off-center projections of VR eyes)
+};
+
+// Longest reflection ray in world units
+const float ReflectionDistance = 2000.f;
 
 struct ColorGradingPreset {
 	const char * name;
@@ -165,7 +182,8 @@ GradingConstants makeGradingConstants(size_t presetIndex, const Vec2i & size, bo
 } // anonymous namespace
 
 bool VulkanRenderer::createPostLayout(PostLayout & layout, uint32_t constantsBinding, bool sceneMask,
-                                      bool inputAttachment, uint32_t secondConstantsBinding, bool secondSource) {
+                                      bool inputAttachment, uint32_t secondConstantsBinding, bool secondSource,
+                                      bool reflections) {
 
 	arx_assert(!secondConstantsBinding || (constantsBinding && secondConstantsBinding > constantsBinding));
 
@@ -190,6 +208,9 @@ bool VulkanRenderer::createPostLayout(PostLayout & layout, uint32_t constantsBin
 	           VK_SHADER_STAGE_FRAGMENT_BIT);
 	if(secondSource) {
 		addBinding(BloomSourceBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
+	}
+	if(reflections) {
+		addBinding(ReflectionColorBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
 	}
 	if(sceneMask) {
 		addBinding(SceneMaskBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_SHADER_STAGE_FRAGMENT_BIT);
@@ -217,6 +238,7 @@ bool VulkanRenderer::createPostLayout(PostLayout & layout, uint32_t constantsBin
 	layout.sceneMask = sceneMask;
 	layout.inputAttachment = inputAttachment;
 	layout.secondSource = secondSource;
+	layout.reflections = reflections;
 
 	return true;
 }
@@ -267,10 +289,39 @@ bool VulkanRenderer::createPostProcessResources() {
 	   || !createPostLayout(m_bloomLayout, BloomConstantsBinding, false)
 	   || !createPostLayout(m_gradingLayout, GradingConstantsBinding, false)
 	   || !createPostLayout(m_gradingBloomLayout, BloomConstantsBinding, false, false, GradingConstantsBinding, true)
-	   || !createPostLayout(m_gradingSubpassLayout, GradingConstantsBinding, false, true)) {
+	   || !createPostLayout(m_gradingSubpassLayout, GradingConstantsBinding, false, true)
+	   || !createPostLayout(m_reflectionLayout, ReflectionConstantsBinding, false, false, 0, true, true)) {
 		LogError << "Failed to create the Vulkan post-processing layouts";
 		return false;
 	}
+
+	/*
+	 * Screen-space reflections, not on Android: the second color target and the stored depth do not fit the scene pass
+	 * for tiled GPUs (see StereoPassMode)
+	 */
+	m_reflectionsSupported = false;
+	#ifndef __ANDROID__
+	if(m_features.independentBlend) {
+		VkFormatProperties depth;
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_depthFormat, &depth);
+		VkFormatProperties color;
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_colorFormat, &color);
+		const VkFormatFeatureFlags neededColor = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT
+		                                         | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+		m_reflectionShader = createModule(m_device, spirv_psReflection, sizeof(spirv_psReflection), "psReflection");
+		bool shaders = (m_reflectionShader != VK_NULL_HANDLE);
+		for(size_t i = 0; i < SurfaceShaderCount; i++) {
+			// The last one is only used with sample shading
+			shaders = shaders && (m_pixelShadersSurface[i]
+			                      || (i == SurfaceShaderCount - 1 && !m_pixelShaderSampleShading));
+		}
+		m_reflectionsSupported = shaders && (depth.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+		                         && (color.optimalTilingFeatures & neededColor) == neededColor;
+	}
+	if(!m_reflectionsSupported) {
+		LogWarning << "Reflections are not supported by this Vulkan device";
+	}
+	#endif
 
 	// The bloom is added up in a format with more range than the scene, like R11G11B10 in Direct3D 11
 	m_bloomFormat = VK_FORMAT_UNDEFINED;
@@ -337,13 +388,14 @@ void VulkanRenderer::releasePostProcessResources() {
 	releasePostLayout(m_gradingLayout);
 	releasePostLayout(m_gradingBloomLayout);
 	releasePostLayout(m_gradingSubpassLayout);
+	releasePostLayout(m_reflectionLayout);
 
 	for(VkShaderModule * module : { &m_bloomPrefilterShader, &m_bloomPrefilterShaderMS, &m_bloomPrefilterArrayShader,
 	                                &m_bloomDownsampleShader, &m_bloomDownsampleArrayShader, &m_bloomUpsampleShader,
 	                                &m_bloomUpsampleArrayShader, &m_bloomCompositeShader, &m_gradingShader,
 	                                &m_gradingArrayShader, &m_gradingBloomArrayShader, &m_gradingSubpassShader,
 	                                &m_blitMultiviewVertexShader, &m_blitArrayPixelShader, &m_blitBloomArrayShader,
-	                                &m_overlayVertexShader }) {
+	                                &m_overlayVertexShader, &m_reflectionShader }) {
 		vkDestroyShaderModule(m_device, *module, nullptr);
 		*module = VK_NULL_HANDLE;
 	}
@@ -411,10 +463,12 @@ VkPipeline VulkanRenderer::getPostPipeline(VkShaderModule pixelShader, const cha
 	VkPipelineDepthStencilStateCreateInfo depthStencil = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
 
 	VkPipelineColorBlendAttachmentState blend = {};
+	// Premultiplied reflections replace a part of the scene, like overlays
+	bool premultiplied = overlay || layout.reflections;
 	blend.blendEnable = additive ? VK_TRUE : VK_FALSE;
 	blend.srcColorBlendFactor = blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 	// Overlays blend premultiplied alpha images over the window, the effects add up
-	VkBlendFactor destination = overlay ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
+	VkBlendFactor destination = premultiplied ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
 	blend.dstColorBlendFactor = blend.dstAlphaBlendFactor = destination;
 	blend.colorBlendOp = blend.alphaBlendOp = VK_BLEND_OP_ADD;
 	blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT
@@ -474,7 +528,7 @@ bool VulkanRenderer::drawPostPass(VkPipeline pipeline, const PostLayout & layout
                                   const Vec4f & sourceRect, const void * constants, size_t constantsSize,
                                   const Vec2i & targetSize, const Vec4f & targetRect,
                                   const void * secondConstants, size_t secondConstantsSize,
-                                  VkImageView secondSource) {
+                                  VkImageView secondSource, VkImageView thirdSource) {
 
 	VkDeviceSize alignment = std::max<VkDeviceSize>(m_properties.limits.minUniformBufferOffsetAlignment, 16);
 
@@ -501,8 +555,12 @@ bool VulkanRenderer::drawPostPass(VkPipeline pipeline, const PostLayout & layout
 	VkDescriptorBufferInfo blitBuffer = { blitConstants.buffer, 0, sizeof(BlitConstants) };
 	VkDescriptorBufferInfo passBuffer = { passConstants.buffer, 0, VkDeviceSize(constantsSize) };
 	VkDescriptorBufferInfo secondPassBuffer = { secondPassConstants.buffer, 0, VkDeviceSize(secondConstantsSize) };
-	VkDescriptorImageInfo image = { VK_NULL_HANDLE, source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	VkDescriptorImageInfo image = {
+		VK_NULL_HANDLE, source, layout.reflections ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+		                                           : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+	};
 	VkDescriptorImageInfo secondImage = { VK_NULL_HANDLE, secondSource, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+	VkDescriptorImageInfo thirdImage = { VK_NULL_HANDLE, thirdSource, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	VkDescriptorImageInfo mask = { VK_NULL_HANDLE, m_noSceneMask.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
 	if(m_postSceneMask) {
 		mask = { VK_NULL_HANDLE, m_postSceneMask, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
@@ -510,7 +568,7 @@ bool VulkanRenderer::drawPostPass(VkPipeline pipeline, const PostLayout & layout
 	VkDescriptorImageInfo sampler = {
 		layout.inputAttachment ? VK_NULL_HANDLE
 		                       : getSampler(TextureStage::WrapClamp, TextureStage::FilterLinear,
-		                                    TextureStage::FilterLinear, false, 0.f),
+		                                    TextureStage::FilterLinear, layout.reflections, 0.f),
 		VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED
 	};
 
@@ -538,6 +596,9 @@ bool VulkanRenderer::drawPostPass(VkPipeline pipeline, const PostLayout & layout
 	         nullptr, &image);
 	if(layout.secondSource) {
 		addWrite(BloomSourceBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &secondImage);
+	}
+	if(layout.reflections) {
+		addWrite(ReflectionColorBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &thirdImage);
 	}
 	if(layout.sceneMask) {
 		addWrite(SceneMaskBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, nullptr, &mask);
@@ -1411,6 +1472,172 @@ std::vector<Vec4f> VulkanRenderer::sceneRegions() const {
 	return regions;
 }
 
+void VulkanRenderer::renderReflections(ImageTarget & scene) {
+
+	if(!m_sceneSurface.image || !m_reflectionColor.image || !m_reflectionShader) {
+		return;
+	}
+
+	VkPipeline pipeline = getPostPipeline(m_reflectionShader, "psReflection", m_reflectionLayout, m_colorFormat, true);
+	if(!pipeline) {
+		return;
+	}
+
+	beginFrame();
+	endRendering();
+
+	const VkImageAspectFlags depthAspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+	ImageTarget & surface = m_sceneSurfaceResolved.image ? m_sceneSurfaceResolved : m_sceneSurface;
+	transition(surface, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+	VkCommandBuffer commands = m_frames[m_frameIndex].commands;
+	if(m_sceneDepthResolved.image) {
+		// Written by the resolve at the end of the scene pass, which is a color attachment write
+		VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+		barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		barrier.oldLayout = m_sceneDepthResolved.layout;
+		barrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image = m_sceneDepthResolved.image;
+		barrier.subresourceRange = { depthAspect, 0, 1, 0, m_sceneDepthResolved.layers };
+		vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+		                               | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+		                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+		m_sceneDepthResolved.layout = barrier.newLayout;
+	} else {
+		transition(m_sceneDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, depthAspect);
+	}
+
+	// Each eye of the stereo scene on its own, with its projection
+	struct Region {
+		Rect pixels;
+		uint32_t layer;
+		const glm::mat4x4 * projection;
+		const glm::mat4x4 * view;
+	};
+	Region regions[2];
+	size_t regionCount = 0;
+	if(m_stereoViews.empty()) {
+		regions[regionCount++] = { Rect(m_sceneSize.x, m_sceneSize.y), 0, &m_projection, &m_view };
+	} else {
+		for(size_t eye = 0; eye < std::min(m_stereoViews.size(), std::size(regions)); eye++) {
+			bool layered = (scene.layers > 1);
+			s32 left = layered ? 0 : s32(eye) * m_stereoEyeSize.x;
+			regions[regionCount++] = { Rect(left, 0, left + m_stereoEyeSize.x, m_stereoEyeSize.y),
+			                           layered ? uint32_t(eye) : 0, &m_stereoViews[eye].projection,
+			                           &m_stereoViews[eye].view };
+		}
+	}
+
+	Vec2f size(m_sceneSize);
+
+	for(uint32_t layer = 0; layer < scene.layers; layer++) {
+
+		// The reflections show the scene drawn so far, blurred with the mipmaps for rough surfaces
+		transition(scene, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+		VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+		barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image = m_reflectionColor.image;
+		barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, m_reflectionColorLevels, 0, 1 };
+		// Read before by the previous frame or eye
+		vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+		                     0, nullptr, 0, nullptr, 1, &barrier);
+		VkImageCopy copy = {
+			{ VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1 }, { 0, 0, 0 }, { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, { 0, 0, 0 },
+			{ uint32_t(m_sceneSize.x), uint32_t(m_sceneSize.y), 1 }
+		};
+		vkCmdCopyImage(commands, scene.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, m_reflectionColor.image,
+		               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+		recordVulkanMipmaps(commands, m_reflectionColor.image, uint32_t(m_sceneSize.x), uint32_t(m_sceneSize.y),
+		                    m_reflectionColorLevels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+		                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+
+		transition(scene, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+		VkRenderingAttachmentInfoKHR attachment = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+		attachment.imageView = (scene.layers > 1) ? scene.layerViews[layer] : scene.view;
+		attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		VkRenderingInfoKHR rendering = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+		rendering.renderArea = { { 0, 0 }, { uint32_t(m_sceneSize.x), uint32_t(m_sceneSize.y) } };
+		rendering.layerCount = 1;
+		rendering.colorAttachmentCount = 1;
+		rendering.pColorAttachments = &attachment;
+		m_cmdBeginRendering(commands, &rendering);
+
+		for(size_t i = 0; i < regionCount; i++) {
+			const Region & region = regions[i];
+			if(region.layer != layer) {
+				continue;
+			}
+
+			// The depth is reconstructed with the near and far planes of the projection
+			const glm::mat4x4 & projection = *region.projection;
+			float q = projection[2][2];
+			float nearPlane = (q != 0.f) ? -projection[3][2] / q : 1.f;
+			float farPlane = (q > 1.f) ? nearPlane * q / (q - 1.f) : nearPlane * 10000.f;
+
+			ReflectionConstants constants = {};
+			constants.target[0] = size.x;
+			constants.target[1] = size.y;
+			constants.target[2] = 1.f / size.x;
+			constants.target[3] = 1.f / size.y;
+			constants.projection[0] = 1.f / std::max(std::abs(projection[0][0]), 0.0001f);
+			constants.projection[1] = 1.f / std::max(std::abs(projection[1][1]), 0.0001f);
+			constants.projection[2] = nearPlane;
+			constants.projection[3] = farPlane;
+			// The reconstructed view positions are the view space positions with the signs of the projection
+			const float signs[3] = {
+				glm::sign(projection[0][0]), glm::sign(projection[1][1]), glm::sign(projection[2][3])
+			};
+			for(int row = 0; row < 3; row++) {
+				for(int column = 0; column < 3; column++) {
+					constants.view[row][column] = signs[row] * (*region.view)[column][row];
+				}
+			}
+			constants.params[0] = m_reflectionStrength;
+			constants.params[1] = ReflectionDistance;
+			constants.params[2] = float(m_reflectionColorLevels);
+			constants.region[0] = float(region.pixels.left);
+			constants.region[1] = float(region.pixels.top);
+			constants.region[2] = float(region.pixels.width());
+			constants.region[3] = float(region.pixels.height());
+			constants.center[0] = projection[2][0];
+			constants.center[1] = projection[2][1];
+
+			Vec4f rect(constants.region[0] / size.x, constants.region[1] / size.y, constants.region[2] / size.x,
+			           constants.region[3] / size.y);
+			VkImageView surfaceView = (surface.layers > 1) ? surface.layerViews[layer] : surface.view;
+			if(drawPostPass(pipeline, m_reflectionLayout, m_sceneDepthViews[layer], rect, &constants, sizeof(constants),
+			                m_sceneSize, rect, nullptr, 0, surfaceView, m_reflectionColor.view)) {
+				vkCmdDraw(commands, 3, 1, 0, 0);
+			}
+		}
+
+		m_cmdEndRendering(commands);
+
+	}
+
+	invalidateBoundState();
+
+}
+
+void VulkanRenderer::setReflections(float strength) {
+
+	bool wasEnabled = reflectionsEnabled();
+	m_reflectionStrength = glm::clamp(strength, 0.f, 1.f);
+
+	if(reflectionsEnabled() != wasEnabled && !m_inScene) {
+		releaseSceneTargets();
+	}
+
+}
+
 void VulkanRenderer::renderBloom(ImageTarget & scene) {
 
 	if(!m_bloomTargets[0].image || !m_bloomPrefilterShader || !m_bloomDownsampleShader || !m_bloomUpsampleShader
@@ -1889,6 +2116,8 @@ bool VulkanRenderer::finishStereoScene() {
 	}
 
 	ImageTarget & scene = m_sceneResolved.image ? m_sceneResolved : m_sceneColor;
+
+	renderReflections(scene);
 
 	bool fusedBloom = false;
 	if(m_bloom) {
