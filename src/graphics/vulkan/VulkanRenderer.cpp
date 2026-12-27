@@ -664,6 +664,7 @@ bool VulkanRenderer::selectPhysicalDevice() {
 			m_queueFamily = family;
 			m_dynamicRenderingExtension = !core13;
 			m_multiview = multiview;
+			m_multiviewTessellation = multiview && multiviewFeatures.multiviewTessellationShader == VK_TRUE;
 			m_fragmentDensityMap = fdm;
 			m_fragmentDensityMapDynamic = fdmDynamic;
 			m_fragmentDensityMapNonSubsampled = fdmNonSubsampled;
@@ -719,6 +720,8 @@ bool VulkanRenderer::createDevice() {
 	VkPhysicalDeviceMultiviewFeatures multiviewFeatures
 		= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES };
 	multiviewFeatures.multiview = m_multiview ? VK_TRUE : VK_FALSE;
+	m_multiviewTessellation = m_multiviewTessellation && m_features.tessellationShader;
+	multiviewFeatures.multiviewTessellationShader = m_multiviewTessellation ? VK_TRUE : VK_FALSE;
 	VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRendering
 		= { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
 	dynamicRendering.dynamicRendering = VK_TRUE;
@@ -3329,10 +3332,33 @@ bool VulkanRenderer::bindIndices(const unsigned short * indices, size_t count) {
 	return true;
 }
 
+bool VulkanRenderer::supportsModelTessellation() const {
+	return m_drawingScene && m_modelPatchVertexShaders[(m_inScene && m_sceneMultiview) ? 1 : 0];
+}
+
+bool VulkanRenderer::hasTessellatedTriangles(VertexType type, Primitive primitive, const TexturedVertex * vertices,
+                                             size_t count) const {
+
+	if(type != VertexTL || primitive != TriangleList || !m_modelBatch || !supportsModelTessellation()) {
+		return false;
+	}
+
+	// All corners have the same value, see TexturedVertex::tessellation
+	for(size_t i = 0; i < count; i += 3) {
+		if((vertices[i].tessellation >> 3) > 1) {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 void VulkanRenderer::drawBuffer(VertexType type, Primitive primitive, const void * vertices, size_t count,
                                 size_t first, size_t drawCount, FrameCopy * copy) {
 
-	if(drawCount == 0 || !prepareDraw(type, primitive)) {
+	bool tessellate = (type == VertexTL && hasTessellatedTriangles(type, primitive,
+	                                           static_cast<const TexturedVertex *>(vertices) + first, drawCount));
+	if(drawCount == 0 || !prepareDraw(type, primitive, tessellate)) {
 		return;
 	}
 

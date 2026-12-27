@@ -152,6 +152,8 @@ public:
 	bool supportsReflections() const override { return m_reflectionsSupported; }
 	void setReflections(float strength) override;
 	void setWaterSurface(bool water) override { m_waterSurface = water; }
+	//! Not on Android: tessellation is slow on tiled GPUs, the CPU smooths the models there
+	bool supportsModelTessellation() const override;
 	void setModelTessellation(bool enabled) override { m_modelBatch = enabled; }
 	bool supportsBloom() const override { return true; }
 	void setBloom(float strength) override;
@@ -159,7 +161,7 @@ public:
 	void setColorGrading(std::string_view preset) override;
 	void setSceneEffectsExcluded(bool excluded) override { m_sceneEffectsExcluded = excluded; }
 	bool needsModelNormals() const override {
-		return m_specularStrength > 0.f || m_pixelLighting || reliefMapsEnabled();
+		return m_specularStrength > 0.f || m_pixelLighting || reliefMapsEnabled() || supportsModelTessellation();
 	}
 	void savePipelineCache() override;
 
@@ -481,6 +483,9 @@ private:
 		float transform[16];
 		float camera[4]; // World position of the camera
 		float modelToWorld[16]; // From pre-transformed model vertices to world space, for per-pixel highlights
+		#ifndef __ANDROID__
+		float worldToClip[16]; // From world space to clip space in the 3D scene, for tessellated models
+		#endif
 	};
 
 	struct PSConstants {
@@ -543,7 +548,10 @@ private:
 	 *
 	 * \return false if the draw must be skipped
 	 */
-	bool prepareDraw(VertexType type, Primitive primitive);
+	bool prepareDraw(VertexType type, Primitive primitive, bool tessellate = false);
+	//! \return true if a draw has model triangles to smooth, others do not need the tessellation shaders
+	bool hasTessellatedTriangles(VertexType type, Primitive primitive, const TexturedVertex * vertices,
+	                             size_t count) const;
 	glm::mat4x4 screenTransform() const;
 	//! Copy vertices into the ring buffer of the frame and bind them
 	bool bindVertices(VertexType type, const void * vertices, size_t count);
@@ -763,6 +771,7 @@ private:
 	VkPhysicalDeviceProperties m_properties;
 	uint32_t m_apiVersion; //!< The Vulkan version used by both the instance and the device
 	bool m_dynamicRenderingExtension; //!< VK_KHR_dynamic_rendering instead of Vulkan 1.3
+	bool m_multiviewTessellation = false; //!< Tessellation shaders can be used with multiview
 	bool m_multiview; //!< Multiview (Vulkan 1.1 core) enabled with >= 2 views
 	bool m_fragmentDensityMap; //!< VK_EXT_fragment_density_map enabled on the device
 	bool m_fragmentDensityMapDynamic; //!< VK_EXT_fragment_density_map dynamic density maps enabled
@@ -877,6 +886,10 @@ private:
 	VkShaderModule m_vertexShadersSimpleMultiview[VertexTypeCount];
 	VkShaderModule m_vertexShaderWorldRelief;
 	VkShaderModule m_vertexShaderWorldReliefMultiview;
+	// Tessellated models, null if not supported. The second index of the arrays is 1 for multiview.
+	VkShaderModule m_modelPatchVertexShaders[2] = { };
+	VkShaderModule m_modelPatchHullShader = VK_NULL_HANDLE;
+	VkShaderModule m_modelPatchDomainShaders[2][2] = { }; //!< First index 1: for the simple pixel shaders
 	VkShaderModule m_pixelShader;
 	VkShaderModule m_pixelShaderSimple;
 	VkShaderModule m_pixelShaderCutout;
@@ -993,6 +1006,7 @@ private:
 	 * the models of the current frame
 	 */
 	bool m_shadowsSupported = false;
+	VkFormat m_shadowMapFormat = VK_FORMAT_UNDEFINED;
 	int m_shadowQuality = 0; //!< 0 = off
 	u32 m_shadowMapSize = 0;
 	size_t m_shadowMapLights = 0; //!< Number of lights the shadow maps were created for

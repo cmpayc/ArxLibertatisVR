@@ -107,7 +107,7 @@ constexpr const int
 	maxAnisotropicFiltering = Standalone ? 8 : 9001,
 	characterSmoothing = Standalone ? 1 : 2,
 	objectSmoothing = Standalone ? 1 : 2,
-	shadows = Standalone ? 0 : 3, // Not supported on Android
+	shadows = Standalone ? 0 : 3, // Expensive on tiled GPUs, like ambient occlusion and reflections
 	alphaCutoutAntialiasing = Standalone ? 0 : 2,
 	cinematicWidescreenMode = CinematicFadeEdges,
 	hudScaleFilter = UIFilterBilinear,
@@ -184,12 +184,12 @@ constexpr const float
 	renderScale = 1.f,
 	fsrSharpness = 0.f,
 	// Menu strengths: low = 0.3, medium = 0.5, high = 0.75
-	ambientOcclusion = Standalone ? 0.f : 0.3f, // Not supported on Android
+	ambientOcclusion = Standalone ? 0.f : 0.3f,
 	bloom = 0.3f,
 	normalMaps = 0.3f,
 	parallaxMapping = 0.5f,
 	specular = 0.5f,
-	reflections = Standalone ? 0.f : 0.75f, // Not supported on Android
+	reflections = Standalone ? 0.f : 0.75f,
 	hudScale = 0.5f,
 	bookScale = 1.f,
 	cursorScale = 0.5f,
@@ -300,15 +300,17 @@ constexpr const std::string_view
 	maxAnisotropicFiltering = "max_anisotropic_filtering",
 	renderScale = "render_scale",
 	fsrSharpness = "fsr_sharpness",
-	ambientOcclusion = "ambient_occlusion",
+	// The first Android releases saved ambient occlusion, reflections and shadows as enabled without supporting them:
+	// other names there, so that these expensive effects do not turn on with an old configuration
+	ambientOcclusion = Standalone ? "mobile_ambient_occlusion" : "ambient_occlusion",
 	bloom = "bloom",
 	normalMaps = "normal_maps",
 	parallaxMapping = "parallax_mapping",
 	specular = "specular_highlights",
-	reflections = "reflections",
+	reflections = Standalone ? "mobile_reflections" : "reflections",
 	characterSmoothing = "character_smoothing",
 	objectSmoothing = "object_smoothing",
-	shadows = "shadows",
+	shadows = Standalone ? "mobile_shadows" : "shadows",
 	upscaler = "upscaler",
 	colorGrading = "color_grading",
 	dlssPreset = "dlss_preset",

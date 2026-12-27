@@ -49,12 +49,18 @@ struct VSViewConstants {
 	float4x4 transform;
 	float4 camera; // World position of the camera
 	float4x4 modelToWorld; // From pre-transformed model vertices to world space, for per-pixel highlights
+	#ifdef MODEL_TESSELLATION
+	float4x4 worldToClip; // From world space to clip space in the 3D scene, for tessellated models
+	#endif
 };
 
-cbuffer VSConstants : register(b0) {
+[[vk::binding(0, 0)]] cbuffer VSConstants : register(b0) {
 	VSViewConstants vsViews[2];
 };
 #else
+#ifdef __spirv__
+[[vk::binding(0, 0)]] // Also for the domain shader
+#endif
 cbuffer VSConstants : register(b0) {
 	float4x4 transform;
 	#ifndef __spirv__
@@ -62,8 +68,10 @@ cbuffer VSConstants : register(b0) {
 	#endif
 	float4 camera; // World position of the camera
 	float4x4 modelToWorld; // From pre-transformed model vertices to world space, for per-pixel highlights
-	#ifndef __spirv__
+	#if !defined(__spirv__) || defined(MODEL_TESSELLATION)
 	float4x4 worldToClip; // From world space to clip space in the 3D scene, for tessellated models
+	#endif
+	#ifndef __spirv__
 	float4x4 prevTransform; // Like transform for the positions of the previous frame (differs for VR eyes)
 	#endif
 };
@@ -183,11 +191,13 @@ struct PSOutput {
 #define VS_TRANSFORM vsViews[viewIndex].transform
 #define VS_CAMERA vsViews[viewIndex].camera
 #define VS_MODEL_TO_WORLD vsViews[viewIndex].modelToWorld
+#define VS_WORLD_TO_CLIP vsViews[viewIndex].worldToClip
 #else
 #define VS_VIEW_PARAM
 #define VS_TRANSFORM transform
 #define VS_CAMERA camera
 #define VS_MODEL_TO_WORLD modelToWorld
+#define VS_WORLD_TO_CLIP worldToClip
 #endif
 
 #ifdef SIMPLE_SHADER
@@ -1956,7 +1966,9 @@ struct ModelPatchVertex {
 	float4 color : COLOR0;
 	float2 uv : TEXCOORD0;
 	float4 clip : TEXCOORD4;
+	#ifndef __spirv__
 	float4 prevClip : TEXCOORD5;
+	#endif
 	uint tessellation : TESSELLATION;
 };
 
@@ -2035,23 +2047,27 @@ ModelPatchVertex hsModelPatch(InputPatch<ModelPatchVertex, 3> patch, uint id : S
 static const char d3d11ModelPatchStagesSource[] = R"HLSL(
 
 ModelPatchVertex vsModelPatch(float4 position : POSITION, float4 color : COLOR, float2 uv : TEXCOORD0,
-                              float4 prevPosition : PREVPOSITION, float3 normal : NORMAL,
-                              uint tessellation : TESSELLATION) {
+                              #ifndef __spirv__
+                              float4 prevPosition : PREVPOSITION,
+                              #endif
+                              float3 normal : NORMAL, uint tessellation : TESSELLATION VS_VIEW_PARAM) {
 	ModelPatchVertex o;
-	float4 world = mul(modelToWorld, position);
+	float4 world = mul(VS_MODEL_TO_WORLD, position);
 	o.world = world.xyz / world.w;
 	o.normal = normal;
 	o.color = color;
 	o.uv = uv;
-	o.clip = mul(transform, position);
+	o.clip = mul(VS_TRANSFORM, position);
+	#ifndef __spirv__
 	o.prevClip = prevPosition.w > 0 ? mul(prevTransform, prevPosition) : float4(0, 0, 0, 0);
+	#endif
 	o.tessellation = tessellation;
 	return o;
 }
 
 [domain("tri")]
 VSOutput dsModelPatch(ModelPatchConstants c, float3 location : SV_DomainLocation,
-                      const OutputPatch<ModelPatchVertex, 3> patch) {
+                      const OutputPatch<ModelPatchVertex, 3> patch VS_VIEW_PARAM) {
 	
 	float a = location.x;
 	float b = location.y;
@@ -2065,25 +2081,33 @@ VSOutput dsModelPatch(ModelPatchConstants c, float3 location : SV_DomainLocation
 	               + 6 * a * b * d * c.b111;
 	
 	// The curved surface is an offset to the flat triangle, which moves with it between frames
-	float4 offset = mul(worldToClip, float4(world - flat, 0));
+	float4 offset = mul(VS_WORLD_TO_CLIP, float4(world - flat, 0));
 	float4 clip = a * patch[0].clip + b * patch[1].clip + d * patch[2].clip + offset;
+	#ifndef __spirv__
 	float4 prevClip = float4(0, 0, 0, 0);
 	if(patch[0].prevClip.w > 0 && patch[1].prevClip.w > 0 && patch[2].prevClip.w > 0) {
 		prevClip = a * patch[0].prevClip + b * patch[1].prevClip + d * patch[2].prevClip + offset;
 	}
+	#else
+	float4 prevClip = float4(0, 0, 0, 0);
+	#endif
 	
 	float4 color = a * patch[0].color + b * patch[1].color + d * patch[2].color;
 	float2 uv = a * patch[0].uv + b * patch[1].uv + d * patch[2].uv;
-	VSOutput o = makeOutput(clip, prevClip, color, uv, float2(0, 0), float2(0, 0));
+	#ifdef SIMPLE_SHADER
+	return makeSimpleOutput(clip, half4_t(color), uv);
+	#else
+	VSOutput o = makeOutput(clip, prevClip, half4_t(color), uv, float2(0, 0), float2(0, 0));
 	
 	float3 normal = a * patch[0].normal + b * patch[1].normal + d * patch[2].normal;
 	if(dot(normal, normal) > 0) {
 		o.world = world;
 		o.normal = normalize(normal);
-		o.view = camera.xyz - world;
+		o.view = VS_CAMERA.xyz - world;
 	}
 	
 	return o;
+	#endif
 }
 
 )HLSL";

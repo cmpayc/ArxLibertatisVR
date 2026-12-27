@@ -1425,18 +1425,10 @@ private:
 			m_colorGradingCycleText->setEnabled(direct3D || vulkan);
 		}
 		if(m_ambientOcclusionCycleText) {
-			#ifdef __ANDROID__
-			m_ambientOcclusionCycleText->setEnabled(false); // See VulkanRenderer::supportsAmbientOcclusion()
-			#else
 			m_ambientOcclusionCycleText->setEnabled(direct3D || vulkan);
-			#endif
 		}
 		if(m_shadowsCycleText) {
-			#ifdef __ANDROID__
-			m_shadowsCycleText->setEnabled(false); // See VulkanRenderer::supportsShadows()
-			#else
 			m_shadowsCycleText->setEnabled(direct3D || vulkan);
-			#endif
 		}
 		if(m_normalMapsCycleText) {
 			m_normalMapsCycleText->setEnabled(direct3D || vulkan);
@@ -1448,11 +1440,7 @@ private:
 			m_specularCycleText->setEnabled(direct3D || vulkan);
 		}
 		if(m_reflectionsCycleText) {
-			#ifdef __ANDROID__
-			m_reflectionsCycleText->setEnabled(false); // Too expensive, see VulkanRenderer::supportsReflections()
-			#else
 			m_reflectionsCycleText->setEnabled(direct3D || vulkan);
-			#endif
 		}
 		if(m_pixelLightingCheckbox) {
 			m_pixelLightingCheckbox->setEnabled(direct3D || vulkan);

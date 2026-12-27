@@ -47,14 +47,12 @@
 #include "psColorGradingBloomArray.h"
 #include "psColorGradingSubpass.h"
 #include "vsOverlay.h"
-#ifndef __ANDROID__
 #include "psReflection.h"
 #include "psAmbientOcclusion.h"
 #include "psAmbientOcclusionBlur.h"
 #include "psAmbientOcclusionBlurVertical.h"
 #include "psApplyAmbientOcclusion.h"
 #include "psApplyAmbientOcclusionMS.h"
-#endif
 
 namespace {
 
@@ -332,12 +330,12 @@ bool VulkanRenderer::createPostProcessResources() {
 	m_aoApplyLayout.multiply = true;
 
 	/*
-	 * Ambient occlusion, screen-space reflections and shadows, not on Android: the additional color targets and the
-	 * stored depth do not fit the scene pass for tiled GPUs (see StereoPassMode)
+	 * Ambient occlusion, screen-space reflections and shadows, off by default on Android: the additional color targets
+	 * and the stored depth do not fit the scene pass for tiled GPUs, which is replaced by a slower one without
+	 * foveation (see beginScene)
 	 */
 	m_ambientOcclusionSupported = false;
 	m_reflectionsSupported = false;
-	#ifndef __ANDROID__
 	VkFormatProperties depth;
 	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_depthFormat, &depth);
 	if(depth.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) {
@@ -376,7 +374,6 @@ bool VulkanRenderer::createPostProcessResources() {
 	if(!m_reflectionsSupported) {
 		LogWarning << "Reflections are not supported by this Vulkan device";
 	}
-	#endif
 
 	if(!createShadowResources()) {
 		return false;
@@ -537,6 +534,10 @@ VkPipeline VulkanRenderer::getPostPipeline(VkShaderModule pixelShader, const cha
 	if(layout.multiply) {
 		blend.srcColorBlendFactor = blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
 		blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+		blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+	} else if(layout.reflections) {
+		// The scene alpha is the mask of the mobile bloom, see canUseMobileBloom()
+		blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
 		blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
 	}
 	blend.colorBlendOp = blend.alphaBlendOp = VK_BLEND_OP_ADD;
