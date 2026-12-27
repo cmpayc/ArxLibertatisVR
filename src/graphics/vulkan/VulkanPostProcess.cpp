@@ -1931,7 +1931,18 @@ void VulkanRenderer::drawOverlay(OverlaySource source, const OverlayVertex * ver
 
 	ImageTarget & image = (source == StereoOutput) ? m_stereoOutput
 	                      : (m_outputResolved.image ? m_outputResolved : m_outputColor);
-	if(!image.image || !vertices || count < 3 || !m_overlayVertexShader || m_inScene || m_outputActive) {
+	if(!image.image || !vertices || count < 3 || !m_overlayVertexShader || m_inScene) {
+		return;
+	}
+
+	if(m_outputActive) {
+		if(source == OutputTarget) {
+			return;
+		}
+		// The VR interface layer is already active when the eye image is shown in the window, see VRSystem::beginUIRender()
+		setOutputTargetActive(false);
+		drawOverlay(source, vertices, count, blend);
+		setOutputTargetActive(true);
 		return;
 	}
 
