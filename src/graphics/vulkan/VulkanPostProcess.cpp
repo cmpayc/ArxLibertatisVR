@@ -49,12 +49,18 @@
 #include "vsOverlay.h"
 #ifndef __ANDROID__
 #include "psReflection.h"
+#include "psAmbientOcclusion.h"
+#include "psAmbientOcclusionBlur.h"
+#include "psAmbientOcclusionBlurVertical.h"
+#include "psApplyAmbientOcclusion.h"
+#include "psApplyAmbientOcclusionMS.h"
 #endif
 
 namespace {
 
 // Bindings of the full-screen passes (vsBlit and the pixel shaders), see VulkanPipelines.cpp
 const uint32_t BlitConstantsBinding = 8;  // VS b8
+const uint32_t AmbientOcclusionConstantsBinding = 64 + 3; // PS b3
 const uint32_t BloomConstantsBinding = 64 + 4; // PS b4
 const uint32_t GradingConstantsBinding = 64 + 5; // PS b5
 const uint32_t ReflectionConstantsBinding = 64 + 7; // PS b7
@@ -84,6 +90,18 @@ struct GradingConstants {
 	float highlights[4];
 	float tone[4];
 };
+
+struct AmbientOcclusionConstants {
+	float target[4];     // xy = size, zw = 1 / size
+	float projection[4]; // x = 1 / projection[0][0], y = 1 / projection[1][1], z = near, w = far
+	float params[4];     // x = radius in world units, y = strength, z = bias, w = projected radius scale
+	float region[4];     // See ReflectionConstants
+	float center[4];
+};
+
+// Sample radius in world units (about centimeters) and depth bias, like Direct3D 11
+const float AmbientOcclusionRadius = 60.f;
+const float AmbientOcclusionBias = 1.f;
 
 struct ReflectionConstants {
 	float target[4];     // xy = size, zw = 1 / size
@@ -290,20 +308,48 @@ bool VulkanRenderer::createPostProcessResources() {
 	   || !createPostLayout(m_gradingLayout, GradingConstantsBinding, false)
 	   || !createPostLayout(m_gradingBloomLayout, BloomConstantsBinding, false, false, GradingConstantsBinding, true)
 	   || !createPostLayout(m_gradingSubpassLayout, GradingConstantsBinding, false, true)
-	   || !createPostLayout(m_reflectionLayout, ReflectionConstantsBinding, false, false, 0, true, true)) {
+	   || !createPostLayout(m_reflectionLayout, ReflectionConstantsBinding, false, false, 0, true, true)
+	   || !createPostLayout(m_aoLayout, AmbientOcclusionConstantsBinding, false)
+	   || !createPostLayout(m_aoBlurLayout, AmbientOcclusionConstantsBinding, false, false, 0, true)
+	   || !createPostLayout(m_aoApplyLayout, AmbientOcclusionConstantsBinding, true, false, 0, true)) {
 		LogError << "Failed to create the Vulkan post-processing layouts";
 		return false;
 	}
 
+	m_reflectionLayout.depthSource = true;
+	m_aoLayout.depthSource = true;
+	m_aoBlurLayout.depthSource = true;
+	m_aoApplyLayout.depthSource = true;
+	m_aoApplyLayout.multiply = true;
+
 	/*
-	 * Screen-space reflections, not on Android: the second color target and the stored depth do not fit the scene pass
+	 * Ambient occlusion and screen-space reflections, not on Android: the second color target and the stored depth do not fit the scene pass
 	 * for tiled GPUs (see StereoPassMode)
 	 */
+	m_ambientOcclusionSupported = false;
 	m_reflectionsSupported = false;
 	#ifndef __ANDROID__
+	VkFormatProperties depth;
+	vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_depthFormat, &depth);
+	if(depth.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) {
+		m_aoShader = createModule(m_device, spirv_psAmbientOcclusion, sizeof(spirv_psAmbientOcclusion),
+		                          "psAmbientOcclusion");
+		m_aoBlurShader = createModule(m_device, spirv_psAmbientOcclusionBlur, sizeof(spirv_psAmbientOcclusionBlur),
+		                              "psAmbientOcclusionBlur");
+		m_aoBlurVerticalShader = createModule(m_device, spirv_psAmbientOcclusionBlurVertical,
+		                                      sizeof(spirv_psAmbientOcclusionBlurVertical),
+		                                      "psAmbientOcclusionBlurVertical");
+		m_aoApplyShader = createModule(m_device, spirv_psApplyAmbientOcclusion, sizeof(spirv_psApplyAmbientOcclusion),
+		                               "psApplyAmbientOcclusion");
+		m_aoApplyShaderMS = createModule(m_device, spirv_psApplyAmbientOcclusionMS,
+		                                 sizeof(spirv_psApplyAmbientOcclusionMS), "psApplyAmbientOcclusionMS");
+		m_ambientOcclusionSupported = m_aoShader && m_aoBlurShader && m_aoBlurVerticalShader && m_aoApplyShader
+		                              && m_aoApplyShaderMS;
+	}
+	if(!m_ambientOcclusionSupported) {
+		LogWarning << "Ambient occlusion is not supported by this Vulkan device";
+	}
 	if(m_features.independentBlend) {
-		VkFormatProperties depth;
-		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_depthFormat, &depth);
 		VkFormatProperties color;
 		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, m_colorFormat, &color);
 		const VkFormatFeatureFlags neededColor = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT
@@ -389,13 +435,17 @@ void VulkanRenderer::releasePostProcessResources() {
 	releasePostLayout(m_gradingBloomLayout);
 	releasePostLayout(m_gradingSubpassLayout);
 	releasePostLayout(m_reflectionLayout);
+	releasePostLayout(m_aoLayout);
+	releasePostLayout(m_aoBlurLayout);
+	releasePostLayout(m_aoApplyLayout);
 
 	for(VkShaderModule * module : { &m_bloomPrefilterShader, &m_bloomPrefilterShaderMS, &m_bloomPrefilterArrayShader,
 	                                &m_bloomDownsampleShader, &m_bloomDownsampleArrayShader, &m_bloomUpsampleShader,
 	                                &m_bloomUpsampleArrayShader, &m_bloomCompositeShader, &m_gradingShader,
 	                                &m_gradingArrayShader, &m_gradingBloomArrayShader, &m_gradingSubpassShader,
 	                                &m_blitMultiviewVertexShader, &m_blitArrayPixelShader, &m_blitBloomArrayShader,
-	                                &m_overlayVertexShader, &m_reflectionShader }) {
+	                                &m_overlayVertexShader, &m_reflectionShader, &m_aoShader, &m_aoBlurShader,
+	                                &m_aoBlurVerticalShader, &m_aoApplyShader, &m_aoApplyShaderMS }) {
 		vkDestroyShaderModule(m_device, *module, nullptr);
 		*module = VK_NULL_HANDLE;
 	}
@@ -470,6 +520,11 @@ VkPipeline VulkanRenderer::getPostPipeline(VkShaderModule pixelShader, const cha
 	// Overlays blend premultiplied alpha images over the window, the effects add up
 	VkBlendFactor destination = premultiplied ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
 	blend.dstColorBlendFactor = blend.dstAlphaBlendFactor = destination;
+	if(layout.multiply) {
+		blend.srcColorBlendFactor = blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+		blend.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+		blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+	}
 	blend.colorBlendOp = blend.alphaBlendOp = VK_BLEND_OP_ADD;
 	blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT
 	                       | VK_COLOR_COMPONENT_A_BIT;
@@ -556,7 +611,7 @@ bool VulkanRenderer::drawPostPass(VkPipeline pipeline, const PostLayout & layout
 	VkDescriptorBufferInfo passBuffer = { passConstants.buffer, 0, VkDeviceSize(constantsSize) };
 	VkDescriptorBufferInfo secondPassBuffer = { secondPassConstants.buffer, 0, VkDeviceSize(secondConstantsSize) };
 	VkDescriptorImageInfo image = {
-		VK_NULL_HANDLE, source, layout.reflections ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+		VK_NULL_HANDLE, source, layout.depthSource ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
 		                                           : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
 	};
 	VkDescriptorImageInfo secondImage = { VK_NULL_HANDLE, secondSource, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
@@ -1472,6 +1527,172 @@ std::vector<Vec4f> VulkanRenderer::sceneRegions() const {
 	return regions;
 }
 
+std::vector<VulkanRenderer::SceneView> VulkanRenderer::sceneViews() const {
+
+	if(m_stereoViews.empty()) {
+		return { { Rect(m_sceneSize.x, m_sceneSize.y), 0, &m_projection, &m_view } };
+	}
+
+	std::vector<SceneView> views;
+	for(size_t eye = 0; eye < m_stereoViews.size(); eye++) {
+		s32 left = m_sceneMultiview ? 0 : s32(eye) * m_stereoEyeSize.x;
+		views.push_back({ Rect(left, 0, left + m_stereoEyeSize.x, m_stereoEyeSize.y),
+		                  m_sceneMultiview ? uint32_t(eye) : 0, &m_stereoViews[eye].projection,
+		                  &m_stereoViews[eye].view });
+	}
+	return views;
+}
+
+void VulkanRenderer::prepareSceneDepth() {
+
+	const VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+
+	if(!m_sceneDepthResolved.image) {
+		transition(m_sceneDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, aspect);
+		return;
+	}
+
+	if(m_sceneDepthResolved.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+		return;
+	}
+
+	// Written by the resolve at the end of the scene pass, which is a color attachment write
+	VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	barrier.oldLayout = m_sceneDepthResolved.layout;
+	barrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = m_sceneDepthResolved.image;
+	barrier.subresourceRange = { aspect, 0, 1, 0, m_sceneDepthResolved.layers };
+	vkCmdPipelineBarrier(m_frames[m_frameIndex].commands,
+	                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+	                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+	m_sceneDepthResolved.layout = barrier.newLayout;
+
+}
+
+void VulkanRenderer::renderAmbientOcclusion(ImageTarget & scene) {
+
+	if(!m_aoTargets[0].image || !m_aoTargets[1].image || !m_sceneDepthViews[0]) {
+		return;
+	}
+
+	// Not the pixels marked in the stencil (see setSceneEffectsExcluded)
+	bool useStencilMask = hasSceneStencilView();
+	bool stencilMS = useStencilMask && m_sceneSamples != VK_SAMPLE_COUNT_1_BIT;
+
+	VkPipeline occlusion = getPostPipeline(m_aoShader, "psAmbientOcclusion", m_aoLayout, AmbientOcclusionFormat, false);
+	VkPipeline blur = getPostPipeline(m_aoBlurShader, "psAmbientOcclusionBlur", m_aoBlurLayout,
+	                                  AmbientOcclusionFormat, false);
+	VkPipeline blurVertical = getPostPipeline(m_aoBlurVerticalShader, "psAmbientOcclusionBlur", m_aoBlurLayout,
+	                                          AmbientOcclusionFormat, false);
+	VkPipeline apply = getPostPipeline(stencilMS ? m_aoApplyShaderMS : m_aoApplyShader, "psApplyAmbientOcclusion",
+	                                   m_aoApplyLayout, m_colorFormat, true);
+	if(!occlusion || !blur || !blurVertical || !apply) {
+		return;
+	}
+
+	beginFrame();
+	endRendering();
+
+	prepareSceneDepth();
+	if(useStencilMask) {
+		transition(m_sceneDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+		           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+	}
+
+	VkCommandBuffer commands = m_frames[m_frameIndex].commands;
+	const Vec2i halfSize = (m_sceneSize + Vec2i(1)) / Vec2i(2);
+
+	// Each eye of the stereo scene on its own, with its projection
+	for(const SceneView & region : sceneViews()) {
+
+		const glm::mat4x4 & projection = *region.projection;
+		float q = projection[2][2];
+		float nearPlane = (q != 0.f) ? -projection[3][2] / q : 1.f;
+		float farPlane = (q > 1.f) ? nearPlane * q / (q - 1.f) : nearPlane * 10000.f;
+		float scaleX = std::max(std::abs(projection[0][0]), 0.0001f);
+		float scaleY = std::max(std::abs(projection[1][1]), 0.0001f);
+
+		AmbientOcclusionConstants constants = {};
+		constants.target[0] = float(m_sceneSize.x);
+		constants.target[1] = float(m_sceneSize.y);
+		constants.target[2] = 1.f / float(m_sceneSize.x);
+		constants.target[3] = 1.f / float(m_sceneSize.y);
+		constants.projection[0] = 1.f / scaleX;
+		constants.projection[1] = 1.f / scaleY;
+		constants.projection[2] = nearPlane;
+		constants.projection[3] = farPlane;
+		constants.params[0] = AmbientOcclusionRadius;
+		constants.params[1] = m_ambientOcclusionStrength;
+		constants.params[2] = AmbientOcclusionBias;
+		// Pixels per world unit at distance 1
+		constants.params[3] = 0.5f * float(region.pixels.height()) * scaleY;
+		constants.region[0] = float(region.pixels.left);
+		constants.region[1] = float(region.pixels.top);
+		constants.region[2] = float(region.pixels.width());
+		constants.region[3] = float(region.pixels.height());
+		constants.center[0] = projection[2][0];
+		constants.center[1] = projection[2][1];
+
+		auto pass = [&](VkPipeline pipeline, const PostLayout & layout, ImageTarget & target, VkImageView targetView,
+		                const Vec2i & size, const Rect & pixels, ImageTarget * input) {
+			if(input) {
+				transition(*input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+			}
+			transition(target, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+			VkRenderingAttachmentInfoKHR attachment = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+			attachment.imageView = targetView;
+			attachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+			// The ambient occlusion of the other eye is already applied
+			attachment.loadOp = layout.multiply ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+			attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+			VkRenderingInfoKHR rendering = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+			rendering.renderArea = { { 0, 0 }, { uint32_t(size.x), uint32_t(size.y) } };
+			rendering.layerCount = 1;
+			rendering.colorAttachmentCount = 1;
+			rendering.pColorAttachments = &attachment;
+			m_cmdBeginRendering(commands, &rendering);
+			Vec4f rect(float(pixels.left) / float(size.x), float(pixels.top) / float(size.y),
+			           float(pixels.width()) / float(size.x), float(pixels.height()) / float(size.y));
+			if(drawPostPass(pipeline, layout, m_sceneDepthViews[region.layer], rect, &constants, sizeof(constants), size,
+			                rect, nullptr, 0, input ? input->view : VK_NULL_HANDLE)) {
+				vkCmdDraw(commands, 3, 1, 0, 0);
+			}
+			m_cmdEndRendering(commands);
+		};
+
+		// Computed at half the size and upsampled when it is applied
+		Rect half(region.pixels.left / 2, region.pixels.top / 2, (region.pixels.right + 1) / 2,
+		          (region.pixels.bottom + 1) / 2);
+		pass(occlusion, m_aoLayout, m_aoTargets[0], m_aoTargets[0].view, halfSize, half, nullptr);
+		pass(blur, m_aoBlurLayout, m_aoTargets[1], m_aoTargets[1].view, halfSize, half, &m_aoTargets[0]);
+		pass(blurVertical, m_aoBlurLayout, m_aoTargets[0], m_aoTargets[0].view, halfSize, half, &m_aoTargets[1]);
+
+		m_postSceneMask = useStencilMask ? m_sceneStencilViews[region.layer] : VK_NULL_HANDLE;
+		pass(apply, m_aoApplyLayout, scene, (scene.layers > 1) ? scene.layerViews[region.layer] : scene.view,
+		     m_sceneSize, region.pixels, &m_aoTargets[0]);
+		m_postSceneMask = VK_NULL_HANDLE;
+
+	}
+
+	invalidateBoundState();
+
+}
+
+void VulkanRenderer::setAmbientOcclusion(float strength) {
+
+	bool wasEnabled = ambientOcclusionEnabled();
+	m_ambientOcclusionStrength = glm::clamp(strength, 0.f, 1.f);
+
+	if(ambientOcclusionEnabled() != wasEnabled && !m_inScene) {
+		releaseSceneTargets();
+	}
+
+}
+
 void VulkanRenderer::renderReflections(ImageTarget & scene) {
 
 	if(!m_sceneSurface.image || !m_reflectionColor.image || !m_reflectionShader) {
@@ -1486,49 +1707,12 @@ void VulkanRenderer::renderReflections(ImageTarget & scene) {
 	beginFrame();
 	endRendering();
 
-	const VkImageAspectFlags depthAspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 	ImageTarget & surface = m_sceneSurfaceResolved.image ? m_sceneSurfaceResolved : m_sceneSurface;
 	transition(surface, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT);
+	prepareSceneDepth();
 	VkCommandBuffer commands = m_frames[m_frameIndex].commands;
-	if(m_sceneDepthResolved.image) {
-		// Written by the resolve at the end of the scene pass, which is a color attachment write
-		VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-		barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-		barrier.oldLayout = m_sceneDepthResolved.layout;
-		barrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		barrier.image = m_sceneDepthResolved.image;
-		barrier.subresourceRange = { depthAspect, 0, 1, 0, m_sceneDepthResolved.layers };
-		vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-		                               | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
-		                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &barrier);
-		m_sceneDepthResolved.layout = barrier.newLayout;
-	} else {
-		transition(m_sceneDepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, depthAspect);
-	}
 
-	// Each eye of the stereo scene on its own, with its projection
-	struct Region {
-		Rect pixels;
-		uint32_t layer;
-		const glm::mat4x4 * projection;
-		const glm::mat4x4 * view;
-	};
-	Region regions[2];
-	size_t regionCount = 0;
-	if(m_stereoViews.empty()) {
-		regions[regionCount++] = { Rect(m_sceneSize.x, m_sceneSize.y), 0, &m_projection, &m_view };
-	} else {
-		for(size_t eye = 0; eye < std::min(m_stereoViews.size(), std::size(regions)); eye++) {
-			bool layered = (scene.layers > 1);
-			s32 left = layered ? 0 : s32(eye) * m_stereoEyeSize.x;
-			regions[regionCount++] = { Rect(left, 0, left + m_stereoEyeSize.x, m_stereoEyeSize.y),
-			                           layered ? uint32_t(eye) : 0, &m_stereoViews[eye].projection,
-			                           &m_stereoViews[eye].view };
-		}
-	}
+	const std::vector<SceneView> regions = sceneViews();
 
 	Vec2f size(m_sceneSize);
 
@@ -1570,8 +1754,7 @@ void VulkanRenderer::renderReflections(ImageTarget & scene) {
 		rendering.pColorAttachments = &attachment;
 		m_cmdBeginRendering(commands, &rendering);
 
-		for(size_t i = 0; i < regionCount; i++) {
-			const Region & region = regions[i];
+		for(const SceneView & region : regions) {
 			if(region.layer != layer) {
 				continue;
 			}
@@ -2117,6 +2300,7 @@ bool VulkanRenderer::finishStereoScene() {
 
 	ImageTarget & scene = m_sceneResolved.image ? m_sceneResolved : m_sceneColor;
 
+	renderAmbientOcclusion(scene);
 	renderReflections(scene);
 
 	bool fusedBloom = false;

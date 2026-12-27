@@ -184,12 +184,12 @@ constexpr const float
 	renderScale = 1.f,
 	fsrSharpness = 0.f,
 	// Menu strengths: low = 0.3, medium = 0.5, high = 0.75
-	ambientOcclusion = Standalone ? 0.5f : 0.3f,
+	ambientOcclusion = Standalone ? 0.f : 0.3f, // Not supported on Android
 	bloom = 0.3f,
 	normalMaps = 0.3f,
 	parallaxMapping = 0.5f,
 	specular = 0.5f,
-	reflections = Standalone ? 0.5f : 0.75f,
+	reflections = Standalone ? 0.f : 0.75f, // Not supported on Android
 	hudScale = 0.5f,
 	bookScale = 1.f,
 	cursorScale = 0.5f,

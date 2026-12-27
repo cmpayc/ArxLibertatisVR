@@ -898,6 +898,16 @@ R"HLSL(
  * Positions and normals are reconstructed from the scene depth written by psMotion.
  */
 
+/*
+ * Direct3D 11 effects read the linear depth target written by psMotion. Vulkan binds the scene depth itself, which is
+ * in the OpenGL window range: the [0, 1] depth of the projection is mapped to [0.5, 1].
+ */
+#ifdef __spirv__
+#define PROJECTION_DEPTH(depth) saturate((depth) * 2 - 1)
+#else
+#define PROJECTION_DEPTH(depth) (depth)
+#endif
+
 cbuffer AmbientOcclusionConstants : register(b3) {
 	float4 aoTarget;     // xy = size, zw = 1 / size
 	float4 aoProjection; // x = 1 / projection[0][0], y = 1 / projection[1][1], z = near, w = far
@@ -927,7 +937,7 @@ float aoViewDistance(float depth) {
 
 float3 aoViewPosition(int2 pixel) {
 	pixel = clamp(pixel, int2(aoRegion.xy), int2(aoRegion.xy + aoRegion.zw) - 1);
-	float distance = aoViewDistance(aoDepth.Load(int3(pixel, 0)));
+	float distance = aoViewDistance(PROJECTION_DEPTH(aoDepth.Load(int3(pixel, 0))));
 	float2 ndc = (float2(pixel) - aoRegion.xy + 0.5) / aoRegion.zw * float2(2, -2) + float2(-1, 1);
 	return float3((ndc - aoCenter.xy) * aoProjection.xy * distance, distance);
 }
@@ -935,7 +945,7 @@ float3 aoViewPosition(int2 pixel) {
 float psAmbientOcclusion(float4 position : SV_Position) : SV_Target {
 	
 	int2 pixel = int2(position.xy) * AoScale;
-	float depth = aoDepth.Load(int3(pixel, 0));
+	float depth = PROJECTION_DEPTH(aoDepth.Load(int3(pixel, 0)));
 	if(depth >= 0.99999) {
 		return 1; // Sky or nothing rendered
 	}
@@ -995,12 +1005,12 @@ float psAmbientOcclusionBlur(float4 position : SV_Position) : SV_Target {
 	int2 axis = int2(1, 0);
 	#endif
 	
-	float centerDistance = aoViewDistance(aoDepth.Load(int3(pixel * AoScale, 0)));
+	float centerDistance = aoViewDistance(PROJECTION_DEPTH(aoDepth.Load(int3(pixel * AoScale, 0))));
 	float sum = 0;
 	float weights = 0;
 	[unroll] for(int i = -4; i <= 4; i++) {
 		int2 p = clamp(pixel + axis * i, aoHalfMin(), aoHalfMax());
-		float distance = aoViewDistance(aoDepth.Load(int3(p * AoScale, 0)));
+		float distance = aoViewDistance(PROJECTION_DEPTH(aoDepth.Load(int3(p * AoScale, 0))));
 		float weight = exp(-float(i * i) / 12) * exp(-abs(distance - centerDistance) / (centerDistance * 0.02 + 1));
 		sum += aoInput.Load(int3(p, 0)) * weight;
 		weights += weight;
@@ -1016,7 +1026,7 @@ float4 psApplyAmbientOcclusion(float4 position : SV_Position) : SV_Target {
 	if(sceneMasked(pixel)) {
 		return float4(1, 1, 1, 1); // The hand above the book darkened it (user)
 	}
-	float centerDistance = aoViewDistance(aoDepth.Load(int3(pixel, 0)));
+	float centerDistance = aoViewDistance(PROJECTION_DEPTH(aoDepth.Load(int3(pixel, 0))));
 	float2 halfPosition = (float2(pixel) + 0.5) / AoScale - 0.5;
 	int2 base = int2(floor(halfPosition));
 	float2 f = halfPosition - float2(base);
@@ -1026,7 +1036,7 @@ float4 psApplyAmbientOcclusion(float4 position : SV_Position) : SV_Target {
 		int2 offset = int2(i & 1, i >> 1);
 		int2 p = clamp(base + offset, aoHalfMin(), aoHalfMax());
 		float2 bilinear = lerp(1 - f, f, float2(offset));
-		float distance = aoViewDistance(aoDepth.Load(int3(p * AoScale, 0)));
+		float distance = aoViewDistance(PROJECTION_DEPTH(aoDepth.Load(int3(p * AoScale, 0))));
 		float weight = bilinear.x * bilinear.y * exp(-abs(distance - centerDistance) / (centerDistance * 0.02 + 1)) + 1e-4;
 		sum += aoInput.Load(int3(p, 0)) * weight;
 		weights += weight;
@@ -1062,7 +1072,7 @@ Texture2D<float4> ssrColor : register(t2);
 
 float ssrViewDistance(int2 pixel) {
 	pixel = clamp(pixel, int2(ssrRegion.xy), int2(ssrRegion.xy + ssrRegion.zw) - 1);
-	float depth = ssrDepth.Load(int3(pixel, 0));
+	float depth = PROJECTION_DEPTH(ssrDepth.Load(int3(pixel, 0)));
 	return ssrProjection.z * ssrProjection.w / (ssrProjection.w - depth * (ssrProjection.w - ssrProjection.z));
 }
 
@@ -1086,7 +1096,7 @@ float4 psReflection(float4 position : SV_Position) : SV_Target {
 	int2 pixel = int2(position.xy);
 	float4 surface = ssrSurface.Load(int3(pixel, 0));
 	float reflectivity = surface.z;
-	if(reflectivity <= 0.004 || ssrDepth.Load(int3(pixel, 0)) >= 0.99999) {
+	if(reflectivity <= 0.004 || PROJECTION_DEPTH(ssrDepth.Load(int3(pixel, 0))) >= 0.99999) {
 		discard;
 	}
 	
@@ -1542,8 +1552,10 @@ float4 psShadow(float4 position : SV_Position) : SV_Target {
 
 Texture2DArray texture0Array : register(t0);
 Texture2DArray texture1Array : register(t1);
+#ifdef SUBPASS_INPUT // Any shader in a module with it needs a render pass
 [[vk::input_attachment_index(0)]]
 SubpassInput<float4> subpassColor : register(t0);
+#endif
 
 #ifdef MOBILE_RELIEF
 /*
@@ -1677,9 +1689,11 @@ half4_t psColorGradingBloomArray(BlitMultiviewOutput input) : SV_Target {
 	return applyColorGrading(color, input.uv);
 }
 
+#ifdef SUBPASS_INPUT
 half4_t psColorGradingSubpass(BlitOutput input) : SV_Target {
 	return applyColorGrading(half3_t(subpassColor.SubpassLoad().rgb), input.uv);
 }
+#endif
 
 )HLSL" // MSVC limits the length of a single string literal
 R"HLSL(

@@ -1425,7 +1425,11 @@ private:
 			m_colorGradingCycleText->setEnabled(direct3D || vulkan);
 		}
 		if(m_ambientOcclusionCycleText) {
-			m_ambientOcclusionCycleText->setEnabled(direct3D);
+			#ifdef __ANDROID__
+			m_ambientOcclusionCycleText->setEnabled(false); // See VulkanRenderer::supportsAmbientOcclusion()
+			#else
+			m_ambientOcclusionCycleText->setEnabled(direct3D || vulkan);
+			#endif
 		}
 		if(m_shadowsCycleText) {
 			m_shadowsCycleText->setEnabled(direct3D);

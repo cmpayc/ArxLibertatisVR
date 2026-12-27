@@ -141,6 +141,8 @@ public:
 	void setParallaxMapping(float strength) override;
 	bool supportsSpecular() const override { return true; }
 	void setSpecular(float strength) override;
+	bool supportsAmbientOcclusion() const override { return m_ambientOcclusionSupported; }
+	void setAmbientOcclusion(float strength) override;
 	bool supportsReflections() const override { return m_reflectionsSupported; }
 	void setReflections(float strength) override;
 	void setWaterSurface(bool water) override { m_waterSurface = water; }
@@ -579,8 +581,10 @@ private:
 		bool sceneMask = false; //!< The pixel shader reads the scene stencil (t4)
 		bool inputAttachment = false; //!< Source binding is VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT (no sampler)
 		bool secondSource = false; //!< The pixel shader reads a second sampled image (t1)
-		//! The first source is a depth image, and the pixel shader reads a third sampled image (t2) with mipmaps
+		//! The pixel shader reads a third sampled image (t2) with mipmaps and returns premultiplied colors
 		bool reflections = false;
+		bool depthSource = false; //!< The first source is a depth image
+		bool multiply = false; //!< Multiply the target with the result instead of adding it
 	};
 	//! Vertex shader, pixel shader, target format, render pass (VK_NULL_HANDLE for dynamic), subpass, additive, overlay
 	typedef std::tuple<VkShaderModule, VkShaderModule, VkFormat, VkRenderPass, uint32_t, bool, bool> PostPipelineKey;
@@ -619,6 +623,19 @@ private:
 	//! The views of the scene target: both eyes of the stereo scene, or the whole target
 	std::vector<Vec4f> sceneRegions() const;
 	bool reflectionsEnabled() const { return m_reflectionsSupported && m_reflectionStrength > 0.f; }
+	bool ambientOcclusionEnabled() const { return m_ambientOcclusionSupported && m_ambientOcclusionStrength > 0.f; }
+	//! A part of the scene targets with its own projection: one eye of the stereo scene, or everything
+	struct SceneView {
+		Rect pixels;
+		uint32_t layer;
+		const glm::mat4x4 * projection;
+		const glm::mat4x4 * view;
+	};
+	std::vector<SceneView> sceneViews() const;
+	//! Make the depth of the finished scene readable in m_sceneDepthViews
+	void prepareSceneDepth();
+	//! Darken the resolved scene, like the Direct3D 11 backend
+	void renderAmbientOcclusion(ImageTarget & scene);
 	//! Blend the screen-space reflections into the resolved scene, like the Direct3D 11 backend
 	void renderReflections(ImageTarget & scene);
 	void renderBloom(ImageTarget & scene);
@@ -744,6 +761,8 @@ private:
 	// The 3D scene, rendered at a lower resolution, see beginScene()
 	float m_sceneScale;
 	bool m_inScene;
+	//! Resources released while uploads that may use them wait for the next frame, see deferRelease()
+	std::vector<std::function<void()>> m_nextFrameReleases;
 	bool m_scenePassStarted = false; //!< Since beginScene(), the scene pass is never resumed (see beginRendering)
 	bool m_sceneMultiview = false; //!< Current scene targets are 2-layer multiview arrays
 	StereoPassMode m_scenePassMode = StereoPassDynamic;
@@ -765,7 +784,8 @@ private:
 	ImageTarget m_sceneResolved; //!< Only with MSAA, resolved at the end of rendering
 	//! The stencil of m_sceneDepth, sampled by the effects: 1 where they are left out (see setSceneEffectsExcluded)
 	VkImageView m_sceneStencilViews[2] = {};
-	// Only with reflections, see createSceneTargets()
+	// Only with reflections or ambient occlusion, see createSceneTargets()
+	ImageTarget m_aoTargets[2]; //!< Ambient occlusion and the blur between, one eye at half the scene size
 	ImageTarget m_sceneSurface; //!< Surface normal and reflectivity written by the scene shaders
 	ImageTarget m_sceneSurfaceResolved; //!< Only with MSAA
 	ImageTarget m_sceneDepthResolved; //!< Only with MSAA, the first sample
@@ -826,6 +846,7 @@ private:
 	VkShaderModule m_pixelShaderWorldRelief;
 	VkShaderModule m_pixelShaderWorldIce; //!< Opaque ice
 	VkShaderModule m_pixelShaderSampleShading;
+	static constexpr VkFormat AmbientOcclusionFormat = VK_FORMAT_R8_UNORM;
 	static constexpr VkFormat SurfaceFormat = VK_FORMAT_R8G8B8A8_UNORM; //!< Of m_sceneSurface
 	static constexpr size_t SurfaceShaderCount = 6;
 	//! Pixel shaders that also write m_sceneSurface: for each shader variant, then with sample shading
@@ -852,6 +873,9 @@ private:
 	PostLayout m_gradingBloomLayout;
 	PostLayout m_gradingSubpassLayout;
 	PostLayout m_reflectionLayout;
+	PostLayout m_aoLayout;
+	PostLayout m_aoBlurLayout;
+	PostLayout m_aoApplyLayout;
 	std::map<PostPipelineKey, VkPipeline> m_postPipelines;
 	VkShaderModule m_bloomPrefilterShader;
 	VkShaderModule m_bloomPrefilterShaderMS = VK_NULL_HANDLE; //!< Reads the stencil of a multisampled scene
@@ -866,6 +890,11 @@ private:
 	VkShaderModule m_gradingBloomArrayShader = VK_NULL_HANDLE;
 	VkShaderModule m_gradingSubpassShader = VK_NULL_HANDLE;
 	VkShaderModule m_reflectionShader = VK_NULL_HANDLE;
+	VkShaderModule m_aoShader = VK_NULL_HANDLE;
+	VkShaderModule m_aoBlurShader = VK_NULL_HANDLE;
+	VkShaderModule m_aoBlurVerticalShader = VK_NULL_HANDLE;
+	VkShaderModule m_aoApplyShader = VK_NULL_HANDLE;
+	VkShaderModule m_aoApplyShaderMS = VK_NULL_HANDLE; //!< With a multisampled scene stencil
 	ImageTarget m_noSceneMask; //!< Bound as the scene stencil: no pixel is excluded from the effects
 	VkImageView m_postSceneMask = VK_NULL_HANDLE; //!< The scene stencil for the next passes instead, see renderBloom()
 	VkShaderModule m_overlayVertexShader;
@@ -911,6 +940,8 @@ private:
 	float m_normalMapStrength;
 	float m_parallaxStrength;
 	float m_specularStrength;
+	bool m_ambientOcclusionSupported = false;
+	float m_ambientOcclusionStrength = 0.f;
 	bool m_reflectionsSupported = false;
 	float m_reflectionStrength = 0.f;
 	bool m_waterSurface;
